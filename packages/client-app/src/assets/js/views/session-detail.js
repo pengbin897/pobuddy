@@ -1,9 +1,12 @@
 import { AttachClient } from '../core/attach.js'
 import { LAST_SESSION_KEY, writeStored } from '../core/config.js'
 import { describeError, isAuthError, isModelError } from '../core/errors.js'
-import { estimateTokens, formatTime, formatTokens, relativeTime, shortId } from '../core/format.js'
+import { formatTime, formatTokens, relativeTime } from '../core/format.js'
 import { applyCommitEvent, buildItems, toolStatus } from '../core/projection.js'
-import { badge, button, clear, el, errorBanner, infoBanner, spinner, statusDot } from '../ui/dom.js'
+import { createComposer } from '../ui/composer.js'
+import { button, el, spinner, statusDot } from '../ui/dom.js'
+import { brandMark, icon } from '../ui/icons.js'
+import { confirmAction } from '../ui/menu.js'
 
 const CONNECTION_META = {
   connecting: { label: '连接中', tone: 'pending' },
@@ -45,7 +48,8 @@ export function createSessionDetailView(ctx, sessionId) {
     modelBanner: null,
     resyncNotice: null,
     draft: ctx.drafts.get(sessionId) ?? '',
-    expanded: new Set(),
+    collapsed: new Set(),
+    drawerOpen: false,
     atBottom: true,
     unread: 0,
     loadingEarlier: false,
@@ -54,76 +58,64 @@ export function createSessionDetailView(ctx, sessionId) {
   let destroyed = false
   let summaryTimer = null
   let turnTimer = null
+  let copiedTimer = null
 
-  const headEl = el('header', { class: 'detail-head' })
   const bannersEl = el('div', { class: 'detail-banners' })
-  const statusEl = el('div', { class: 'detail-status' })
-  const usageEl = el('div', { class: 'detail-usage' })
-  const entryList = el('div', { class: 'entry-list' })
-  const earlierWrap = el('div', { class: 'load-earlier' })
-  const entriesScroll = el('div', { class: 'entries-scroll', attrs: { tabindex: '0' } }, [earlierWrap, entryList])
+  const earlierWrap = el('div', { class: 'thread-earlier' })
+  const entryList = el('div', { class: 'thread-items' })
+  const thread = el('div', { class: 'thread' }, [earlierWrap, entryList])
+  const entriesScroll = el('div', { class: 'detail-scroll', attrs: { tabindex: '0' } }, [thread])
   const jumpButton = el('button', {
     type: 'button',
-    class: 'jump-latest is-hidden',
+    class: 'jump is-hidden',
     onClick: () => {
       state.unread = 0
       state.atBottom = true
       entriesScroll.scrollTop = entriesScroll.scrollHeight
       updateJump()
     },
-  }, '回到最新')
+  })
+  const drawer = el('aside', { class: 'drawer is-hidden' })
 
-  const textarea = el('textarea', {
-    class: 'composer-input',
-    rows: 3,
-    placeholder: '输入消息，Enter 提交，Shift+Enter 换行',
-    attrs: { 'aria-label': '消息输入' },
-    onInput: (event) => {
-      state.draft = String(event.target.value ?? '')
-      ctx.drafts.set(sessionId, state.draft)
-      updateCounter()
-      updateComposer()
+  const pendingEl = el('div', { class: 'composer-alert is-hidden', attrs: { role: 'status' } })
+
+  const composer = createComposer({
+    placeholder: '给 警伴 发送消息，Enter 发送',
+    value: state.draft,
+    maxChars: ctx.meta.limits?.maxInputChars,
+    canSubmit: () => {
+      const reason = submitBlockedReason()
+      return { disabled: reason !== null, reason }
     },
-    onKeydown: (event) => {
-      if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
-      event.preventDefault()
-      void submit()
+    onSubmit: (text) => submit(text),
+    onCancel: () => void cancelTurn(),
+    onDraftChange: (text) => {
+      state.draft = text
+      if (text.length === 0) ctx.drafts.delete(sessionId)
+      else ctx.drafts.set(sessionId, text)
     },
   })
-  const counter = el('span', { class: 'composer-counter' })
-  const reasonEl = el('p', { class: 'composer-reason' })
-  const pendingEl = el('p', { class: 'composer-pending', attrs: { role: 'status' } })
-  const submitButton = button('发送', () => void submit(), { class: 'btn btn-primary' })
-  const cancelButton = button('取消本轮', () => void cancelTurn(), { class: 'btn btn-danger btn-quiet' })
-  const composer = el('form', {
-    class: 'composer',
-    onSubmit: (event) => {
-      event.preventDefault()
-      void submit()
-    },
-  }, [
-    el('div', { class: 'composer-body' }, [textarea]),
-    el('div', { class: 'composer-foot' }, [
-      el('div', { class: 'composer-meta' }, [counter, reasonEl, pendingEl]),
-      el('div', { class: 'composer-actions' }, [cancelButton, submitButton]),
-    ]),
-  ])
-  const composerWrap = el('div', { class: 'composer-wrap' }, [composer])
 
-  const root = el('section', { class: 'view detail-view' }, [
-    headEl,
+  const composerWrap = el('div', { class: 'detail-foot' }, [
+    pendingEl,
+    el('div', { class: 'detail-composer' }, [composer.element]),
+  ])
+
+  const root = el('section', { class: 'detail' }, [
     bannersEl,
-    statusEl,
-    usageEl,
-    el('div', { class: 'entries-wrap' }, [entriesScroll, jumpButton]),
-    composerWrap,
+    el('div', { class: 'detail-body' }, [
+      el('div', { class: 'detail-main' }, [entriesScroll, jumpButton, composerWrap]),
+      drawer,
+    ]),
   ])
 
   // ── 数据加载 ────────────────────────────────────────────────────────
 
   async function loadInitial() {
     state.loading = true
-    renderAll()
+    renderBanners()
+    renderEntries()
+    updateComposer()
     try {
       const [summary, page] = await Promise.all([
         ctx.api.getSession(sessionId),
@@ -138,15 +130,20 @@ export function createSessionDetailView(ctx, sessionId) {
       state.loading = false
       ctx.lastSession = sessionId
       writeStored(ctx.storage, LAST_SESSION_KEY, sessionId)
-      renderAll()
+      renderChrome()
+      renderEntries()
+      updateComposer()
       connect(state.cursor)
+      maybeSubmitPending()
     } catch (error) {
       if (destroyed) return
       state.loading = false
       const described = describeError(error)
       if (isAuthError(described.code)) state.fatal = described
       else state.error = described
-      renderAll()
+      renderBanners()
+      renderEntries()
+      updateComposer()
     }
   }
 
@@ -163,7 +160,10 @@ export function createSessionDetailView(ctx, sessionId) {
       cursor: Math.max(0, Number(cursor ?? 0)),
       onState: (next) => {
         state.connection = next
-        if (next === 'open') scheduleSummaryRefresh()
+        if (next === 'open') {
+          scheduleSummaryRefresh()
+          maybeSubmitPending()
+        }
         renderChrome()
         updateComposer()
       },
@@ -187,8 +187,7 @@ export function createSessionDetailView(ctx, sessionId) {
           },
           event,
         )
-        const changed = next !== null && next !== undefined
-        if (!changed) return
+        if (next === null || next === undefined) return
         state.entries = next.entries
         state.summary = next.summary
         state.document = next.document
@@ -198,8 +197,13 @@ export function createSessionDetailView(ctx, sessionId) {
         if (event.kind === 'entries' && Array.isArray(event.entries)) {
           for (const entry of event.entries) {
             if (entry.type === 'assistant.message' || entry.type === 'system.notice') {
+              const wasRunning = state.turnRunning
               state.turnRunning = false
               if (state.pending?.phase === 'submitted') state.pending = null
+              if (wasRunning) {
+                ctx.notifyTurnDone()
+                ctx.refreshSessions()
+              }
             }
           }
         }
@@ -211,7 +215,7 @@ export function createSessionDetailView(ctx, sessionId) {
       onError: (error) => handleAttachError(error),
       onResync: () => {
         state.resyncNotice = '连接窗口已重置，正在重新拉取历史…'
-        renderChrome()
+        renderBanners()
         void reloadHistory()
       },
     })
@@ -231,12 +235,11 @@ export function createSessionDetailView(ctx, sessionId) {
       state.headSeq = Number(page.headSeq ?? state.headSeq)
       state.hasMore = page.hasMore === true
       state.resyncNotice = null
-      renderChrome()
+      renderBanners()
       renderEntries()
       await refreshSummary()
     } catch (error) {
-      if (destroyed) return
-      handleAttachError(error)
+      if (!destroyed) handleAttachError(error)
     }
   }
 
@@ -252,12 +255,9 @@ export function createSessionDetailView(ctx, sessionId) {
       state.pending = { phase: 'failed', error: described }
     }
     if (described.code === 'NETWORK_UNAVAILABLE') state.turnRunning = false
-    if (isAuthError(described.code)) {
-      state.fatal = described
-    } else {
-      state.composerError = described
-    }
-    renderChrome()
+    if (isAuthError(described.code)) state.fatal = described
+    else state.composerError = described
+    renderBanners()
     updateComposer()
   }
 
@@ -273,7 +273,7 @@ export function createSessionDetailView(ctx, sessionId) {
       const described = describeError(error)
       if (isAuthError(described.code)) {
         state.fatal = described
-        renderChrome()
+        renderBanners()
       }
     }
   }
@@ -329,55 +329,87 @@ export function createSessionDetailView(ctx, sessionId) {
     return null
   }
 
-  async function submit() {
-    const text = state.draft.trim()
-    if (text.length === 0) return
+  async function submit(text) {
     const reason = submitBlockedReason()
     if (reason !== null) {
       state.composerError = { title: '暂时不能提交', message: reason, action: null }
+      renderBanners()
       updateComposer()
-      return
+      return false
     }
-    if (attach === null) return
+    if (attach === null) return false
     state.pending = { phase: 'submitting', text }
     state.composerError = null
+    renderBanners()
     updateComposer()
     try {
       await attach.submit(text)
-      if (destroyed) return
+      if (destroyed) return false
       state.pending = { phase: 'submitted', text }
       state.turnRunning = true
       state.draft = ''
       ctx.drafts.delete(sessionId)
-      updateComposer()
+      ctx.refreshSessions()
       renderChrome()
+      updateComposer()
+      return true
     } catch (error) {
-      if (destroyed) return
+      if (destroyed) return false
       const described = describeError(error)
       state.pending = { phase: 'failed', error: described }
       if (isModelError(described.code)) state.modelBanner = described
       state.composerError = described
+      renderBanners()
       updateComposer()
-      renderChrome()
+      return false
     }
   }
 
-  async function cancelTurn() {
-    if (attach === null) return
-    if (!window.confirm('确认取消本轮执行？已完成的条目会保留。')) return
-    attach.cancel()
-    if (turnTimer !== null) clearTimeout(turnTimer)
-    turnTimer = setTimeout(() => {
-      turnTimer = null
-      state.turnRunning = false
-      void refreshSummary()
-      renderChrome()
-      updateComposer()
-    }, 800)
+  function maybeSubmitPending() {
+    const pending = ctx.pendingSubmit
+    if (pending === null || pending === undefined) return
+    if (pending.sessionId !== sessionId) return
+    if (state.loading || state.connection !== 'open') return
+    ctx.pendingSubmit = null
+    state.draft = pending.text
+    ctx.drafts.set(sessionId, pending.text)
+    composer.setValue(pending.text)
+    updateComposer()
+    void submit(pending.text)
   }
 
-  async function archive() {
-    if (!window.confirm('确认归档该会话？归档后只能查看，恢复后可继续。')) return
+  function cancelTurn() {
+    if (attach === null) return
+    confirmAction({
+      title: '取消本轮执行',
+      message: '已完成的条目会保留，未完成的部分不再继续。',
+      confirmText: '取消执行',
+      danger: true,
+      onConfirm: () => {
+        attach?.cancel()
+        if (turnTimer !== null) clearTimeout(turnTimer)
+        turnTimer = setTimeout(() => {
+          turnTimer = null
+          state.turnRunning = false
+          void refreshSummary()
+          renderChrome()
+          updateComposer()
+        }, 800)
+      },
+    })
+  }
+
+  function archive() {
+    confirmAction({
+      title: '归档会话',
+      message: '归档后只能查看，恢复后才能继续对话。',
+      confirmText: '归档',
+      danger: true,
+      onConfirm: () => void runArchive(),
+    })
+  }
+
+  async function runArchive() {
     try {
       const summary = await ctx.api.archive(sessionId)
       if (destroyed) return
@@ -385,15 +417,15 @@ export function createSessionDetailView(ctx, sessionId) {
       state.pending = null
       ctx.sessions.invalidate(false)
       ctx.sessions.invalidate(true)
+      ctx.refreshSessions()
       reconnect()
       renderChrome()
       updateComposer()
     } catch (error) {
-      if (!destroyed) {
-        state.composerError = describeError(error)
-        renderChrome()
-        updateComposer()
-      }
+      if (destroyed) return
+      state.composerError = describeError(error)
+      renderBanners()
+      updateComposer()
     }
   }
 
@@ -405,6 +437,7 @@ export function createSessionDetailView(ctx, sessionId) {
       state.modelBanner = null
       ctx.sessions.invalidate(false)
       ctx.sessions.invalidate(true)
+      ctx.refreshSessions()
       reconnect()
       renderChrome()
       updateComposer()
@@ -413,7 +446,7 @@ export function createSessionDetailView(ctx, sessionId) {
       const described = describeError(error)
       state.modelBanner = isModelError(described.code) ? described : state.modelBanner
       state.composerError = described
-      renderChrome()
+      renderBanners()
       updateComposer()
       void refreshSummary()
     }
@@ -428,12 +461,6 @@ export function createSessionDetailView(ctx, sessionId) {
   }
 
   // ── 渲染 ────────────────────────────────────────────────────────────
-
-  function renderAll() {
-    renderChrome()
-    renderEntries()
-    updateComposer()
-  }
 
   function readOnlyInfo() {
     if (state.fatal !== null) return null
@@ -450,109 +477,196 @@ export function createSessionDetailView(ctx, sessionId) {
 
   function renderChrome() {
     const summary = state.summary
-    const status = state.turnRunning ? 'running' : summary?.status ?? 'idle'
-    const connection = CONNECTION_META[state.connection] ?? CONNECTION_META.closed
-    const readOnly = readOnlyInfo()
+    ctx.setHeader({ connection: state.connection, readOnlyReason: readOnlyInfo(), title: summary?.title ?? '会话' })
+    renderBanners()
+    renderDrawer()
+  }
 
-    ctx.setHeader({ connection: state.connection, readOnlyReason: readOnly })
-
-    clear(headEl)
-    headEl.append(
-      el('div', { class: 'detail-head-main' }, [
-        button('返回列表', () => ctx.navigate({ name: 'list', sessionId: null }), { class: 'btn btn-quiet' }),
-        el('div', { class: 'detail-title-block' }, [
-          el('h1', {}, summary?.title ?? '未命名会话'),
-          el('p', { class: 'detail-sub' }, [
-            el('span', { class: 'mono' }, sessionId),
-            summary?.modelId === undefined ? null : el('span', {}, ` · ${summary.modelId}`),
-            summary?.provider === null || summary?.provider === undefined ? null : el('span', {}, ` · ${summary.provider}`),
-          ]),
-        ]),
-      ]),
-      el('div', { class: 'detail-head-actions' }, [
-        badge(STATUS_LABEL[status] ?? status, status === 'running' ? 'running' : status === 'archived' ? 'muted' : status === 'read-only' ? 'warning' : 'ok'),
-        summary === null ? null : button('刷新', () => void refreshSummary(), { class: 'btn btn-quiet' }),
-        summary === null || summary.role === 'viewer'
-          ? null
-          : summary.status === 'archived'
-            ? button('恢复会话', () => void resume(), { class: 'btn' })
-            : button('归档', () => void archive(), { class: 'btn btn-quiet' }),
-      ]),
-    )
-
-    clear(bannersEl)
+  function renderBanners() {
+    bannersEl.replaceChildren()
     if (state.fatal !== null) {
       bannersEl.append(
-        errorBanner(state.fatal, [button('返回列表', () => ctx.navigate({ name: 'list', sessionId: null }), { class: 'btn' })]),
+        banner('danger', state.fatal.title ?? '会话不可用', state.fatal.message, [
+          button('返回新建', () => ctx.navigate({ name: 'home', sessionId: null }), { class: 'btn btn-quiet btn-sm' }),
+        ]),
       )
     }
     if (state.error !== null && state.fatal === null) {
       bannersEl.append(
-        errorBanner(state.error, [button('重试', () => void loadInitial(), { class: 'btn' })]),
-      )
-    }
-    if (readOnly !== null) {
-      bannersEl.append(infoBanner(readOnly, 'warning'))
-    }
-    if (state.modelBanner !== null) {
-      bannersEl.append(
-        errorBanner(state.modelBanner, [
-          button('以其他模型新建会话', () => ctx.navigate({ name: 'new', sessionId: null }), { class: 'btn' }),
+        banner('danger', state.error.title ?? '加载失败', state.error.message, [
+          button('重试', () => void loadInitial(), { class: 'btn btn-quiet btn-sm' }),
         ]),
       )
     }
-    if (state.resyncNotice !== null) {
-      bannersEl.append(infoBanner(state.resyncNotice, 'info'))
-    }
-
-    clear(statusEl)
-    statusEl.append(
-      el('div', { class: 'status-item' }, [statusDot(connection.tone), connection.label]),
-      el('div', { class: 'status-item' }, ['执行位置 ', PLACEMENT_LABELS[summary?.placement] ?? summary?.placement ?? '未知']),
-      el('div', { class: 'status-item' }, ['审计 ', AUDIT_LABELS[summary?.auditTier] ?? summary?.auditTier ?? '未知']),
-      el('div', { class: 'status-item mono' }, summary?.placementReason ?? 'M1 进程内执行'),
-    )
-
-    clear(usageEl)
-    if (summary !== null) {
-      usageEl.append(
-        el('span', {}, `输入 ${formatTokens(summary.usage?.inputTokens)} tokens`),
-        el('span', {}, `输出 ${formatTokens(summary.usage?.outputTokens)} tokens`),
-        el('span', {}, `请求 ${summary.usage?.requests ?? 0} 次`),
-        el('span', { class: 'muted' }, `更新于 ${relativeTime(summary.updatedAt)}`),
+    const readOnly = readOnlyInfo()
+    if (readOnly !== null) bannersEl.append(banner('warning', '当前只读', readOnly))
+    if (state.modelBanner !== null) {
+      bannersEl.append(
+        banner('danger', state.modelBanner.title ?? '模型不可用', state.modelBanner.message, [
+          button('以其他模型新建', () => ctx.navigate({ name: 'home', sessionId: null }), { class: 'btn btn-quiet btn-sm' }),
+        ]),
       )
     }
+    if (state.resyncNotice !== null) bannersEl.append(banner('info', '正在重新同步', state.resyncNotice))
+    if (state.composerError !== null) {
+      bannersEl.append(
+        banner('danger', state.composerError.title ?? '操作失败', state.composerError.message, [
+          button('关闭', () => {
+            state.composerError = null
+            renderBanners()
+            updateComposer()
+          }, { class: 'btn btn-quiet btn-sm' }),
+        ]),
+      )
+    }
+  }
+
+  function renderDrawer() {
+    drawer.classList.toggle('is-hidden', !state.drawerOpen)
+    drawer.replaceChildren()
+    if (!state.drawerOpen) return
+    const summary = state.summary
+    const status = state.turnRunning ? 'running' : summary?.status ?? 'idle'
+    const model = ctx.models.snapshot().items.find((item) => item.id === summary?.modelId)
+    const context = Number(model?.contextWindow ?? 0)
+    const used = Number(summary?.usage?.inputTokens ?? 0)
+    const pct = context > 0 ? Math.min(100, Math.round((used / context) * 100)) : null
+
+    drawer.append(
+      el('header', { class: 'drawer-head' }, [
+        el('h2', {}, '会话信息'),
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'icon-btn',
+            title: '关闭面板',
+            attrs: { 'aria-label': '关闭会话信息' },
+            onClick: () => toggleInfo(false),
+          },
+          icon('x', 16),
+        ),
+      ]),
+      el('div', { class: 'drawer-block' }, [
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '状态'), el('span', { class: 'kv-value' }, STATUS_LABEL[status] ?? status)]),
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '模型'), el('span', { class: 'kv-value mono' }, summary?.modelId ?? '—')]),
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, 'Provider'), el('span', { class: 'kv-value' }, summary?.provider ?? '—')]),
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '执行位置'), el('span', { class: 'kv-value' }, PLACEMENT_LABELS[summary?.placement] ?? summary?.placement ?? '—')]),
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '审计等级'), el('span', { class: 'kv-value' }, AUDIT_LABELS[summary?.auditTier] ?? summary?.auditTier ?? '—')]),
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '会话 ID'), el('span', { class: 'kv-value mono break' }, sessionId)]),
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '更新时间'), el('span', { class: 'kv-value' }, relativeTime(summary?.updatedAt) || '—')]),
+      ]),
+      el('div', { class: 'drawer-block' }, [
+        el('h3', { class: 'drawer-title' }, '用量'),
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '输入 tokens'), el('span', { class: 'kv-value' }, formatTokens(summary?.usage?.inputTokens))]),
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '输出 tokens'), el('span', { class: 'kv-value' }, formatTokens(summary?.usage?.outputTokens))]),
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '请求次数'), el('span', { class: 'kv-value' }, String(summary?.usage?.requests ?? 0))]),
+        el('div', { class: 'kv' }, [
+          el('span', { class: 'kv-key' }, '上下文占用'),
+          el('span', { class: 'kv-value' }, pct === null ? '未知' : `${pct}% · ${formatTokens(used)} / ${formatTokens(context)}`),
+        ]),
+        el('p', { class: 'drawer-note' }, '用量由服务端记账，端侧只展示不计算配额；模型在创建后不可修改。'),
+      ]),
+      el('div', { class: 'drawer-foot' }, [
+        button('刷新', () => void refreshSummary(), { class: 'btn btn-quiet btn-sm' }),
+        summary === null || summary.role === 'viewer'
+          ? null
+          : summary.status === 'archived'
+            ? button('恢复会话', () => void resume(), { class: 'btn btn-primary btn-sm' })
+            : button('归档会话', () => void archive(), { class: 'btn btn-danger btn-sm' }),
+      ]),
+    )
+  }
+
+  function toggleInfo(next) {
+    state.drawerOpen = next === undefined ? !state.drawerOpen : next
+    renderDrawer()
   }
 
   function renderEntries() {
     const atBottom = isAtBottom()
     const previousTop = entriesScroll.scrollTop
-    clear(earlierWrap)
+    earlierWrap.replaceChildren()
     if (state.hasMore) {
       earlierWrap.append(
-        button(state.loadingEarlier ? '加载中…' : '加载更早', () => void loadEarlier(), {
-          class: 'btn btn-quiet',
+        button(state.loadingEarlier ? '加载中…' : '加载更早的消息', () => void loadEarlier(), {
+          class: 'btn btn-quiet btn-sm',
           disabled: state.loadingEarlier,
         }),
       )
     }
 
-    clear(entryList)
+    entryList.replaceChildren()
     if (state.loading) {
-      entryList.append(spinner('加载会话…'))
+      entryList.append(el('div', { class: 'thread-loading' }, [spinner('加载会话…')]))
       return
     }
     if (state.entries.length === 0) {
       entryList.append(
-        el('div', { class: 'empty-state' }, [
-          el('p', { class: 'empty-title' }, '还没有消息'),
-          el('p', { class: 'empty-detail' }, '在下方输入第一条指令开始；本版本工具执行与审批尚未启用。'),
+        el('div', { class: 'thread-empty' }, [
+          brandMark(44),
+          el('p', { class: 'thread-empty-title' }, '警伴'),
+          el('p', { class: 'thread-empty-text' }, '还没有消息。在下方输入第一条指令开始。'),
         ]),
       )
       return
     }
 
-    for (const item of buildItems(state.entries)) entryList.append(renderItem(item))
+    const items = buildItems(state.entries)
+    const nodes = []
+    let index = 0
+    while (index < items.length) {
+      const item = items[index]
+      if (item.kind === 'tool') {
+        const group = []
+        while (index < items.length && items[index].kind === 'tool') {
+          group.push(items[index])
+          index += 1
+        }
+        nodes.push(renderAssistant(null, group))
+        continue
+      }
+      index += 1
+      if (item.kind === 'user') {
+        nodes.push(
+          el('article', { class: 'msg msg-user' }, [
+            el('div', { class: 'bubble' }, item.text),
+            item.source === 'system' ? el('span', { class: 'msg-tag' }, '系统注入') : null,
+          ]),
+        )
+        continue
+      }
+      if (item.kind === 'assistant') {
+        const group = []
+        while (index < items.length && items[index].kind === 'tool') {
+          group.push(items[index])
+          index += 1
+        }
+        nodes.push(renderAssistant(item, group))
+        continue
+      }
+      if (item.kind === 'notice') {
+        nodes.push(
+          el('div', { class: `notice${item.level === 'warning' ? ' notice-warning' : ''}` }, [
+            icon(item.level === 'warning' ? 'alert' : 'info', 13),
+            el('span', {}, item.text),
+            item.code === null ? null : el('span', { class: 'mono notice-code' }, item.code),
+          ]),
+        )
+        continue
+      }
+      if (item.kind === 'reset') {
+        nodes.push(divider(`会话已重置${item.reason === null ? '' : `（${item.reason}）`}`))
+        continue
+      }
+      if (item.kind === 'handoff') {
+        nodes.push(divider(`会话移交：${item.from} → ${item.to}${item.summary.length === 0 ? '' : ` · ${item.summary}`}`))
+        continue
+      }
+      nodes.push(divider(`未识别条目：${item.type}`))
+    }
+    entryList.append(...nodes)
+
     if (atBottom) entriesScroll.scrollTop = entriesScroll.scrollHeight
     else entriesScroll.scrollTop = previousTop
     state.atBottom = isAtBottom()
@@ -560,127 +674,151 @@ export function createSessionDetailView(ctx, sessionId) {
     updateJump()
   }
 
-  function renderItem(item) {
-    if (item.kind === 'user') {
-      return el('article', { class: 'msg msg-user' }, [
-        el('header', { class: 'msg-head' }, [
-          el('span', {}, item.source === 'system' ? '系统注入' : '你'),
-          el('time', {}, formatTime(item.entry.at)),
-        ]),
-        el('div', { class: 'msg-text' }, item.text),
-      ])
-    }
-    if (item.kind === 'assistant') {
-      return el('article', { class: 'msg msg-assistant' }, [
-        el('header', { class: 'msg-head' }, [
-          el('span', {}, '助手'),
-          typeof item.entry.data?.model === 'string' ? el('span', { class: 'mono' }, item.entry.data.model) : null,
-          el('time', {}, formatTime(item.entry.at)),
-        ]),
-        el('div', { class: 'msg-text' }, item.text),
-      ])
-    }
-    if (item.kind === 'tool') {
-      const status = toolStatus(item.result)
-      const summary = item.result === null ? '' : String(item.result.data?.summary ?? '')
-      const expanded = state.expanded.has(String(item.entry.id))
-      const body = []
-      if (summary.length > 0) {
-        body.push(
-          el('pre', { class: `tool-summary mono${expanded ? ' is-expanded' : ''}` }, summary),
-          el(
-            'button',
-            {
-              type: 'button',
-              class: 'link-button',
-              onClick: () => {
-                if (expanded) state.expanded.delete(String(item.entry.id))
-                else state.expanded.add(String(item.entry.id))
-                renderEntries()
-              },
-            },
-            expanded ? '收起' : '展开全部',
-          ),
-        )
-      } else {
-        body.push(el('p', { class: 'muted small' }, '本版本只投影工具调用，不执行工具，因此没有结果。'))
-      }
-      return el('article', { class: 'tool-card' }, [
-        el('header', { class: 'tool-head' }, [
-          el('span', { class: 'mono tool-name' }, item.tool),
-          badge(status.label, status.tone),
-          el('span', { class: 'mono muted small' }, shortId(item.callId, 12)),
-          el('time', { class: 'muted small' }, formatTime(item.entry.at)),
-        ]),
-        ...body,
-      ])
-    }
-    if (item.kind === 'notice') {
-      return el('div', { class: `notice ${item.level === 'warning' ? 'notice-warning' : 'notice-info'}` }, [
-        el('span', {}, item.text),
-        item.code === null ? null : el('span', { class: 'mono muted small' }, item.code),
-      ])
-    }
-    if (item.kind === 'reset') {
-      return el('div', { class: 'notice notice-info' }, `会话已重置${item.reason === null ? '' : `（${item.reason}）`}`)
-    }
-    if (item.kind === 'handoff') {
-      return el('div', { class: 'notice notice-info' }, `会话移交：${item.from} → ${item.to}${item.summary.length === 0 ? '' : ` · ${item.summary}`}`)
-    }
-    return el('div', { class: 'notice notice-info' }, [
-      el('span', {}, `未识别条目：${item.type}`),
-      el('time', { class: 'muted small' }, formatTime(item.entry.at)),
+  function renderAssistant(item, tools) {
+    const body = []
+    const nameRow = el('div', { class: 'msg-name' }, [
+      el('span', {}, '警伴'),
+      item?.entry?.at === undefined ? null : el('time', { class: 'msg-time' }, formatTime(item.entry.at)),
     ])
+    body.push(nameRow)
+    if (tools.length > 0) body.push(renderSteps(tools))
+    if (item !== null) {
+      body.push(el('div', { class: 'msg-text' }, item.text))
+      body.push(
+        el('div', { class: 'msg-actions' }, [
+          copyButton(item.text),
+        ]),
+      )
+    }
+    return el('article', { class: 'msg msg-assist' }, [
+      el('div', { class: 'msg-avatar' }, brandMark(26)),
+      el('div', { class: 'msg-body' }, body),
+    ])
+  }
+
+  function renderSteps(tools) {
+    const id = String(tools[0]?.entry?.id ?? tools[0]?.callId ?? '')
+    const collapsed = state.collapsed.has(id)
+    const head = el('button', {
+      type: 'button',
+      class: 'steps-head',
+      attrs: { 'aria-expanded': String(!collapsed) },
+      onClick: () => {
+        if (collapsed) state.collapsed.delete(id)
+        else state.collapsed.add(id)
+        renderEntries()
+      },
+    }, [
+      icon('sparkles', 13),
+      el('span', {}, `执行过程 · ${tools.length} 步`),
+      el('span', { class: 'steps-chevron' }, icon(collapsed ? 'chevronRight' : 'chevronDown', 13)),
+    ])
+    const node = el('div', { class: `steps${collapsed ? ' is-collapsed' : ''}` }, [head])
+    if (!collapsed) {
+      const list = el('div', { class: 'steps-body' })
+      for (const tool of tools) {
+        const status = toolStatus(tool.result)
+        const detail = tool.result === null ? '' : String(tool.result.data?.summary ?? '')
+        list.append(
+          el('div', { class: 'step' }, [
+            el('span', { class: `step-icon step-${status.tone}` }, status.tone === 'ok' ? icon('check', 11) : icon(status.tone === 'failed' ? 'x' : 'sparkles', 11)),
+            el('div', { class: 'step-main' }, [
+              el('div', { class: 'step-title' }, tool.tool),
+              el('div', { class: 'step-detail' }, [el('span', {}, status.label), detail.length === 0 ? null : el('span', { class: 'mono' }, ` · ${detail}`)]),
+            ]),
+          ]),
+        )
+      }
+      node.append(list)
+    }
+    return node
+  }
+
+  function copyButton(text) {
+    const node = el(
+      'button',
+      {
+        type: 'button',
+        class: 'msg-action',
+        title: '复制内容',
+        attrs: { 'aria-label': '复制内容' },
+        onClick: () => {
+          const done = () => {
+            node.replaceChildren(icon('check', 14))
+            if (copiedTimer !== null) clearTimeout(copiedTimer)
+            copiedTimer = setTimeout(() => {
+              copiedTimer = null
+              node.replaceChildren(icon('copy', 14))
+            }, 1400)
+          }
+          const clipboard = globalThis.navigator?.clipboard
+          if (clipboard?.writeText !== undefined) {
+            clipboard.writeText(text).then(done).catch(() => undefined)
+            return
+          }
+          const area = el('textarea', { class: 'sr-only' })
+          area.value = text
+          document.body.append(area)
+          area.select()
+          try {
+            document.execCommand('copy')
+            done()
+          } finally {
+            area.remove()
+          }
+        },
+      },
+      icon('copy', 14),
+    )
+    return node
   }
 
   function updateComposer() {
-    if (textarea.value !== state.draft) textarea.value = state.draft
-    const reason = submitBlockedReason()
-    const submitting = state.pending?.phase === 'submitting'
-    submitButton.disabled = reason !== null || state.draft.trim().length === 0 || submitting
-    submitButton.textContent = submitting ? '提交中…' : '发送'
-    const showCancel = (state.turnRunning || state.summary?.status === 'running') && state.fatal === null
-    cancelButton.classList.toggle('is-hidden', !showCancel)
-    reasonEl.textContent = reason ?? ''
-    reasonEl.classList.toggle('is-hidden', reason === null || state.draft.trim().length === 0)
-    if (state.pending?.phase === 'submitted') pendingEl.textContent = '已提交，等待回显…'
-    else if (state.pending?.phase === 'failed') pendingEl.textContent = state.pending.error?.title ?? '提交失败'
-    else pendingEl.textContent = ''
-    if (state.composerError !== null && state.draft.trim().length > 0) {
-      reasonEl.textContent = state.composerError.message ?? state.composerError.title ?? ''
-      reasonEl.classList.remove('is-hidden')
-    }
-    updateCounter()
-    renderComposerBanner()
-  }
-
-  function updateCounter() {
-    const estimate = estimateTokens(state.draft)
-    const limit = Number(ctx.meta.limits?.maxInputChars ?? 8000)
-    const over = state.draft.length > limit
-    counter.textContent = `${state.draft.length} 字符 · 约 ${formatTokens(estimate)} tokens${over ? ` · 超出上限 ${limit}` : ''}`
-    counter.classList.toggle('is-warning', over)
-  }
-
-  function renderComposerBanner() {
-    const previous = composerWrap.querySelector('.composer-banner')
-    if (previous !== null) previous.remove()
-    const error = state.composerError
-    if (error === null) return
-    const node = el('div', { class: 'composer-banner' }, [
-      el('span', { class: 'banner-inline' }, [el('strong', {}, error.title ?? '出错'), error.message === undefined ? null : ` ${error.message}`]),
-      button('关闭', () => {
-        state.composerError = null
-        updateComposer()
-      }, { class: 'link-button' }),
-    ])
-    composerWrap.insertBefore(node, composer)
+    composer.setPending(
+      state.pending?.phase === 'submitted'
+        ? '已提交，等待回显…'
+        : state.pending?.phase === 'submitting'
+          ? '提交中…'
+          : state.pending?.phase === 'failed'
+            ? state.pending.error?.title ?? '提交失败'
+            : '',
+    )
+    composer.setCancelVisible((state.turnRunning || state.summary?.status === 'running') && state.fatal === null)
+    const summary = state.summary
+    const modelName = ctx.models.snapshot().items.find((item) => item.id === summary?.modelId)?.displayName
+    composer.setModel(
+      summary === null
+        ? null
+        : { label: modelName ?? summary.modelId ?? '未知模型', hint: summary.provider ?? '' },
+    )
+    const model = ctx.models.snapshot().items.find((item) => item.id === summary?.modelId)
+    const context = Number(model?.contextWindow ?? 0)
+    const used = Number(summary?.usage?.inputTokens ?? 0)
+    composer.setUsage(
+      summary === null || context <= 0
+        ? null
+        : {
+            label: `${Math.min(100, Math.round((used / context) * 100))}%`,
+            pct: Math.min(100, (used / context) * 100),
+            title: `本会话输入 ${formatTokens(used)} tokens / 上下文窗口 ${formatTokens(context)}`,
+          },
+    )
+    const connection = CONNECTION_META[state.connection] ?? CONNECTION_META.closed
+    pendingEl.replaceChildren(
+      statusDot(connection.tone),
+      el('span', {}, connection.label),
+    )
+    pendingEl.classList.remove('is-hidden')
+    composer.refresh()
   }
 
   function updateJump() {
     const visible = !state.atBottom || state.unread > 0
     jumpButton.classList.toggle('is-hidden', !visible)
-    jumpButton.textContent = state.unread > 0 ? `回到最新（${state.unread} 条未读）` : '回到最新'
+    jumpButton.replaceChildren(
+      icon('chevronDown', 14),
+      el('span', {}, state.unread > 0 ? `${state.unread} 条新消息` : '回到最新'),
+    )
   }
 
   function isAtBottom() {
@@ -695,18 +833,34 @@ export function createSessionDetailView(ctx, sessionId) {
     }
   })
 
+  function banner(tone, title, message, actions = []) {
+    return el('div', { class: `banner banner-${tone}`, attrs: { role: tone === 'danger' ? 'alert' : 'status' } }, [
+      el('div', { class: 'banner-text' }, [
+        el('strong', {}, title),
+        message === undefined || message === null ? null : el('span', {}, message),
+      ]),
+      actions.length === 0 ? null : el('div', { class: 'banner-actions' }, actions),
+    ])
+  }
+
+  function divider(text) {
+    return el('div', { class: 'thread-divider' }, [el('span', { class: 'line' }), el('span', {}, text), el('span', { class: 'line' })])
+  }
+
   return {
     element: root,
+    hasInfoPanel: true,
+    toggleInfo,
     mount() {
-      textarea.value = state.draft
-      updateCounter()
-      renderAll()
+      renderEntries()
+      updateComposer()
       void loadInitial()
     },
     destroy() {
       destroyed = true
       if (summaryTimer !== null) clearTimeout(summaryTimer)
       if (turnTimer !== null) clearTimeout(turnTimer)
+      if (copiedTimer !== null) clearTimeout(copiedTimer)
       if (attach !== null) attach.stop()
       attach = null
       ctx.currentAttach = null

@@ -40,6 +40,8 @@ export class AttachClient {
     this.createId = options.createId ?? defaultId
 
     this.state = 'closed'
+    this.ready = false
+    this.outbox = []
     this.cursor = Number(options.cursor ?? 0)
     this.epoch = null
     this.role = 'editor'
@@ -76,6 +78,8 @@ export class AttachClient {
 
   stop() {
     this.stopped = true
+    this.ready = false
+    this.outbox.length = 0
     this.clearRetry()
     this.stopPing()
     this.rejectAcks(new ClientError('NETWORK_UNAVAILABLE', '连接已关闭', { retryable: false }))
@@ -139,6 +143,7 @@ export class AttachClient {
       return
     }
     this.setState(this.attempt === 0 ? 'connecting' : 'reconnecting')
+    this.ready = false
     let socket
     try {
       socket = new this.WebSocketImpl(this.url)
@@ -150,9 +155,11 @@ export class AttachClient {
     socket.onopen = () => {
       if (this.socket !== socket) return
       this.attempt = 0
-      this.setState('open')
+      // hello 必须先于任何业务帧：服务端只认 hello 之后建立的会话订阅。
+      this.ready = false
       this.sendHello()
       this.startPing()
+      this.setState('open')
     }
     socket.onmessage = (message) => {
       if (this.socket !== socket) return
@@ -164,6 +171,8 @@ export class AttachClient {
     socket.onclose = () => {
       if (this.socket !== socket) return
       this.socket = null
+      this.ready = false
+      this.outbox.length = 0
       this.stopPing()
       this.rejectAcks(new ClientError('NETWORK_UNAVAILABLE', '连接中断，当前只读', { retryable: true }))
       if (!this.stopped && !this.fatal) this.scheduleReconnect()
@@ -182,12 +191,27 @@ export class AttachClient {
 
   send(frame) {
     if (this.socket === null) return false
+    // welcome 之前的业务帧先入队：hello 的订阅建立是异步的，提前发送会被服务端拒绝。
+    if (!this.ready && frame.type !== 'hello') {
+      this.outbox.push(frame)
+      return true
+    }
+    return this.write(frame)
+  }
+
+  write(frame) {
+    if (this.socket === null) return false
     try {
       this.socket.send(JSON.stringify(frame))
       return true
     } catch {
       return false
     }
+  }
+
+  flushOutbox() {
+    const frames = this.outbox.splice(0)
+    for (const frame of frames) this.write(frame)
   }
 
   handleMessage(raw) {
@@ -200,6 +224,7 @@ export class AttachClient {
     if (frame === null || typeof frame !== 'object') return
 
     if (frame.type === 'welcome') {
+      this.ready = true
       const epoch = Number.isFinite(Number(frame.epoch)) ? Number(frame.epoch) : null
       const epochChanged = this.epoch !== null && epoch !== null && epoch !== this.epoch
       if (epoch !== null) this.epoch = epoch
@@ -217,6 +242,7 @@ export class AttachClient {
         this.onResync(pending)
       }
       if (epochChanged) this.onResync({ reason: 'epoch', fromSeq: Number(frame.fromSeq ?? 0) })
+      this.flushOutbox()
       return
     }
 

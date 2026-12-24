@@ -1,3 +1,4 @@
+import { describeError } from './core/errors.js'
 import {
   CLIENT_VERSION,
   IDENTITY_KEY,
@@ -10,43 +11,55 @@ import {
   safeSessionStorage,
   writeStored,
 } from './core/config.js'
-import { describeError } from './core/errors.js'
 import { createApi } from './core/http.js'
 import { createModelsController } from './core/models.js'
+import { createPrefs } from './core/prefs.js'
+import { playSound } from './core/sound.js'
 import { createSessionsController } from './core/store.js'
-import { badge, button, el, errorBanner, statusDot } from './ui/dom.js'
+import { button, el } from './ui/dom.js'
+import { brandMark, icon } from './ui/icons.js'
+import { closePopover, confirmAction, menuDivider, menuItem, openPopover } from './ui/menu.js'
+import { createHomeView } from './views/home.js'
 import { createIdentityView } from './views/identity.js'
-import { createNewSessionView } from './views/new-session.js'
+import { PLACEHOLDER_PAGES, createPlaceholderView } from './views/placeholder.js'
 import { createSessionDetailView } from './views/session-detail.js'
-import { createSessionListView } from './views/session-list.js'
-import { createSettingsView } from './views/settings.js'
+import { createSettingsModal } from './views/settings.js'
 
-const CONNECTION_META = {
-  connecting: { label: '连接中', tone: 'pending' },
-  open: { label: '已连接', tone: 'ok' },
-  reconnecting: { label: '重连中 · 只读', tone: 'warning' },
-  closed: { label: '已断开', tone: 'muted' },
-}
-
+const BASE_TITLE = '警伴 · 个人控制台'
 const ROLE_LABELS = { owner: '所有者', admin: '管理员', member: '成员', viewer: '只读' }
+const NAV_ITEMS = [
+  { key: 'expert', label: '专家', icon: 'cap' },
+  { key: 'skills', label: '技能', icon: 'sparkles' },
+  { key: 'connectors', label: '连接器', icon: 'plug' },
+]
 
 const root = document.getElementById('root')
 const runtimeInfo = detectRuntime()
 const endpoints = resolveEndpoints(window.location)
 const storage = safeSessionStorage()
+const prefs = createPrefs(window)
 const baseApi = createApi({ baseUrl: endpoints.apiBase, runtime: runtimeInfo.runtime, version: CLIENT_VERSION })
+const layer = el('div', { id: 'layer' })
+document.body.append(layer)
 
 let meta = null
 let currentView = null
 let shell = null
+let settingsModal = null
+let baseHash = '#/'
 let metaFetchedAt = 0
 let restoreToken = 0
+let archivedLoaded = false
+let sessionsSignature = ''
+let notifyPending = false
 
+const collapsedGroups = new Set(['archived'])
 const ctx = {
   runtime: runtimeInfo.runtime,
   hostVersion: runtimeInfo.hostVersion,
   attachUrl: endpoints.attachUrl,
   storage,
+  prefs,
   drafts: new Map(),
   meta: null,
   member: null,
@@ -55,12 +68,18 @@ const ctx = {
   sessions: null,
   currentAttach: null,
   lastSession: null,
+  selectedModelId: null,
+  homeMode: 'work',
+  pendingSubmit: null,
   navigate,
   openSession,
   login,
   logout,
   setHeader,
   noteGlobalReadOnly,
+  refreshSessions,
+  notifyTurnDone,
+  openSettings,
 }
 
 // ── 启动 ──────────────────────────────────────────────────────────────
@@ -102,7 +121,13 @@ function renderBootError(error) {
     el('div', { class: 'boot-screen' }, [
       el('div', { class: 'boot-card boot-error' }, [
         el('h1', {}, '无法连接控制面'),
-        errorBanner(described, [button('重试', () => void boot(), { class: 'btn btn-primary' })]),
+        el('div', { class: 'banner banner-danger', attrs: { role: 'alert' } }, [
+          el('div', { class: 'banner-text' }, [
+            el('strong', {}, described.title ?? '连接失败'),
+            described.message === undefined ? null : el('span', {}, described.message),
+          ]),
+        ]),
+        button('重试', () => void boot(), { class: 'btn btn-primary' }),
         el('p', { class: 'muted small' }, '确认控制面已启动，并且以 POBUDDY_APP_UI_ENABLED=1 开启端侧入口。'),
       ]),
     ]),
@@ -115,13 +140,16 @@ function renderGate() {
     currentView = null
   }
   shell = null
+  sessionsSignature = ''
   ctx.currentAttach = null
   ctx.member = null
   ctx.api = null
   ctx.models = null
   ctx.sessions = null
+  document.title = BASE_TITLE
   const view = createIdentityView(ctx)
   root.replaceChildren(view.element)
+  view.mount()
 }
 
 // ── 登录 / 登出 ───────────────────────────────────────────────────────
@@ -139,25 +167,28 @@ function login(memberId, options = {}) {
   })
   ctx.models = createModelsController({ api: ctx.api })
   ctx.sessions = createSessionsController({ api: ctx.api })
+  ctx.sessions.subscribe(() => renderSessions())
   renderShell()
   void ctx.models.refresh({ force: true }).catch(() => undefined)
-  if (
-    options.restore === true &&
-    (window.location.hash === '' || window.location.hash === '#/' || window.location.hash === '#/sessions')
-  ) {
+  void ctx.sessions.load(false).catch(() => undefined)
+
+  const hash = window.location.hash
+  if (options.restore === true && (hash === '' || hash === '#/' || hash === '#/sessions')) {
     void restoreLastSession()
-  } else if (window.location.hash === '' || window.location.hash === '#/') {
-    navigate({ name: 'list', sessionId: null })
-  } else {
-    handleRoute()
+    return
   }
+  if (hash === '' || hash === '#/') {
+    navigate({ name: 'home', sessionId: null })
+    return
+  }
+  handleRoute()
 }
 
 async function restoreLastSession() {
   const token = ++restoreToken
   const last = readStored(storage, LAST_SESSION_KEY)
   if (last === null) {
-    navigate({ name: 'list', sessionId: null })
+    navigate({ name: 'home', sessionId: null })
     return
   }
   try {
@@ -167,12 +198,14 @@ async function restoreLastSession() {
   } catch {
     if (token !== restoreToken) return
     writeStored(storage, LAST_SESSION_KEY, null)
-    navigate({ name: 'list', sessionId: null })
+    navigate({ name: 'home', sessionId: null })
   }
 }
 
 function logout() {
   restoreToken += 1
+  closeSettings(true)
+  closePopover()
   if (currentView !== null) {
     currentView.destroy()
     currentView = null
@@ -185,6 +218,8 @@ function logout() {
   ctx.models?.reset()
   ctx.sessions?.reset()
   ctx.lastSession = null
+  ctx.pendingSubmit = null
+  ctx.selectedModelId = null
   writeStored(storage, IDENTITY_KEY, null)
   writeStored(storage, LAST_SESSION_KEY, null)
   history.replaceState(null, '', window.location.pathname)
@@ -194,73 +229,155 @@ function logout() {
 // ── 壳层 ──────────────────────────────────────────────────────────────
 
 function renderShell() {
-  const main = el('main', { class: 'main', id: 'main' })
-  const connBadge = el('span', { class: 'conn conn-closed', id: 'conn-badge' })
+  const titleEl = el('div', { class: 'topbar-title' })
   const globalBanner = el('div', { class: 'global-banner is-hidden', id: 'global-banner', attrs: { role: 'status' } })
+  const main = el('main', { class: 'main', id: 'main' })
 
-  const navNew = el('button', {
-    type: 'button',
-    class: 'btn btn-primary btn-block',
-    onClick: () => navigate({ name: 'new', sessionId: null }),
-  }, '新建会话')
-  const navList = el('button', {
-    type: 'button',
-    class: 'nav-item',
-    onClick: () => navigate({ name: 'list', sessionId: null }),
-  }, '会话')
-  const navSettings = el('button', {
-    type: 'button',
-    class: 'nav-item',
-    onClick: () => navigate({ name: 'settings', sessionId: null }),
-  }, '设置与关于')
+  const expandButton = el(
+    'button',
+    {
+      type: 'button',
+      class: 'icon-btn is-hidden',
+      title: '展开侧栏',
+      attrs: { 'aria-label': '展开侧栏' },
+      onClick: () => setSidebar(true),
+    },
+    icon('menu', 17),
+  )
 
-  const header = el('header', { class: 'app-header' }, [
-    el('div', { class: 'brand' }, [
-      el('span', { class: 'brand-mark', attrs: { 'aria-hidden': 'true' } }, 'P'),
-      el('div', { class: 'brand-text' }, [
-        el('strong', {}, 'Pobuddy'),
-        el('span', { class: 'brand-sub' }, '会话工作台'),
-      ]),
-    ]),
-    el('div', { class: 'header-badges' }, [
-      badge(meta?.envLabel ?? '测试环境', 'neutral'),
-      badge('测试形态', 'warning'),
-    ]),
-    el('div', { class: 'header-right' }, [
-      connBadge,
-      el('div', { class: 'identity-chip' }, [
-        el('span', { class: 'identity-name' }, ctx.member?.name ?? ''),
-        el('span', { class: 'identity-role' }, ROLE_LABELS[ctx.member?.role] ?? ctx.member?.role ?? ''),
-      ]),
-    ]),
+  const infoButton = el(
+    'button',
+    {
+      type: 'button',
+      class: 'icon-btn is-hidden',
+      title: '会话信息',
+      attrs: { 'aria-label': '会话信息' },
+      onClick: () => currentView?.toggleInfo?.(),
+    },
+    icon('panel', 17),
+  )
+  const settingsButton = el(
+    'button',
+    {
+      type: 'button',
+      class: 'icon-btn',
+      title: '设置 (Ctrl+,)',
+      attrs: { 'aria-label': '设置' },
+      onClick: () => openSettings(),
+    },
+    icon('gear', 17),
+  )
+  const avatarButton = el(
+    'button',
+    {
+      type: 'button',
+      class: 'avatar',
+      title: '个人中心',
+      attrs: { 'aria-label': '个人中心' },
+      onClick: () => openProfile(avatarButton),
+    },
+    (ctx.member?.name ?? '警').slice(0, 1),
+  )
+
+  const topbar = el('header', { class: 'topbar' }, [
+    expandButton,
+    titleEl,
+    el('div', { class: 'topbar-actions' }, [infoButton, settingsButton, avatarButton]),
   ])
+
+  const navNode = el('nav', { class: 'sb-nav', attrs: { 'aria-label': '功能入口' } })
+  const sessionArea = el('div', { class: 'sb-scroll' })
+  const collapseButton = el(
+    'button',
+    {
+      type: 'button',
+      class: 'icon-btn',
+      title: '收起侧栏',
+      attrs: { 'aria-label': '收起侧栏' },
+      onClick: () => setSidebar(false),
+    },
+    icon('panel', 17),
+  )
+  const searchButton = el(
+    'button',
+    {
+      type: 'button',
+      class: 'icon-btn',
+      title: '全局搜索 (Ctrl+K)',
+      attrs: { 'aria-label': '全局搜索' },
+      onClick: () => openSearch(),
+    },
+    icon('search', 17),
+  )
 
   const sidebar = el('aside', { class: 'sidebar' }, [
-    navNew,
-    el('nav', { class: 'nav', attrs: { 'aria-label': '主导航' } }, [navList, navSettings]),
-    el('div', { class: 'sidebar-foot' }, [
-      el('span', { class: 'badge badge-warning' }, '开发身份'),
-      el('p', {}, '非生产可用'),
-      el('p', { class: 'muted small' }, `v${meta?.version ?? CLIENT_VERSION}`),
+    el('div', { class: 'sb-head' }, [
+      el('div', { class: 'brand' }, [brandMark(28), el('span', { class: 'brand-text' }, '警伴')]),
+      searchButton,
+      collapseButton,
+    ]),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'sb-new',
+        onClick: () => navigate({ name: 'home', sessionId: null }),
+      },
+      [icon('squarePlus', 16), el('span', {}, '新建会话')],
+    ),
+    navNode,
+    sessionArea,
+    el('div', { class: 'sb-foot' }, [
+      el('span', { class: 'sb-env' }, meta?.envLabel ?? '测试环境'),
+      el('span', { class: 'sb-version mono' }, `v${meta?.version ?? CLIENT_VERSION}`),
     ]),
   ])
 
-  const layout = el('div', { class: 'app-body' }, [sidebar, main])
-  root.replaceChildren(el('div', { class: 'app-shell' }, [header, globalBanner, layout]))
+  const workspace = el('div', { class: 'workspace' }, [topbar, globalBanner, main])
+  const element = el('div', { class: 'app-shell' }, [sidebar, workspace])
+  root.replaceChildren(element)
 
-  const info = CONNECTION_META.closed
-  connBadge.replaceChildren(statusDot(info.tone), info.label)
+  shell = { element, sidebar, main, titleEl, globalBanner, navNode, sessionArea, expandButton, infoButton, settingsButton, avatarButton, collapseButton }
+  renderNav()
+  setSidebar(prefs.get('sidebar') === 'open', { focus: false })
+  setHeader({ readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
+  renderSessions()
+}
 
-  shell = { main, connBadge, globalBanner, navNew, navList, navSettings }
-  setHeader({ connection: 'closed', readOnlyReason: null })
+function renderNav() {
+  if (shell === null) return
+  const route = parseRoute(window.location.hash)
+  shell.navNode.replaceChildren(
+    ...NAV_ITEMS.map((item) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          class: `sb-nav-item${route.name === item.key ? ' is-active' : ''}`,
+          onClick: () => navigate({ name: item.key, sessionId: null }),
+        },
+        [icon(item.icon, 17), el('span', {}, item.label)],
+      ),
+    ),
+  )
+}
+
+function setSidebar(open, options = {}) {
+  if (shell === null) return
+  prefs.set('sidebar', open ? 'open' : 'closed')
+  shell.element.classList.toggle('sidebar-closed', !open)
+  shell.expandButton.classList.toggle('is-hidden', open)
+  if (options.focus !== false) {
+    if (open) shell.collapseButton.focus()
+    else shell.expandButton.focus()
+  }
 }
 
 function setHeader(patch = {}) {
   if (shell === null) return
-  if (patch.connection !== undefined) {
-    const info = CONNECTION_META[patch.connection] ?? CONNECTION_META.closed
-    shell.connBadge.className = `conn conn-${patch.connection}`
-    shell.connBadge.replaceChildren(statusDot(info.tone), info.label)
+  if (patch.title !== undefined) {
+    shell.titleEl.textContent = patch.title
+    document.title = patch.title === '' ? BASE_TITLE : `${patch.title} · 警伴`
   }
   if ('readOnlyReason' in patch) {
     const reason = patch.readOnlyReason ?? (meta?.readOnly === true ? '服务端只读维护中' : null)
@@ -269,12 +386,10 @@ function setHeader(patch = {}) {
       shell.globalBanner.replaceChildren()
     } else {
       shell.globalBanner.classList.remove('is-hidden')
-      shell.globalBanner.replaceChildren(
-        el('strong', {}, '当前只读'),
-        el('span', {}, reason),
-      )
+      shell.globalBanner.replaceChildren(icon('lock', 14), el('strong', {}, '当前只读'), el('span', {}, reason))
     }
   }
+  shell.infoButton.classList.toggle('is-hidden', currentView?.hasInfoPanel !== true)
 }
 
 function noteGlobalReadOnly() {
@@ -282,6 +397,413 @@ function noteGlobalReadOnly() {
   meta = { ...meta, readOnly: true }
   ctx.meta = meta
   setHeader({ readOnlyReason: '服务端只读维护中' })
+}
+
+// ── 会话侧栏 ──────────────────────────────────────────────────────────
+
+function renderSessions() {
+  if (shell === null || ctx.sessions === null) return
+  const active = ctx.sessions.snapshot(false)
+  const archived = ctx.sessions.snapshot(true)
+  const signature = JSON.stringify([
+    active.status,
+    active.items.map((item) => [item.id, item.title, item.status, item.updatedAt]),
+    archived.status,
+    archived.items.map((item) => [item.id, item.title, item.status, item.updatedAt]),
+    archivedLoaded,
+    [...collapsedGroups],
+    parseRoute(window.location.hash).sessionId,
+  ])
+  if (signature === sessionsSignature) return
+  sessionsSignature = signature
+
+  const route = parseRoute(window.location.hash)
+  const activeView = route.name === 'detail' ? route.sessionId : null
+  const fragment = document.createDocumentFragment()
+
+  fragment.append(
+    sessionGroup({
+      key: 'workspace',
+      label: meta?.workspaceLabel ?? '测试工作区',
+      items: active.items,
+      status: active.status,
+      emptyText: '暂无会话',
+      activeId: activeView,
+      archived: false,
+      nextCursor: active.nextCursor,
+      loadingMore: active.status === 'loadingMore',
+    }),
+  )
+
+  fragment.append(
+    sessionGroup({
+      key: 'archived',
+      label: '归档',
+      items: archivedLoaded ? archived.items : [],
+      status: archivedLoaded ? archived.status : 'idle',
+      emptyText: archivedLoaded ? '暂无归档会话' : '展开后加载归档会话',
+      activeId: activeView,
+      archived: true,
+      nextCursor: archived.nextCursor,
+      loadingMore: archived.status === 'loadingMore',
+      count: archivedLoaded ? archived.items.length : null,
+    }),
+  )
+
+  shell.sessionArea.replaceChildren(fragment)
+}
+
+function sessionGroup(options) {
+  const collapsed = collapsedGroups.has(options.key)
+  const head = el(
+    'button',
+    {
+      type: 'button',
+      class: 'sb-group-head',
+      attrs: { 'aria-expanded': String(!collapsed) },
+      onClick: () => {
+        if (collapsed) collapsedGroups.delete(options.key)
+        else collapsedGroups.add(options.key)
+        if (options.key === 'archived' && !archivedLoaded && collapsed) {
+          archivedLoaded = true
+          void ctx.sessions.load(true).catch(() => undefined)
+        }
+        sessionsSignature = ''
+        renderSessions()
+      },
+    },
+    [
+      el('span', { class: 'group-chevron' }, icon(collapsed ? 'chevronRight' : 'chevronDown', 13)),
+      el('span', { class: 'group-icon' }, icon(options.archived ? 'lock' : 'folder', 14)),
+      el('span', { class: 'group-title' }, options.label),
+      options.count === null || options.count === undefined ? null : el('span', { class: 'group-count' }, String(options.count)),
+    ],
+  )
+
+  const body = el('div', { class: `sb-rows${collapsed ? ' is-hidden' : ''}` })
+
+  if (!collapsed) {
+    if (options.status === 'loading' && options.items.length === 0) {
+      body.append(
+        el('div', { class: 'sb-skeleton' }),
+        el('div', { class: 'sb-skeleton short' }),
+      )
+    } else if (options.items.length === 0) {
+      body.append(el('div', { class: 'sb-empty' }, options.emptyText))
+    } else {
+      for (const item of options.items) body.append(sessionRow(item, options))
+      if (options.nextCursor !== null && options.nextCursor !== undefined) {
+        body.append(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'sb-more',
+              disabled: options.loadingMore,
+              onClick: () => void ctx.sessions.loadMore(options.archived).catch(() => undefined),
+            },
+            options.loadingMore ? '加载中…' : '加载更多',
+          ),
+        )
+      }
+    }
+  }
+
+  if (options.key === 'archived' && !collapsed && !archivedLoaded) {
+    archivedLoaded = true
+    void ctx.sessions.load(true).catch(() => undefined)
+  }
+
+  return el('section', { class: 'sb-group' }, [head, body])
+}
+
+function sessionRow(item, options) {
+  const active = options.activeId === item.id
+  const dot = item.status === 'running' ? 'is-running' : item.status === 'read-only' ? 'is-warning' : null
+  const row = el(
+    'div',
+    {
+      class: `sb-row${active ? ' is-active' : ''}`,
+      attrs: { role: 'button', tabindex: '0', 'aria-current': active ? 'true' : 'false' },
+      onClick: () => ctx.openSession(item.id),
+      onKeydown: (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          ctx.openSession(item.id)
+        }
+      },
+    },
+    [
+      el('span', { class: 'sb-row-title' }, item.title ?? '未命名会话'),
+      dot === null ? null : el('span', { class: `sb-dot ${dot}`, attrs: { 'aria-hidden': 'true' } }),
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'row-more',
+          title: '更多操作',
+          attrs: { 'aria-label': `操作 ${item.title ?? '会话'}` },
+          onClick: (event) => {
+            event.stopPropagation()
+            openSessionMenu(event.currentTarget, item)
+          },
+        },
+        icon('more', 14),
+      ),
+    ],
+  )
+  return row
+}
+
+function openSessionMenu(anchor, item) {
+  const content = [
+    menuItem('打开会话', () => ctx.openSession(item.id), { icon: icon('chevronRight', 14) }),
+    menuItem(
+      '复制会话 ID',
+      () => {
+        const done = globalThis.navigator?.clipboard?.writeText?.(item.id)
+        void done?.catch?.(() => undefined)
+      },
+      { icon: icon('copy', 14) },
+    ),
+    menuDivider(),
+  ]
+  if (item.status === 'archived') {
+    content.push(
+      menuItem(
+        '恢复会话',
+        () => {
+          void resumeSession(item.id)
+        },
+        { icon: icon('refresh', 14) },
+      ),
+    )
+  } else {
+    content.push(
+      menuItem(
+        '归档会话',
+        () => {
+          void archiveSession(item.id)
+        },
+        { icon: icon('lock', 14), danger: true },
+      ),
+    )
+  }
+  openPopover(anchor, content, { align: 'end' })
+}
+
+function archiveSession(id) {
+  confirmAction({
+    title: '归档会话',
+    message: '归档后只能查看，恢复后才能继续对话。',
+    confirmText: '归档',
+    danger: true,
+    onConfirm: () => void runArchiveSession(id),
+  })
+}
+
+async function runArchiveSession(id) {
+  try {
+    await ctx.api.archive(id)
+    ctx.sessions.invalidate(false)
+    ctx.sessions.invalidate(true)
+    archivedLoaded = true
+    refreshSessions()
+    if (parseRoute(window.location.hash).sessionId === id) handleRoute()
+  } catch {
+    // 会话行操作失败不改变列表，下一次刷新以服务端为准。
+  }
+}
+
+async function resumeSession(id) {
+  try {
+    await ctx.api.resume(id)
+    ctx.sessions.invalidate(false)
+    ctx.sessions.invalidate(true)
+    refreshSessions()
+    if (parseRoute(window.location.hash).sessionId === id) handleRoute()
+  } catch {
+    // 恢复失败（例如模型已停用）由详情页给出具体原因。
+    ctx.openSession(id)
+  }
+}
+
+function refreshSessions() {
+  if (ctx.sessions === null) return
+  ctx.sessions.invalidate(false)
+  void ctx.sessions.load(false, { force: true }).catch(() => undefined)
+  if (archivedLoaded) {
+    ctx.sessions.invalidate(true)
+    void ctx.sessions.load(true, { force: true }).catch(() => undefined)
+  }
+}
+
+// ── 个人菜单 ──────────────────────────────────────────────────────────
+
+function openProfile(anchor) {
+  openPopover(
+    anchor,
+    [
+      el('div', { class: 'profile-card' }, [
+        el('div', { class: 'profile-avatar' }, (ctx.member?.name ?? '警').slice(0, 1)),
+        el('div', { class: 'profile-main' }, [
+          el('p', { class: 'profile-name' }, ctx.member?.name ?? '未知'),
+          el('p', { class: 'profile-meta' }, `${ROLE_LABELS[ctx.member?.role] ?? ctx.member?.role ?? '未知'} · ${meta?.envLabel ?? '测试环境'}`),
+        ]),
+      ]),
+      menuDivider(),
+      menuItem('设置', () => openSettings(), { icon: icon('gear', 15) }),
+      menuItem('全局搜索', () => openSearch(), { icon: icon('search', 15), hint: 'Ctrl+K' }),
+      menuDivider(),
+      menuItem('退出登录', () => {
+        closePopover()
+        confirmAction({
+          title: '退出登录',
+          message: '登出会清空本机缓存的会话与草稿，不影响云端会话与审计记录。',
+          confirmText: '退出登录',
+          danger: true,
+          onConfirm: () => logout(),
+        })
+      }, { icon: icon('logout', 15), danger: true }),
+    ],
+    { align: 'end', role: 'menu' },
+  )
+}
+
+// ── 设置 ──────────────────────────────────────────────────────────────
+
+function openSettings() {
+  if (settingsModal !== null) return
+  const route = parseRoute(window.location.hash)
+  baseHash = route.name === 'settings' ? baseHash : window.location.hash || '#/'
+  settingsModal = createSettingsModal(ctx, { onClose: () => closeSettings() })
+  layer.append(settingsModal.element)
+  if (route.name !== 'settings') history.replaceState(null, '', '#/settings')
+}
+
+function closeSettings(silent = false) {
+  if (settingsModal === null) return
+  settingsModal.destroy()
+  settingsModal = null
+  if (silent) return
+  if (parseRoute(window.location.hash).name === 'settings') {
+    history.replaceState(null, '', baseHash)
+    handleRoute()
+  }
+}
+
+// ── 全局搜索 ──────────────────────────────────────────────────────────
+
+function openSearch() {
+  closePopover()
+  const active = ctx.sessions?.snapshot(false).items ?? []
+  const archived = ctx.sessions?.snapshot(true).items ?? []
+  const sessions = [...active, ...archived]
+
+  const input = el('input', {
+    type: 'search',
+    class: 'search-input',
+    placeholder: '搜索会话、专家、技能、连接器…',
+    attrs: { 'aria-label': '全局搜索' },
+  })
+  const results = el('div', { class: 'search-results', attrs: { role: 'listbox' } })
+  const mask = el('div', { class: 'modal-mask search-mask' }, [
+    el('div', { class: 'search-modal', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': '全局搜索' } }, [
+      el('div', { class: 'search-bar' }, [icon('search', 17), input, el('kbd', {}, 'Esc')]),
+      results,
+    ]),
+  ])
+
+  function close() {
+    document.removeEventListener('keydown', onKeyDown, true)
+    mask.remove()
+    trigger?.focus?.()
+  }
+
+  function go(action) {
+    close()
+    action()
+  }
+
+  function render() {
+    const query = input.value.trim().toLowerCase()
+    const matchedSessions = sessions
+      .filter((item) => query.length === 0 || `${item.title} ${item.modelId} ${item.id}`.toLowerCase().includes(query))
+      .slice(0, 8)
+    const pages = [
+      { label: '新建会话', hash: '#/', icon: 'squarePlus' },
+      ...NAV_ITEMS.map((item) => ({ label: item.label, hash: PLACEHOLDER_PAGES[item.key].hash, icon: item.icon })),
+      { label: '设置', hash: '#/settings', icon: 'gear' },
+    ].filter((item) => query.length === 0 || item.label.toLowerCase().includes(query))
+
+    results.replaceChildren()
+    if (matchedSessions.length > 0) {
+      results.append(el('div', { class: 'search-group' }, '会话'))
+      for (const item of matchedSessions) {
+        results.append(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'search-item',
+              onClick: () => go(() => ctx.openSession(item.id)),
+            },
+            [
+              icon('folder', 15),
+              el('span', { class: 'search-item-main' }, [
+                el('span', { class: 'search-item-title' }, item.title ?? '未命名会话'),
+                el('span', { class: 'search-item-sub mono' }, `${item.modelId ?? '未知模型'} · ${item.id}`),
+              ]),
+              item.status === 'archived' ? el('span', { class: 'badge badge-muted' }, '已归档') : null,
+            ],
+          ),
+        )
+      }
+    }
+    if (pages.length > 0) {
+      results.append(el('div', { class: 'search-group' }, '页面'))
+      for (const page of pages) {
+        results.append(
+          el(
+            'button',
+            {
+              type: 'button',
+              class: 'search-item',
+              onClick: () => go(() => {
+                if (page.hash === '#/settings') openSettings()
+                else navigate({ name: page.hash === '#/' ? 'home' : page.hash.replace('#/', ''), sessionId: null })
+              }),
+            },
+            [icon(page.icon, 15), el('span', { class: 'search-item-title' }, page.label)],
+          ),
+        )
+      }
+    }
+    if (results.childElementCount === 0) {
+      results.append(el('div', { class: 'search-empty' }, '没有匹配结果'))
+    }
+  }
+
+  const onKeyDown = (event) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation()
+      close()
+    }
+    if (event.key === 'Enter') {
+      const first = results.querySelector('.search-item')
+      first?.click()
+    }
+  }
+
+  mask.addEventListener('pointerdown', (event) => {
+    if (event.target === mask) close()
+  })
+  input.addEventListener('input', render)
+  document.addEventListener('keydown', onKeyDown, true)
+  const trigger = document.activeElement
+  layer.append(mask)
+  render()
+  input.focus()
 }
 
 // ── 路由 ──────────────────────────────────────────────────────────────
@@ -303,27 +825,52 @@ function openSession(sessionId) {
 function handleRoute() {
   if (ctx.member === null || shell === null) return
   const route = parseRoute(window.location.hash)
+
+  if (route.name === 'settings') {
+    if (settingsModal === null) {
+      if (currentView === null) renderRoute({ name: 'home', sessionId: null })
+      openSettings()
+    }
+    return
+  }
+  if (settingsModal !== null) {
+    settingsModal.destroy()
+    settingsModal = null
+  }
+
+  renderRoute(route)
+}
+
+function renderRoute(route) {
   if (currentView !== null) {
     currentView.destroy()
     currentView = null
   }
-  shell.navList.classList.toggle('is-active', route.name === 'list')
-  shell.navSettings.classList.toggle('is-active', route.name === 'settings')
-  shell.navNew.classList.toggle('is-active', route.name === 'new')
-  setHeader({ connection: 'closed', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
+  closePopover()
+  renderNav()
+  shell.infoButton.classList.add('is-hidden')
 
-  let view
-  if (route.name === 'new') view = createNewSessionView(ctx)
-  else if (route.name === 'settings') view = createSettingsView(ctx)
-  else if (route.name === 'detail' && route.sessionId !== null) view = createSessionDetailView(ctx, route.sessionId)
-  else view = createSessionListView(ctx)
+  let view = null
+  if (route.name === 'detail' && route.sessionId !== null) {
+    view = createSessionDetailView(ctx, route.sessionId)
+    setHeader({ title: '会话', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
+  } else if (route.name === 'expert' || route.name === 'skills' || route.name === 'connectors') {
+    const config = PLACEHOLDER_PAGES[route.name]
+    view = createPlaceholderView(ctx, config)
+    setHeader({ title: config.title, readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
+  } else {
+    view = createHomeView(ctx)
+    setHeader({ title: '', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
+  }
 
   currentView = view
   shell.main.replaceChildren(view.element)
   view.mount()
+  setHeader({})
+  if (route.name === 'detail') void ctx.sessions.load(false).catch(() => undefined)
 }
 
-// ── 可见性与焦点 ──────────────────────────────────────────────────────
+// ── 可见性、通知与快捷键 ──────────────────────────────────────────────
 
 async function refreshMeta(force) {
   if (ctx.member === null) return
@@ -341,19 +888,47 @@ async function refreshMeta(force) {
   }
 }
 
+function notifyTurnDone() {
+  const sound = prefs.get('sound')
+  if (sound !== 'off') playSound(sound)
+  if (prefs.get('notify') === 'on' && document.visibilityState === 'hidden') {
+    notifyPending = true
+    document.title = '● 有新回复 · 警伴'
+  }
+}
+
 document.addEventListener('visibilitychange', () => {
   const visible = document.visibilityState !== 'hidden'
   ctx.currentAttach?.setVisible(visible)
-  if (visible) {
-    void refreshMeta(false)
-    void ctx.models?.refresh().catch(() => undefined)
+  if (!visible) return
+  if (notifyPending) {
+    notifyPending = false
+    const headerTitle = shell?.titleEl.textContent ?? ''
+    document.title = headerTitle.length === 0 ? BASE_TITLE : `${headerTitle} · 警伴`
   }
+  void refreshMeta(false)
+  void ctx.models?.refresh().catch(() => undefined)
+  refreshSessions()
 })
 
 window.addEventListener('focus', () => {
   if (document.visibilityState === 'hidden') return
   void refreshMeta(false)
   void ctx.models?.refresh().catch(() => undefined)
+})
+
+document.addEventListener('keydown', (event) => {
+  const modifier = event.ctrlKey || event.metaKey
+  if (modifier && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    if (settingsModal !== null) return
+    openSearch()
+    return
+  }
+  if (modifier && event.key === ',') {
+    event.preventDefault()
+    openSettings()
+  }
 })
 
 window.addEventListener('hashchange', () => handleRoute())

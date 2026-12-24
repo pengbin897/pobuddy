@@ -125,12 +125,24 @@ describe('Attach 客户端状态机', () => {
     client.stop()
   })
 
-  it('提交等待 ack；只读时直接拒绝', async () => {
+  it('提交等待 ack；welcome 前的提交排队；只读时直接拒绝', async () => {
     const { client } = makeClient()
     client.start()
     const socket = FakeSocket.instances[0]
     socket.open()
     const pending = client.submit('hello')
+    // hello 的订阅建立是异步的：welcome 之前不发送业务帧，避免被服务端判为坏帧。
+    expect(socket.sent.some((item) => item.type === 'submit')).toBe(false)
+    socket.receive({
+      type: 'welcome',
+      sessionId: 's1',
+      role: 'editor',
+      headSeq: 0,
+      fromSeq: 0,
+      epoch: 1,
+      readOnly: false,
+      backlog: [],
+    })
     const frame = socket.sent.find((item) => item.type === 'submit')
     expect(frame.input.text).toBe('hello')
     socket.receive({ type: 'submission_ack', submissionId: frame.submissionId, seq: 6 })

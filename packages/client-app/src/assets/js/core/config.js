@@ -52,26 +52,30 @@ export function writeStored(storage, key, value) {
   }
 }
 
-/** 仅接受 `#/sessions/<id>`、`#/new`、`#/settings`、`#/sessions`。 */
+/** 仅接受首页、`#/sessions/<id>`、专家 / 技能 / 连接器与设置。 */
 export function parseRoute(hash) {
   const raw = String(hash ?? '').replace(/^#/, '')
-  if (raw === '' || raw === '/' || raw === '/sessions') return { name: 'list', sessionId: null }
-  if (raw === '/new') return { name: 'new', sessionId: null }
+  if (raw === '' || raw === '/' || raw === '/sessions' || raw === '/new') return { name: 'home', sessionId: null }
   if (raw === '/settings') return { name: 'settings', sessionId: null }
+  if (raw === '/expert') return { name: 'expert', sessionId: null }
+  if (raw === '/skills') return { name: 'skills', sessionId: null }
+  if (raw === '/connectors') return { name: 'connectors', sessionId: null }
   const match = /^\/sessions\/([^/]+)$/.exec(raw)
   if (match !== null) {
     try {
       return { name: 'detail', sessionId: decodeURIComponent(match[1]) }
     } catch {
-      return { name: 'list', sessionId: null }
+      return { name: 'home', sessionId: null }
     }
   }
-  return { name: 'list', sessionId: null }
+  return { name: 'home', sessionId: null }
 }
 
 export function routeHash(route) {
-  if (route.name === 'new') return '#/new'
   if (route.name === 'settings') return '#/settings'
+  if (route.name === 'expert') return '#/expert'
+  if (route.name === 'skills') return '#/skills'
+  if (route.name === 'connectors') return '#/connectors'
   if (route.name === 'detail' && route.sessionId) return `#/sessions/${encodeURIComponent(route.sessionId)}`
-  return '#/sessions'
+  return '#/'
 }
