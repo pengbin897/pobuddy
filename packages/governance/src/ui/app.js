@@ -1,0 +1,3244 @@
+;(function () {
+  'use strict'
+
+  var API = '/admin/api'
+  var TOKEN_KEY = 'pobuddy.admin.token'
+
+  var ROUTES = [
+    { id: 'overview', label: '治理概览', short: 'OV', group: '平台', title: '治理概览', sub: '活跃会话、KHS 健康、池容量、配额与审批积压' },
+    { id: 'org', label: '组织与设备', short: 'OR', group: '平台', title: '组织、成员与设备', sub: '角色与启停用、OIDC 登录策略、设备准入与吊销' },
+    { id: 'workers', label: '执行端与 Worker', short: 'WK', group: '执行面', title: '执行端与 Worker 池', sub: '注册表、池容量与排队、drain 与契约闸门' },
+    { id: 'capabilities', label: '能力与路由', short: 'RT', group: '执行面', title: '能力注册表与路由', sub: 'trustLevel × 放置标签，未注册能力 fail-closed' },
+    { id: 'policies', label: '策略与 PEP', short: 'PL', group: '治理', title: '策略与 PEP', sub: 'DLP、工具审批、路由、出网、个人模式与版本回滚' },
+    { id: 'gateway', label: '模型网关与配额', short: 'GW', group: '治理', title: '模型网关与配额', sub: 'Provider Vault 状态、模型白名单、配额与用量对账' },
+    { id: 'sessions', label: '会话监管', short: 'SS', group: '治理', title: '会话监管', sub: 'managed 强审计与 local 弱投影，租约、强制停止、归档' },
+    { id: 'audit', label: '审计与合规', short: 'AU', group: '证据', title: '审计与合规', sub: '强/弱证据查询、审批链还原、SIEM 导出' },
+    { id: 'resources', label: '共享资源', short: 'RS', group: '证据', title: '共享资源治理', sub: '技能包/知识库/提示词资产、挂载策略与升级影响' },
+    { id: 'approvals', label: '审批与产物', short: 'AP', group: '运行', title: '审批与产物治理', sub: '审批队列与超时 fail-closed、Artifact 保留与清理' },
+    { id: 'system', label: '系统与运维', short: 'SY', group: '运行', title: '系统与运维', sub: 'KHS、契约测试与升级闸门、降级状态与系统设置' },
+    { id: 'boundary', label: '权限边界', short: 'BD', group: '运行', title: '管理台权限边界', sub: '只读、不可编辑 transcript、密钥不可见' }
+  ]
+
+  var state = {
+    token: null,
+    meta: null,
+    me: null,
+    route: 'overview',
+    cache: {},
+    sessionFilters: {},
+    auditFilters: {},
+    deviceVersion: '',
+    simResult: null,
+    degraded: 'normal',
+    shellReady: false
+  }
+
+  var $ = function (sel, root) {
+    return (root || document).querySelector(sel)
+  }
+
+  // ── 基础工具 ────────────────────────────────────────────────────────────
+
+  function esc(value) {
+    return String(value === undefined || value === null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
+  }
+
+  /** 长地址省略中间部分，保留可辨识的头尾。 */
+  function mid(text, max) {
+    var value = String(text || '')
+    if (value.length <= max) return value
+    var head = Math.ceil((max - 1) / 2)
+    var tail = Math.floor((max - 1) / 2)
+    return value.slice(0, head) + '…' + value.slice(value.length - tail)
+  }
+
+  function n(value) {
+    if (value === null || value === undefined || value === '') return '—'
+    var number = Number(value)
+    if (!isFinite(number)) return String(value)
+    return number.toLocaleString('zh-CN')
+  }
+
+  function pct(value) {
+    if (value === null || value === undefined || !isFinite(Number(value))) return '—'
+    return (Math.round(Number(value) * 1000) / 10).toFixed(1) + '%'
+  }
+
+  function fmt(iso) {
+    if (!iso) return '—'
+    var date = new Date(iso)
+    if (isNaN(date.getTime())) return String(iso)
+    return date.toLocaleString('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit'
+    })
+  }
+
+  function ago(iso) {
+    if (!iso) return '—'
+    var time = Date.parse(iso)
+    if (isNaN(time)) return '—'
+    var delta = Math.max(0, Date.now() - time)
+    var minutes = Math.floor(delta / 60000)
+    if (minutes < 1) return '刚刚'
+    if (minutes < 60) return minutes + ' 分钟前'
+    var hours = Math.floor(minutes / 60)
+    if (hours < 24) return hours + ' 小时前'
+    return Math.floor(hours / 24) + ' 天前'
+  }
+
+  function duration(seconds) {
+    if (seconds === null || seconds === undefined) return '—'
+    var value = Number(seconds)
+    if (!isFinite(value)) return '—'
+    if (value < 60) return Math.round(value) + ' 秒'
+    if (value < 3600) return Math.round(value / 60) + ' 分钟'
+    return (Math.round((value / 3600) * 10) / 10) + ' 小时'
+  }
+
+  function bytes(value) {
+    var size = Number(value) || 0
+    if (size < 1024) return size + ' B'
+    if (size < 1024 * 1024) return (size / 1024).toFixed(1) + ' KB'
+    if (size < 1024 * 1024 * 1024) return (size / 1024 / 1024).toFixed(1) + ' MB'
+    return (size / 1024 / 1024 / 1024).toFixed(2) + ' GB'
+  }
+
+  function badge(text, tone) {
+    return '<span class="badge ' + (tone || 'neutral') + '">' + esc(text) + '</span>'
+  }
+
+  function modeBadge(mode) {
+    return mode === 'local' ? badge('local · 弱审计', 'weak') : badge('managed', 'info')
+  }
+
+  function evidenceBadge(evidence) {
+    if (evidence === 'weak') return badge('弱证据', 'weak')
+    return badge('强证据', 'strong')
+  }
+
+  function gradeBadge(session) {
+    if (session.mode === 'local') return badge('弱投影 · 不可信', 'weak')
+    if (session.auditGrade === 'weak') return badge('弱证据', 'weak')
+    return badge('强审计', 'strong')
+  }
+
+  function weightTone(weight) {
+    return weight === 'high' ? 'danger' : weight === 'medium' ? 'warn' : 'neutral'
+  }
+
+  function roleBadge(role) {
+    var tone = role === 'owner' ? 'info' : role === 'admin' ? 'ok' : role === 'member' ? 'neutral' : 'neutral'
+    return badge(role, tone)
+  }
+
+  function resultBadge(result) {
+    if (result === 'success' || result === 'allowed') return badge(result === 'success' ? '成功' : '放行', 'ok')
+    if (result === 'denied') return badge('拒绝', 'danger')
+    return badge('失败', 'warn')
+  }
+
+  function bar(value, max, tone) {
+    var ratio = max > 0 ? Math.min(1, Number(value) / Number(max)) : 0
+    var width = Math.max(0, Math.round(ratio * 1000) / 10)
+    return (
+      '<div class="bar"><span class="' +
+      (tone || (ratio > 0.9 ? 'danger' : ratio > 0.7 ? 'warn' : 'ok')) +
+      '" style="width:' +
+      width +
+      '%"></span></div>'
+    )
+  }
+
+  function stat(label, value, sub, tone) {
+    return (
+      '<div class="stat ' +
+      (tone || '') +
+      '"><div class="label">' +
+      esc(label) +
+      '</div><div class="value">' +
+      value +
+      '</div><div class="sub">' +
+      (sub || '') +
+      '</div></div>'
+    )
+  }
+
+  function card(title, desc, body, actions) {
+    return (
+      '<section class="card"><div class="card-head"><div class="grow"><div class="t">' +
+      esc(title) +
+      '</div>' +
+      (desc ? '<div class="d">' + esc(desc) + '</div>' : '') +
+      '</div>' +
+      (actions ? '<div class="btn-group">' + actions + '</div>' : '') +
+      '</div><div class="card-body">' +
+      body +
+      '</div></section>'
+    )
+  }
+
+  function cardPlain(title, desc, body, actions) {
+    return (
+      '<section class="card"><div class="card-head"><div class="grow"><div class="t">' +
+      esc(title) +
+      '</div>' +
+      (desc ? '<div class="d">' + esc(desc) + '</div>' : '') +
+      '</div>' +
+      (actions ? '<div class="btn-group">' + actions + '</div>' : '') +
+      '</div><div class="card-body tight">' +
+      body +
+      '</div></section>'
+    )
+  }
+
+  function table(headers, rows, options) {
+    options = options || {}
+    if (!rows || rows.length === 0) {
+      return (
+        '<div class="empty"><b>' +
+        esc(options.emptyTitle || '暂无数据') +
+        '</b><p>' +
+        esc(options.emptyText || '') +
+        '</p>' +
+        (options.emptyAction || '') +
+        '</div>'
+      )
+    }
+    var head = headers
+      .map(function (item) {
+        return typeof item === 'string' ? '<th>' + esc(item) + '</th>' : '<th>' + esc(item.label) + '</th>'
+      })
+      .join('')
+    var body = rows
+      .map(function (row) {
+        var attrs = row.attrs ? ' ' + row.attrs : ''
+        return '<tr' + attrs + '>' + row.cells.map(function (cell) {
+          return '<td>' + (cell === undefined || cell === null ? '—' : cell) + '</td>'
+        }).join('') + '</tr>'
+      })
+      .join('')
+    return (
+      '<div class="table-wrap"><table class="data"><thead><tr>' +
+      head +
+      '</tr></thead><tbody>' +
+      body +
+      '</tbody></table></div>'
+    )
+  }
+
+  function kv(pairs) {
+    return (
+      '<dl class="kv">' +
+      pairs
+        .map(function (pair) {
+          return '<dt>' + esc(pair[0]) + '</dt><dd>' + (pair[1] || '—') + '</dd>'
+        })
+        .join('') +
+      '</dl>'
+    )
+  }
+
+  function pageHead(title, sub, actions) {
+    return (
+      '<div class="page-head"><div class="titles"><h1>' +
+      esc(title) +
+      '</h1><p>' +
+      esc(sub) +
+      '</p></div>' +
+      (actions ? '<div class="actions">' + actions + '</div>' : '') +
+      '</div>'
+    )
+  }
+
+  function emptyBlock(title, text, action) {
+    return (
+      '<div class="empty"><b>' +
+      esc(title) +
+      '</b><p>' +
+      esc(text) +
+      '</p>' +
+      (action || '') +
+      '</div>'
+    )
+  }
+
+  function routeMeta(id) {
+    for (var i = 0; i < ROUTES.length; i += 1) if (ROUTES[i].id === id) return ROUTES[i]
+    return ROUTES[0]
+  }
+
+  function routeFromHash() {
+    var raw = String(location.hash || '').replace(/^#\/?/, '')
+    for (var i = 0; i < ROUTES.length; i += 1) if (ROUTES[i].id === raw) return raw
+    return 'overview'
+  }
+
+  // ── API ────────────────────────────────────────────────────────────────
+
+  function ApiError(message, status, code, detail) {
+    var error = new Error(message)
+    error.status = status
+    error.code = code
+    error.detail = detail
+    return error
+  }
+
+  async function api(path, options) {
+    options = options || {}
+    var headers = { accept: 'application/json' }
+    if (options.body !== undefined) headers['content-type'] = 'application/json'
+    if (state.token) headers.authorization = 'Bearer ' + state.token
+    var response = await fetch(API + path, {
+      method: options.method || 'GET',
+      headers: headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body)
+    })
+    var text = await response.text()
+    var data = null
+    if (text) {
+      try {
+        data = JSON.parse(text)
+      } catch (error) {
+        data = { error: { message: text } }
+      }
+    }
+    if (!response.ok) {
+      if (response.status === 401 && !options.noAuth) handleUnauthorized()
+      var payload = data && data.error ? data.error : {}
+      throw ApiError(payload.message || response.statusText || '请求失败', response.status, payload.code || 'HTTP_' + response.status, payload.detail)
+    }
+    return data
+  }
+
+  function handleUnauthorized() {
+    sessionStorage.removeItem(TOKEN_KEY)
+    state.token = null
+    state.me = null
+    state.shellReady = false
+    renderLogin('登录已失效，请重新输入管理令牌。')
+  }
+
+  function toast(message, kind) {
+    var root = $('#toast-root')
+    if (!root) return
+    var el = document.createElement('div')
+    el.className = 'toast ' + (kind || 'ok')
+    el.innerHTML = '<span class="tag">' + (kind === 'err' ? '失败' : '完成') + '</span><div>' + esc(message) + '</div>'
+    root.appendChild(el)
+    setTimeout(function () {
+      el.style.opacity = '0'
+      el.style.transform = 'translateY(4px)'
+      el.style.transition = 'opacity .18s ease, transform .18s ease'
+      setTimeout(function () { el.remove() }, 200)
+    }, 3600)
+  }
+
+  function fail(error) {
+    var message = error && error.message ? error.message : String(error)
+    if (error && error.code) message = error.code + ' · ' + message
+    toast(message, 'err')
+  }
+
+  // ── 登录 ────────────────────────────────────────────────────────────────
+
+  function renderLogin(message) {
+    state.shellReady = false
+    var meta = state.meta || {}
+    var accounts = meta.devAccounts || []
+    var points = (meta.boundary || [
+      '策略在控制面单点执法，管理台不提供绕过审批的通道。',
+      'local 会话只展示弱投影，并明确标注不可信。',
+      '所有监管操作留痕，审计只追加不可改。'
+    ])
+      .slice(0, 3)
+      .map(function (text) {
+        return '<div><span class="dot"></span><span>' + esc(text) + '</span></div>'
+      })
+      .join('')
+    var devBlock = accounts.length
+      ? '<div class="hint">开发模式演示令牌（仅本地；设置 <code>POBUDDY_ADMIN_TOKEN</code> 后自动关闭）<div class="dev-tokens">' +
+        accounts
+          .map(function (account) {
+            return (
+              '<button type="button" class="dev-token" data-token="' +
+              esc(account.token) +
+              '"><span>' +
+              esc(account.name) +
+              ' · ' +
+              esc(account.role) +
+              '</span><code>' +
+              esc(account.token) +
+              '</code></button>'
+            )
+          })
+          .join('') +
+        '</div></div>'
+      : '<div class="hint">使用企业 OIDC 派发的管理令牌。令牌不存在于 URL、LocalStorage 或日志中。</div>'
+
+    $('#app').innerHTML =
+      '<div class="login">' +
+      '<aside class="login-aside">' +
+      '<div><div class="brand-mark"><span class="mark">P</span><span class="word">POBUDDY / DSH</span></div>' +
+      '<h1>脑集中，手分布。<br/>治理在服务端闭环。</h1>' +
+      '<p>管理台只读观察会话投影，负责策略、配额、审计与审批；不提供编辑 transcript、伪造租约或绕过审批的能力。</p>' +
+      '<div class="login-points">' +
+      points +
+      '</div></div>' +
+      '<footer>单提交线 · 强/弱证据分离 · 凭证不出网关</footer>' +
+      '</aside>' +
+      '<main class="login-main"><div class="login-card">' +
+      '<div class="split between"><h2>管理控制台</h2>' + badge('v' + esc(meta.version || '0.1.0'), 'neutral') + '</div>' +
+      '<div class="sub">DSH ' + esc(meta.dshVersion || '0.3.0-rc.4') + ' · 内网部署</div>' +
+      '<form id="login-form"><div class="field"><label for="token">管理令牌</label>' +
+      '<input id="token" name="token" type="password" autocomplete="current-password" placeholder="pb_… 或 break-glass token" required /></div>' +
+      (message ? '<div class="alert critical"><span class="icon">!</span><div class="body"><b>无法登录</b><p>' + esc(message) + '</p></div></div>' : '') +
+      '<button class="btn primary" type="submit" style="justify-content:center;padding:9px">进入管理台</button></form>' +
+      devBlock +
+      '</div></main></div>'
+
+    var form = $('#login-form')
+    form.addEventListener('submit', function (event) {
+      event.preventDefault()
+      var token = $('#token').value.trim()
+      if (!token) return
+      doLogin(token).catch(function (error) {
+        renderLogin((error && error.message) || '令牌无效')
+      })
+    })
+    Array.prototype.forEach.call(document.querySelectorAll('[data-token]'), function (button) {
+      button.addEventListener('click', function () {
+        $('#token').value = button.getAttribute('data-token')
+        $('#token').focus()
+      })
+    })
+  }
+
+  async function doLogin(token) {
+    var result = await api('/auth/login', { method: 'POST', body: { token: token }, noAuth: true })
+    state.token = token
+    state.me = { principal: result.principal, permissions: result.permissions, boundary: result.boundary }
+    state.meta = Object.assign({}, state.meta, { devTokens: result.devTokens })
+    sessionStorage.setItem(TOKEN_KEY, token)
+    state.cache = {}
+    state.shellReady = false
+    ensureShell()
+    if (!location.hash) location.hash = '#/overview'
+    await renderRoute()
+  }
+
+  // ── 壳层 ────────────────────────────────────────────────────────────────
+
+  function ensureShell() {
+    if (!state.me) return
+    if (state.shellReady) return
+    var groups = []
+    ROUTES.forEach(function (route) {
+      var group = groups[groups.length - 1]
+      if (!group || group.name !== route.group) groups.push({ name: route.group, items: [route] })
+      else group.items.push(route)
+    })
+    var nav = groups
+      .map(function (group) {
+        return (
+          '<div class="nav-group">' + esc(group.name) + '</div>' +
+          group.items
+            .map(function (route) {
+              return (
+                '<a href="#/' +
+                route.id +
+                '" data-route="' +
+                route.id +
+                '"><span class="glyph">' +
+                route.short +
+                '</span><span>' +
+                esc(route.label) +
+                '</span></a>'
+              )
+            })
+            .join('')
+        )
+      })
+      .join('')
+    var principal = state.me.principal
+    $('#app').innerHTML =
+      '<div class="shell">' +
+      '<aside class="sidebar"><div class="brand"><span class="mark">P</span><div><span class="name">POBUDDY</span><span class="ver">企业 Agent 管控台</span></div></div>' +
+      '<nav class="nav">' + nav + '</nav>' +
+      '<div class="sidebar-foot">单提交线 · 强/弱证据分离<br/>审计 append-only，不提供删除入口。</div></aside>' +
+      '<div class="main"><header class="topbar">' +
+      '<div class="crumb"><span class="title" id="page-title">治理概览</span><span class="sub" id="page-sub"></span></div>' +
+      '<div class="spacer"></div>' +
+      '<span class="env-badge" id="env-badge"><span class="dot"></span><span id="env-text">DSH ' + esc((state.meta && state.meta.dshVersion) || '') + '</span></span>' +
+      '<div class="user-chip"><span class="avatar">' + esc(principal.name.slice(0, 1)) + '</span><span class="who"><b>' + esc(principal.name) + '</b><span>' + esc(principal.role) + (principal.breakGlass ? ' · break-glass' : '') + '</span></span>' +
+      '<button class="btn ghost sm" data-action="logout" title="退出">退出</button></div>' +
+      '</header><div class="content" id="content"></div></div></div>'
+    state.shellReady = true
+    markActiveNav(state.route)
+  }
+
+  function markActiveNav(route) {
+    Array.prototype.forEach.call(document.querySelectorAll('.nav a[data-route]'), function (link) {
+      link.classList.toggle('active', link.getAttribute('data-route') === route)
+    })
+  }
+
+  function updateTopbar(meta) {
+    var title = $('#page-title')
+    var sub = $('#page-sub')
+    if (title) title.textContent = meta.title
+    if (sub) sub.textContent = meta.sub
+  }
+
+  function updateEnv() {
+    var badgeEl = $('#env-badge')
+    var textEl = $('#env-text')
+    if (!badgeEl || !textEl) return
+    var degraded = state.degraded
+    badgeEl.className = 'env-badge' + (degraded === 'read-only' ? ' danger' : degraded === 'degraded' ? ' warn' : '')
+    textEl.textContent =
+      (degraded === 'normal' ? '正常运行' : degraded === 'read-only' ? '只读降级' : '降级运行') +
+      ' · DSH ' +
+      ((state.meta && state.meta.dshVersion) || '')
+  }
+
+  // ── 路由渲染 ────────────────────────────────────────────────────────────
+
+  function skeleton() {
+    return '<div class="loading"><div class="skeleton"></div><div class="skeleton" style="height:220px"></div><div class="skeleton" style="height:120px"></div></div>'
+  }
+
+  async function renderRoute() {
+    if (!state.me) return
+    var route = routeFromHash()
+    state.route = route
+    markActiveNav(route)
+    var meta = routeMeta(route)
+    updateTopbar(meta)
+    var content = $('#content')
+    if (!content) return
+    content.innerHTML = skeleton()
+    try {
+      var data = await loadRoute(route)
+      if (state.route !== route) return
+      state.cache[route] = data
+      if (route === 'overview' && data && data.degraded) {
+        state.degraded = data.degraded
+        updateEnv()
+      }
+      content.innerHTML = viewFor(route, data)
+    } catch (error) {
+      if (state.route !== route) return
+      content.innerHTML =
+        '<div class="error-box"><h3>加载失败</h3><p>' +
+        esc((error && error.code ? error.code + ' · ' : '') + (error && error.message ? error.message : String(error))) +
+        '</p><div style="margin-top:12px"><button class="btn" data-action="refresh">重试</button></div></div>'
+    }
+  }
+
+  async function loadRoute(route) {
+    if (route === 'overview') return api('/overview')
+    if (route === 'org') return { members: await api('/members'), devices: await api('/devices') }
+    if (route === 'workers') return api('/workers')
+    if (route === 'capabilities') return api('/capabilities')
+    if (route === 'policies') return api('/policies')
+    if (route === 'gateway') {
+      var gateway = await api('/gateway')
+      var reconciliation = await api('/reconciliation')
+      return { gateway: gateway, reconciliation: reconciliation }
+    }
+    if (route === 'sessions') return api('/sessions' + queryString(state.sessionFilters))
+    if (route === 'audit') {
+      var audit = await api('/audit' + queryString(Object.assign({ limit: '100' }, state.auditFilters)))
+      var compliance = await api('/reports/compliance')
+      var exportsList = await api('/audit/exports')
+      return { audit: audit, compliance: compliance, exports: exportsList.exports, filters: state.auditFilters }
+    }
+    if (route === 'resources') return api('/resources')
+    if (route === 'approvals') return { approvals: await api('/approvals'), artifacts: await api('/artifacts') }
+    if (route === 'system') return api('/system')
+    if (route === 'boundary') return api('/boundary')
+    throw new Error('unknown route ' + route)
+  }
+
+  function queryString(params) {
+    var parts = []
+    Object.keys(params || {}).forEach(function (key) {
+      var value = params[key]
+      if (value === undefined || value === null || value === '' || value === false) return
+      parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(value === true ? '1' : value))
+    })
+    return parts.length ? '?' + parts.join('&') : ''
+  }
+
+  function viewFor(route, data) {
+    if (route === 'overview') return viewOverview(data)
+    if (route === 'org') return viewOrg(data)
+    if (route === 'workers') return viewWorkers(data)
+    if (route === 'capabilities') return viewCapabilities(data)
+    if (route === 'policies') return viewPolicies(data)
+    if (route === 'gateway') return viewGateway(data)
+    if (route === 'sessions') return viewSessions(data)
+    if (route === 'audit') return viewAudit(data)
+    if (route === 'resources') return viewResources(data)
+    if (route === 'approvals') return viewApprovals(data)
+    if (route === 'system') return viewSystem(data)
+    if (route === 'boundary') return viewBoundary(data)
+    return ''
+  }
+
+  // ── 概览 ────────────────────────────────────────────────────────────────
+
+  function viewOverview(d) {
+    var s = d.sessions || {}
+    var k = d.khs || {}
+    var w = d.workers || {}
+    var a = d.approvals || {}
+    var quotaMax = 0
+    ;(d.quotas || []).forEach(function (q) {
+      if (q.utilization > quotaMax) quotaMax = q.utilization
+    })
+    var highRatio = s.managed ? (s.highCompliance || 0) / s.managed : 0
+    var alerts = d.alerts || []
+    var alertHtml = alerts.length
+      ? alerts
+          .map(function (alert) {
+            return (
+              '<div class="alert ' +
+              (alert.severity === 'critical' ? 'critical' : alert.severity === 'warning' ? 'warning' : 'info') +
+              '"><span class="icon">' +
+              (alert.severity === 'critical' ? '!' : alert.severity === 'warning' ? '!' : 'i') +
+              '</span><div class="body"><b>' +
+              esc(alert.title) +
+              '</b><p>' +
+              esc(alert.detail) +
+              '</p></div><a class="link" href="' +
+              esc(alert.link) +
+              '">查看</a></div>'
+            )
+          })
+          .join('<div style="height:6px"></div>')
+      : '<div class="alert info"><span class="icon">i</span><div class="body"><b>没有未处理告警</b><p>KHS、租约、worker 契约与 egress 探测均未触发阈值。</p></div></div>'
+
+    var poolRows = (w.pools || [])
+      .map(function (pool) {
+        return (
+          '<div style="padding:9px 0;border-bottom:1px solid #eef1f6"><div class="split between" style="margin-bottom:5px">' +
+          '<span><b>' + esc(pool.name) + '</b> <span class="muted small">' + esc(pool.kind) + '</span></span>' +
+          '<span class="muted small num">' + n(pool.used) + ' / ' + n(pool.capacity) + ' 槽 · 队列 ' + n(pool.queue) + '</span>' +
+          '</div>' + bar(pool.used, pool.capacity, pool.draining ? 'warn' : '') + '</div>'
+        )
+      })
+      .join('')
+
+    var quotaRows = (d.quotas || [])
+      .map(function (q) {
+        return (
+          '<div class="bar-row" style="margin:9px 0"><span class="label">' +
+          esc(q.scope + ':' + q.subject) +
+          '</span>' + bar(q.utilization, 1, q.utilization > 0.8 ? 'danger' : '') +
+          '<span class="value">' + pct(q.utilization) + '</span></div>'
+        )
+      })
+      .join('')
+
+    var consumerRows = (d.topConsumers || []).map(function (item) {
+      return { cells: [esc(item.name), '<span class="mono">' + esc(item.owner) + '</span>', '<span class="num">' + n(item.tokens) + '</span>', '<span class="num">' + n(item.requests) + '</span>'] }
+    })
+
+    var providerRows = (d.providers && d.providers.total ? d.providers.total : 0)
+      ? []
+      : []
+    var latest = d.contracts && d.contracts.latest
+
+    return (
+      pageHead('治理概览', '强管控闭环：会话单事实源、策略服务端执法、审计为架构副产品。', '<button class="btn" data-action="refresh">刷新</button>') +
+      (d.degraded !== 'normal'
+        ? '<div class="alert critical" style="margin-bottom:14px"><span class="icon">!</span><div class="body"><b>控制面处于' +
+          (d.degraded === 'read-only' ? '只读降级' : '降级') +
+          '</b><p>只读模式下新建会话与提交输入会被拒绝（ADMIN_READ_ONLY）。处理路径见「系统与运维」。</p></div><a class="link" href="#/system">前往处理</a></div>'
+        : '') +
+      '<div class="grid grid-6" style="margin-bottom:14px">' +
+      stat('活跃会话', n(s.active) + '<small>/ ' + n(s.total) + '</small>', 'managed ' + n(s.managed) + ' · local ' + n(s.local)) +
+      stat('KHS 健康', k.healthy ? badge('正常', 'ok') : badge('只读', 'danger'), '活跃内核 ' + n(k.activeSessions) + ' / ' + n(k.maxActiveSessions)) +
+      stat('Worker 池', n(w.accepting) + '<small>/ ' + n(w.online) + ' 可接单</small>', '排队会话 ' + n(w.queue) + ' · 契约阻止 ' + n(w.contractBlocked)) +
+      stat('审批积压', n(a.pending), a.oldestAgeSeconds === null || a.oldestAgeSeconds === undefined ? '暂无待审批' : '最老 ' + duration(a.oldestAgeSeconds), a.pending > 0 ? 'warn' : '') +
+      stat('高合规占比', s.managed ? pct(highRatio) : '—', '已标注 ' + n(s.highCompliance) + ' 个会话') +
+      stat('配额压力', quotaMax > 0 ? pct(quotaMax) : '0%', n((d.quotas || []).length) + ' 条配额策略', quotaMax > 0.8 ? 'warn' : '') +
+      '</div>' +
+      '<div class="grid grid-main">' +
+      '<div class="stack">' +
+      card('会话与审计等级', 'managed 强审计 / local 弱投影 / 不可信数量', '<div class="stack" style="gap:10px">' +
+        '<div class="bar-row"><span class="label">managed 强审计</span>' + bar(s.managed, s.total, 'ok') + '<span class="value">' + n(s.managed) + '</span></div>' +
+        '<div class="bar-row"><span class="label">local 弱投影</span>' + bar(s.local, s.total, 'warn') + '<span class="value">' + n(s.local) + '</span></div>' +
+        '<div class="bar-row"><span class="label">不可信投影</span>' + bar((d.auditGrades || {}).untrusted, s.total, 'danger') + '<span class="value">' + n((d.auditGrades || {}).untrusted) + '</span></div>' +
+        '<div class="banner weak" style="margin-top:4px">弱证据不可当强证据使用：local 会话只展示元数据，不声称内容审计闭环。</div></div>') +
+      card('执行池容量', '容量、使用与排队（连接即状态）', poolRows || emptyBlock('暂无执行池', '在「执行端与 Worker」中登记池与 worker。')) +
+      card('配额消耗', '按策略维度（org / member / model）', quotaRows || emptyBlock('暂无配额策略', '在「模型网关与配额」中设置配额。')) +
+      cardPlain('高用量成员', '按会话累计 token（含输入/输出）', table(['成员', 'ID', 'Tokens', '请求'], consumerRows, { emptyTitle: '暂无用量', emptyText: '完成一次 turn 后此处出现累计用量。' })) +
+      '</div>' +
+      '<div class="stack">' +
+      card('告警与处置', '可跳转对应详情', alertHtml) +
+      card('契约与 Provider', '升级闸门与凭证状态', kv([
+        ['DSH 当前版本', '<span class="mono">' + esc(d.dshVersion) + '</span>'],
+        ['最近契约测试', latest ? badge(latest.status === 'passed' ? '通过' : latest.status === 'failed' ? '失败' : '运行中', latest.status === 'passed' ? 'ok' : 'danger') + ' <span class="muted small">' + esc(latest.candidateVersion) + '</span>' : '—'],
+        ['升级状态', d.contracts && d.contracts.blocked ? badge('已阻止', 'danger') : badge('未阻止', 'ok')],
+        ['Provider 异常', n((d.providers || {}).unhealthy) + ' / ' + n((d.providers || {}).total)],
+        ['Egress 24h 拒绝', n((d.egress || {}).denied24h)]
+      ]) + '<div class="btn-group" style="margin-top:12px"><a class="btn sm" href="#/system">契约与升级</a><a class="btn sm" href="#/gateway">模型网关</a><a class="btn sm" href="#/audit">审计查询</a></div>') +
+      card('管理台边界', '只读监管，不替代成员操作', '<div class="small muted" style="line-height:1.75">管理台可只读查看 managed 会话投影，但不能替成员提交输入、编辑 transcript、伪造租约或替审批人放行。所有监管操作都会生成审计事件。</div><div style="margin-top:10px"><a class="btn sm" href="#/boundary">查看完整边界</a></div>') +
+      '</div></div>'
+    )
+  }
+
+  // ── 组织与设备 ──────────────────────────────────────────────────────────
+
+  function viewOrg(d) {
+    var members = (d.members && d.members.members) || []
+    var identity = (d.members && d.members.identity) || {}
+    var devices = (d.devices && d.devices.devices) || []
+    var enrollments = (d.devices && d.devices.enrollments) || []
+    var versions = (d.devices && d.devices.versions) || {}
+    var shownDevices = state.deviceVersion
+      ? devices.filter(function (device) { return device.version === state.deviceVersion })
+      : devices
+    var active = members.filter(function (m) { return m.status === 'active' }).length
+    var admins = members.filter(function (m) { return m.role === 'admin' || m.role === 'owner' }).length
+    var memberRows = members.map(function (member) {
+      return {
+        cells: [
+          '<div class="cell-main">' + esc(member.name) + '</div><div class="cell-sub">' + esc(member.email) + '</div>',
+          roleBadge(member.role),
+          member.status === 'active' ? badge('启用', 'ok') : badge('停用', 'neutral'),
+          member.lastLoginAt ? esc(ago(member.lastLoginAt)) : '<span class="muted">从未登录</span>',
+          member.hasToken ? '<span class="mono small">' + esc(member.tokenHint || '') + '</span>' : '<span class="muted small">无本地令牌</span>',
+          '<button class="btn sm" data-action="edit-member" data-id="' + esc(member.id) + '">编辑</button>'
+        ]
+      }
+    })
+    var deviceRows = shownDevices.map(function (device) {
+      return {
+        cells: [
+          '<div class="cell-main">' + esc(device.name) + '</div><div class="cell-sub">' + esc(device.kind) + ' · ' + esc(device.os || '') + '</div>',
+          device.status === 'online' ? badge('在线', 'ok') : device.status === 'revoked' ? badge('已吊销', 'danger') : badge('离线', 'neutral'),
+          '<span class="mono small">' + esc(device.version) + '</span>',
+          esc(device.memberName || device.memberId),
+          device.lastSeenAt ? esc(ago(device.lastSeenAt)) : '—',
+          '<span class="mono small">' + esc(device.certificateFingerprint || '—') + '</span>',
+          device.status === 'revoked'
+            ? '<span class="muted small">强制下线</span>'
+            : '<button class="btn sm danger" data-action="revoke-device" data-id="' + esc(device.id) + '" data-name="' + esc(device.name) + '">吊销</button>'
+        ]
+      }
+    })
+    var enrollmentRows = enrollments.map(function (item) {
+      return {
+        cells: [
+          '<span class="mono">' + esc(item.code) + '</span>',
+          esc(item.memberId),
+          esc(item.name),
+          esc(item.kind),
+          item.status === 'pending' ? badge('待审批', 'warn') : item.status === 'approved' ? badge('已批准', 'ok') : item.status === 'denied' ? badge('已拒绝', 'danger') : badge('已过期', 'neutral'),
+          esc(fmt(item.expiresAt)),
+          item.status === 'pending'
+            ? '<div class="btn-group"><button class="btn sm" data-action="approve-enrollment" data-code="' + esc(item.code) + '">批准</button><button class="btn sm danger" data-action="deny-enrollment" data-code="' + esc(item.code) + '">拒绝</button></div>'
+            : '—'
+        ]
+      }
+    })
+    var versionChips = Object.keys(versions)
+      .sort()
+      .map(function (version) {
+        return '<span class="chip">' + esc(version) + '<b>' + n(versions[version]) + '</b></span>'
+      })
+      .join('')
+    var versionOptions = Object.keys(versions)
+      .sort()
+      .map(function (version) {
+        return '<option value="' + esc(version) + '"' + (state.deviceVersion === version ? ' selected' : '') + '>' + esc(version) + '</option>'
+      })
+      .join('')
+
+    return (
+      pageHead('组织、成员与设备', '角色变更与设备吊销全部审计；身份配置不显示密钥明文。', '<button class="btn" data-action="edit-identity">身份与会话策略</button><button class="btn primary" data-action="add-member">新增成员</button>') +
+      '<div class="grid grid-4" style="margin-bottom:14px">' +
+      stat('成员', n(members.length), '启用 ' + n(active)) +
+      stat('管理员', n(admins), 'owner + admin') +
+      stat('在线设备', n((d.devices && d.devices.online) || 0), '共 ' + n(devices.length) + ' 台') +
+      stat('待审批授权码', n(enrollments.filter(function (e) { return e.status === 'pending' }).length), '30 分钟内有效') +
+      '</div>' +
+      '<div class="grid grid-main">' +
+      cardPlain('成员与角色', 'role 变更写入审计；最后一名 owner 不可降级', table(['成员', '角色', '状态', '最后登录', '本地令牌', ''], memberRows, { emptyTitle: '暂无成员' }), '<button class="btn sm" data-action="add-member">新增</button>') +
+      '<div class="stack">' +
+      card('身份与登录策略', 'OIDC 客户端密钥只显示“已配置”', kv([
+        ['OIDC Issuer', '<span class="mono small">' + esc(identity.oidcIssuer || '—') + '</span>'],
+        ['Client ID', '<span class="mono small">' + esc(identity.oidcClientId || '—') + '</span>'],
+        ['Client Secret', identity.oidcClientSecretSet ? badge('已配置（不可见）', 'ok') : badge('未配置', 'warn')],
+        ['允许域', '<div class="chips">' + (identity.allowedEmailDomains || []).map(function (domain) { return '<span class="chip">' + esc(domain) + '</span>' }).join('') + '</div>'],
+        ['MFA', identity.mfaRequired ? badge('强制', 'ok') : badge('未强制', 'warn')],
+        ['登录方式', identity.passwordLoginEnabled ? '本地密码 + OIDC' : '仅 OIDC'],
+        ['会话 TTL', n(identity.sessionTtlMinutes) + ' 分钟']
+      ]) + '<div class="banner weak" style="margin-top:12px">管理台只保存配置状态；密钥由 Vault 托管，不进入台账与接口响应。</div>') +
+      card('版本碎片', '按设备版本聚合，便于定位滞后执行端', versionChips || '<span class="muted small">暂无设备</span>') +
+      '</div></div>' +
+      '<div style="height:14px"></div>' +
+      cardPlain('设备与准入', state.deviceVersion ? '当前只看版本 ' + state.deviceVersion + '（' + shownDevices.length + ' 台）' : '吊销后设备强制下线；重新接入必须重新审批', table(['设备', '状态', '版本', '绑定成员', '最后在线', '证书指纹', '操作'], deviceRows, {
+        emptyTitle: '暂无设备',
+        emptyText: '批准授权码后会生成设备台账。',
+        emptyAction: '<div style="margin-top:12px"><button class="btn primary sm" data-action="enroll-device">生成设备授权码</button></div>'
+      }), '<form id="device-filter" class="inline-form"><div class="field small-field"><select name="version"><option value="">全部版本</option>' + versionOptions + '</select></div><button class="btn sm" type="submit">筛选</button></form>') +
+      '<div style="height:14px"></div>' +
+      cardPlain('设备授权码', '一次性授权码，30 分钟过期', table(['授权码', '成员', '设备名', '类型', '状态', '过期时间', ''], enrollmentRows, { emptyTitle: '暂无授权码', emptyText: '生成授权码后在此审批。' }))
+    )
+  }
+
+  // ── Worker ──────────────────────────────────────────────────────────────
+
+  function viewWorkers(d) {
+    var workers = d.workers || []
+    var pools = d.pools || []
+    var waiting = d.waiting || []
+    var accepting = workers.filter(function (w) { return w.canAccept }).length
+    var blocked = workers.filter(function (w) { return w.contractStatus !== 'passed' }).length
+    var poolCards = pools
+      .map(function (pool) {
+        return (
+          '<section class="card"><div class="card-head"><div class="grow"><div class="t">' + esc(pool.name) + ' <span class="muted small">' + esc(pool.kind) + '</span></div>' +
+          '<div class="d">公平性 ' + esc(pool.fairness) + ' · 排队上限 ' + n(pool.queueLimit) + ' · 超时 ' + duration(pool.queueTimeoutSeconds) + '</div></div>' +
+          (pool.draining ? badge('drain 中', 'warn') : badge('接单中', 'ok')) + '</div>' +
+          '<div class="card-body"><div class="split between small" style="margin-bottom:6px"><span class="muted">容量 ' + n(pool.used) + ' / ' + n(pool.capacity) + '</span><span class="muted">在线 ' + n(pool.onlineWorkers) + ' / ' + n(pool.workers) + '</span></div>' +
+          bar(pool.used, pool.capacity, pool.draining ? 'warn' : '') +
+          '<div class="chips" style="margin-top:10px">' +
+          (pool.egressAllowlist && pool.egressAllowlist.length
+            ? pool.egressAllowlist.map(function (host) { return '<span class="chip">' + esc(host) + '</span>' }).join('')
+            : '<span class="chip">无 egress 白名单</span>') +
+          (pool.imagePolicy ? '<span class="chip">镜像 ' + esc(pool.imagePolicy) + '</span>' : '') +
+          '</div>' +
+          '<div class="btn-group" style="margin-top:12px"><button class="btn sm" data-action="edit-pool" data-id="' + esc(pool.id) + '">编辑</button>' +
+          '<button class="btn sm ' + (pool.draining ? '' : 'danger') + '" data-action="toggle-pool-drain" data-id="' + esc(pool.id) + '" data-drain="' + (pool.draining ? 'false' : 'true') + '">' + (pool.draining ? '恢复接单' : '暂停接单') + '</button></div>' +
+          '</div></section>'
+        )
+      })
+      .join('')
+    var workerRows = workers.map(function (worker) {
+      return {
+        cells: [
+          '<div class="cell-main">' + esc(worker.name) + '</div><div class="cell-sub mono">' + esc(worker.id) + '</div>',
+          esc(worker.kind) + '<div class="cell-sub">' + esc(worker.poolId) + '</div>',
+          worker.status === 'online' ? badge('在线', 'ok') : worker.status === 'draining' ? badge('drain 中', 'warn') : badge('离线', 'neutral'),
+          worker.contractStatus === 'passed' ? badge('通过', 'ok') : worker.contractStatus === 'failed' ? badge('失败', 'danger') : badge('待测', 'warn'),
+          '<span class="num">' + n(worker.used) + ' / ' + n(worker.capacity) + '</span><div class="cell-sub">pending ' + n(worker.pendingCalls) + ' · 租约 ' + n(worker.leases) + '</div>',
+          '<span class="mono small">' + esc(worker.version) + '</span><div class="cell-sub">' + esc(worker.dshVersion) + '</div>',
+          worker.lastHeartbeatAt ? esc(ago(worker.lastHeartbeatAt)) : '—',
+          '<div class="cell-sub">' + esc(worker.contractNote || '') + '</div>',
+          '<div class="btn-group">' +
+            (worker.status === 'online'
+              ? '<button class="btn sm" data-action="drain-worker" data-id="' + esc(worker.id) + '">drain</button>'
+              : worker.status === 'draining'
+                ? '<button class="btn sm" data-action="resume-worker" data-id="' + esc(worker.id) + '">恢复</button>'
+                : '') +
+            '<button class="btn sm danger" data-action="decommission-worker" data-id="' + esc(worker.id) + '" data-name="' + esc(worker.name) + '">下线</button>' +
+            '</div>'
+        ]
+      }
+    })
+    var waitingRows = waiting.map(function (item) {
+      return {
+        cells: [
+          '<span class="mono">' + esc(item.sessionId) + '</span>',
+          esc(item.owner),
+          esc(item.reason),
+          esc(item.targetPool || '—'),
+          'generation ' + n(item.pendingTasks.generation) + ' · tool ' + n(item.pendingTasks.tool)
+        ]
+      }
+    })
+
+    return (
+      pageHead('执行端与 Worker 池', '连接即状态、断连即下线；契约未通过或加载 kernel 包一律禁止接单。', '<button class="btn" data-action="add-pool">新建执行池</button><button class="btn primary" data-action="register-worker">登记 Worker</button>') +
+      '<div class="grid grid-4" style="margin-bottom:14px">' +
+      stat('Worker 总数', n(workers.length), '在线 ' + n(workers.filter(function (w) { return w.status === 'online' }).length)) +
+      stat('可接单', n(accepting), '契约通过且未 drain') +
+      stat('契约阻止', n(blocked), blocked > 0 ? '失败/待测禁止接单' : '全部通过', blocked > 0 ? 'warn' : '') +
+      stat('等待队列', n(waiting.length), 'waiting_worker 会话') +
+      '</div>' +
+      '<div class="grid grid-2" style="margin-bottom:14px">' + (poolCards || emptyBlock('暂无执行池', '先创建桌面/容器/SSH 池。')) + '</div>' +
+      cardPlain('Worker 注册表', '标签、能力、容量、契约与心跳', table(['Worker', '类型 / 池', '状态', '契约', '容量', '版本', '心跳', '接单判定', ''], workerRows, {
+        emptyTitle: '暂无 Worker',
+        emptyText: '瘦执行端应主动外连注册；当前台账支持手工登记用于联调。'
+      })) +
+      '<div style="height:14px"></div>' +
+      cardPlain('waiting_worker 会话', '不静默改派；原因与目标池可见', table(['会话', 'Owner', '原因', '目标池', '任务'], waitingRows, {
+        emptyTitle: '没有等待中的会话',
+        emptyText: '只有出现无法路由的 tool task 时才会进入等待队列。'
+      })) +
+      '<div class="banner weak" style="margin-top:14px">drain 完成前不可下线：pending call 或租约未释放时 decommission 会被拒绝并留痕。</div>'
+    )
+  }
+
+  // ── 能力与路由 ──────────────────────────────────────────────────────────
+
+  function viewCapabilities(d) {
+    var capabilities = d.capabilities || []
+    var members = d.members || []
+    var pools = d.pools || []
+    var counts = { trusted: 0, code: 0, device: 0 }
+    capabilities.forEach(function (cap) {
+      counts[cap.trustLevel] = (counts[cap.trustLevel] || 0) + 1
+    })
+    var rows = capabilities.map(function (cap) {
+      return {
+        cells: [
+          '<div class="cell-main mono">' + esc(cap.name) + '</div><div class="cell-sub">v' + esc(cap.version) + '</div>',
+          cap.trustLevel === 'trusted' ? badge('trusted', 'ok') : cap.trustLevel === 'code' ? badge('code', 'warn') : badge('device', 'info'),
+          cap.enabled ? badge('启用', 'ok') : badge('禁用', 'danger'),
+          '<div class="chips">' + (cap.allowedPools.length ? cap.allowedPools.map(function (pool) { return '<span class="chip">' + esc(pool) + '</span>' }).join('') : '<span class="chip">—</span>') + '</div>',
+          cap.allowDesktop ? badge('桌面', 'neutral') : '',
+          cap.allowSsh ? badge('SSH', 'neutral') : '',
+          esc(cap.denyReason || '—'),
+          '<button class="btn sm" data-action="edit-capability" data-name="' + esc(cap.name) + '">编辑</button>'
+        ]
+      }
+    })
+    var sim = state.simResult
+    var simHtml = sim
+      ? '<div class="stack" style="gap:10px"><div class="split between"><b>' + (sim.result.allowed ? badge('允许', 'ok') : badge('拒绝', 'danger')) + ' <span class="mono small">' + esc(sim.input.capability) + '</span></div><span class="muted small">策略版本 v' + n(sim.result.policyVersion) + '</span></div>' +
+        '<div class="small">' + esc(sim.result.reason) + '</div>' +
+        kv([['目标', sim.result.target.kind === 'none' ? '—' : esc(sim.result.target.kind) + ' · ' + esc(sim.result.target.workerId || sim.result.target.poolId || '')], ['上下文', esc(sim.input.mode) + ' / ' + esc(sim.input.complianceTier) + ' / ' + esc(sim.input.pool || '默认池')]]) +
+        '<div class="chips">' + sim.result.decisions.map(function (check) { return '<span class="chip">' + (check.ok ? '✓ ' : '✕ ') + esc(check.check) + '</span>' }).join('') + '</div>' +
+        '<div class="small muted">' + sim.result.decisions.map(function (check) { return esc(check.check + ': ' + check.detail) }).join('<br/>') + '</div></div>'
+      : '<div class="muted small">输入能力与会话上下文，预览路由结果与拒绝原因。模拟不改变任何会话状态，但会写入审计。</div>'
+
+    return (
+      pageHead('能力注册表与路由', '路由 = 能力信任级别 × 放置标签，均为服务端策略，永远不是模型参数。', '<button class="btn primary" data-action="add-capability">登记能力</button>') +
+      '<div class="grid grid-4" style="margin-bottom:14px">' +
+      stat('能力总数', n(capabilities.length), '未注册能力 fail-closed') +
+      stat('trusted', n(counts.trusted), '进程内强审计') +
+      stat('code', n(counts.code), '沙箱容器') +
+      stat('device', n(counts.device), '桌面 / 无头 / SSH') +
+      '</div>' +
+      cardPlain('能力清单', '版本、信任级别、放置标签与拒绝原因', table(['能力', '信任级别', '状态', '允许放置', '桌面', 'SSH', '拒绝原因', ''], rows, {
+        emptyTitle: '暂无能力',
+        emptyText: '未登记的能力一律拒绝，不会隐式回退到任意执行端。'
+      })) +
+      '<div style="height:14px"></div>' +
+      '<div class="grid grid-main">' +
+      card('路由模拟', '输入能力 + 会话上下文，预览放置与拒绝原因', '<form id="simulate-form" class="stack" style="gap:10px">' +
+        '<div class="field"><label>能力</label><select name="capability">' + capabilities.map(function (cap) { return '<option value="' + esc(cap.name) + '">' + esc(cap.name) + ' · ' + esc(cap.trustLevel) + '</option>' }).join('') + '</select></div>' +
+        '<div class="form-grid two" style="gap:10px">' +
+        '<div class="field"><label>执行模式</label><select name="mode"><option value="managed">managed</option><option value="local">local（弱审计）</option></select></div>' +
+        '<div class="field"><label>合规档位</label><select name="complianceTier"><option value="standard">standard</option><option value="high">high（强制容器/禁桌面）</option></select></div>' +
+        '<div class="field"><label>放置池</label><select name="pool"><option value="">默认池</option>' + pools.map(function (pool) { return '<option value="' + esc(pool.id) + '">' + esc(pool.name) + ' · ' + esc(pool.kind) + '</option>' }).join('') + '</select></div>' +
+        '<div class="field"><label>桌面归属</label><select name="desktop"><option value="">不限定</option>' + members.map(function (m) { return '<option value="' + esc(m.id) + '">' + esc(m.name) + '</option>' }).join('') + '</select></div>' +
+        '</div><button class="btn primary" type="submit">运行模拟</button></form>') +
+      card('模拟结果', '策略版本与逐条检查', simHtml) +
+      '</div>' +
+      '<div class="banner weak" style="margin-top:14px">高合规：device 能力不允许桌面/SSH/local 承接；code 强制容器 + egress 白名单；trusted 在控制面进程内执行并保留强审计。</div>'
+    )
+  }
+
+  // ── 策略 ────────────────────────────────────────────────────────────────
+
+  function viewPolicies(d) {
+    var policies = d.policies || {}
+    var members = d.members || []
+    var memberName = function (id) {
+      var found = members.filter(function (m) { return m.id === id })[0]
+      return found ? found.name : id
+    }
+    var rules = policies.dlp || []
+    var approval = policies.approval || {}
+    var routing = policies.routing || {}
+    var egress = policies.egress || {}
+    var personal = policies.personal || {}
+    var high = routing.highCompliance || {}
+    var versions = d.versions || []
+    var dlpRows = rules.map(function (rule) {
+      return {
+        cells: [
+          '<div class="cell-main">' + esc(rule.name) + '</div><div class="cell-sub mono">' + esc(rule.id) + '</div>',
+          rule.scope === 'context-pre' ? badge('上下文前置', 'info') : badge('工具输出', 'neutral'),
+          '<span class="mono small">' + esc(rule.pattern) + '</span>',
+          rule.action === 'block' ? badge('阻断', 'danger') : badge('脱敏', 'warn'),
+          badge(rule.severity, weightTone(rule.severity)),
+          rule.enabled ? badge('启用', 'ok') : badge('停用', 'neutral'),
+          rule.falsePositiveAppeal ? badge('可申诉', 'info') : '—',
+          '<div class="btn-group"><button class="btn sm" data-action="edit-dlp" data-id="' + esc(rule.id) + '">编辑</button>' +
+          '<button class="btn sm" data-action="toggle-dlp" data-id="' + esc(rule.id) + '" data-enabled="' + (rule.enabled ? 'false' : 'true') + '">' + (rule.enabled ? '停用' : '启用') + '</button>' +
+          '<button class="btn sm danger" data-action="delete-dlp" data-id="' + esc(rule.id) + '" data-name="' + esc(rule.name) + '">删除</button></div>'
+        ]
+      }
+    })
+    var versionRows = versions.map(function (version) {
+      return {
+        cells: [
+          '<span class="mono">v' + n(version.version) + '</span>' + (version.active ? ' ' + badge('生效中', 'ok') : ''),
+          '<span class="mono small">' + esc(String(version.checksum || '').slice(0, 16)) + '…</span>',
+          esc(version.message),
+          esc(version.createdBy),
+          esc(fmt(version.createdAt)),
+          version.active ? '—' : '<button class="btn sm" data-action="rollback-policy" data-version="' + n(version.version) + '">回滚到此版本</button>'
+        ]
+      }
+    })
+
+    return (
+      pageHead('策略与 PEP', '策略变更即生成不可变版本；审批超时与未登记能力都 fail-closed。', '<button class="btn" data-action="test-dlp">DLP 试跑</button><button class="btn primary" data-action="add-dlp">新增 DLP 规则</button>') +
+      cardPlain('DLP / 注入规则', '上下文前置拦截与工具输出脱敏', table(['规则', '作用域', '模式', '动作', '级别', '状态', '申诉', ''], dlpRows, {
+        emptyTitle: '暂无 DLP 规则',
+        emptyText: '没有规则时内容原样进入上下文；建议至少配置私钥与注入语句阻断。'
+      })) +
+      '<div style="height:14px"></div>' +
+      '<div class="grid grid-2">' +
+      card('工具审批策略', '审批人、代理人与超时 fail-closed', kv([
+        ['启用', approval.enabled ? badge('是', 'ok') : badge('否', 'danger')],
+        ['需审批信任级别', '<div class="chips">' + (approval.requireFor || []).map(function (level) { return '<span class="chip">' + esc(level) + '</span>' }).join('') + '</div>'],
+        ['工具模式', '<div class="chips">' + (approval.toolPatterns || []).map(function (pattern) { return '<span class="chip">' + esc(pattern) + '</span>' }).join('') + '</div>'],
+        ['审批人', (approval.approvers || []).map(memberName).join('、') || '—'],
+        ['代理人', Object.keys(approval.delegates || {}).map(function (id) { return esc(memberName(id) + ' → ' + (approval.delegates[id] || []).map(memberName).join('、')) }).join('；') || '—'],
+        ['超时', duration(approval.timeoutSeconds) + ' · ' + (approval.timeoutAction === 'deny' ? badge('拒绝', 'danger') : badge('放行', 'danger'))]
+      ]), '<button class="btn sm" data-action="edit-approval">编辑</button>') +
+      card('路由策略', '高合规档位与 fail-closed', kv([
+        ['fail-closed', routing.failClosed ? badge('强制', 'ok') : badge('关闭', 'danger')],
+        ['默认拒绝', routing.defaultDeny ? badge('是', 'ok') : badge('否', 'danger')],
+        ['高合规强制容器', high.forceContainer ? badge('是', 'ok') : badge('否', 'warn')],
+        ['高合规 egress 白名单', high.egressAllowlist ? badge('强制', 'ok') : badge('否', 'warn')],
+        ['允许桌面承接', high.allowDesktop ? badge('是', 'warn') : badge('否', 'ok')],
+        ['允许 SSH 承接', high.allowSsh ? badge('是', 'warn') : badge('否', 'ok')],
+        ['允许 local', high.allowLocal ? badge('是', 'danger') : badge('否', 'ok')]
+      ]), '<button class="btn sm" data-action="edit-routing">编辑</button>') +
+      card('出网策略', '容器强制白名单；设备类仅审批 + 审计', kv([
+        ['容器模式', badge(egress.containerMode || 'allowlist', 'ok')],
+        ['设备模式', badge(egress.deviceMode || 'approval-audit', 'warn')],
+        ['设备网络边界', egress.deviceBoundaryEnforced ? badge('强制', 'ok') : badge('不承诺强制', 'warn')],
+        ['容器白名单', '<div class="chips">' + (egress.containerAllowlist || []).map(function (host) { return '<span class="chip">' + esc(host) + '</span>' }).join('') + '</div>']
+      ]) + '<form id="egress-probe" class="inline-form" style="margin-top:12px"><div class="field"><label>探测目标主机</label><input name="host" placeholder="registry.npmjs.org" required /></div><button class="btn sm" type="submit">探测</button></form>', '<button class="btn sm" data-action="edit-egress">编辑</button>') +
+      card('个人模式治理', '默认关闭；开启需白名单与显式确认', kv([
+        ['全局开关', personal.enabled ? badge('开启', 'warn') : badge('关闭', 'ok')],
+        ['白名单', (personal.allowedMembers || []).map(memberName).join('、') || '<span class="muted">空（等于无人可用）</span>'],
+        ['要求本人设备', personal.requiresOwnDevice ? badge('是', 'ok') : badge('否', 'warn')],
+        ['审计等级', badge('local = 弱投影', 'weak')]
+      ]), '<button class="btn sm" data-action="edit-personal">编辑</button>') +
+      '</div>' +
+      '<div style="height:14px"></div>' +
+      cardPlain('策略版本与生效', '每次变更生成版本；回滚也生成新版本并审计', table(['版本', '校验和', '说明', '操作人', '时间', ''], versionRows, {
+        emptyTitle: '暂无策略版本'
+      }))
+    )
+  }
+
+  // ── 网关与配额 ──────────────────────────────────────────────────────────
+
+  function viewGateway(d) {
+    var gateway = d.gateway || {}
+    var reconciliation = d.reconciliation || { rows: [] }
+    var providers = gateway.providers || []
+    var models = gateway.models || []
+    var quotas = gateway.quotas || []
+    var archive = gateway.archivePolicy || {}
+    var readyCount = providers.filter(function (provider) { return provider.ready }).length
+    var enabledModels = models.filter(function (model) { return model.status === 'enabled' })
+    var alerts = (reconciliation.rows || []).filter(function (row) { return row.alert })
+
+    var providerRows = providers.map(function (provider) {
+      return {
+        cells: [
+          '<div class="cell-main">' + esc(provider.name) + '</div><div class="cell-sub mono">' + esc(provider.vendor) + '</div>',
+          '<span class="mono small" title="' + esc(provider.baseUrl) + '">' + esc(mid(provider.baseUrl || '—', 44)) + '</span>',
+          '<span class="num">' + n(provider.modelCount) + '</span>',
+          provider.status === 'enabled' ? badge('启用', 'ok') : badge('停用', 'neutral'),
+          provider.ready ? badge('就绪', 'ok') : '<span title="' + esc(provider.readyNote) + '">' + badge(provider.readyNote || '未就绪', 'warn') + '</span>',
+          provider.health === 'ok' ? badge('ok', 'ok') : provider.health === 'degraded' ? badge('异常', 'danger') : badge('未检查', 'neutral'),
+          provider.apiKeyHint ? '<span class="mono small">' + esc(provider.apiKeyHint) + '</span>' : badge('未配置', 'warn'),
+          provider.lastCheckedAt ? esc(ago(provider.lastCheckedAt)) : '—',
+          '<div class="btn-group">' +
+            '<button class="btn sm" data-action="test-provider" data-id="' + esc(provider.id) + '">测试连接</button>' +
+            '<button class="btn sm" data-action="edit-provider" data-id="' + esc(provider.id) + '">编辑</button>' +
+            '<button class="btn sm" data-action="rotate-secret" data-id="' + esc(provider.id) + '">密钥</button>' +
+            '<button class="btn sm" data-action="toggle-provider" data-id="' + esc(provider.id) + '" data-status="' + esc(provider.status) + '">' + (provider.status === 'enabled' ? '停用' : '恢复') + '</button>' +
+          '</div>'
+        ]
+      }
+    })
+
+    var modelRows = models.map(function (model) {
+      var visibility = model.visibility || { allMembers: false, memberIds: [] }
+      var visibilityText = visibility.allMembers
+        ? '全员可见'
+        : (visibility.memberIds || []).length > 0
+          ? '指定 ' + n(visibility.memberIds.length) + ' 人'
+          : '未授权'
+      var visibilityBadge = visibility.allMembers ? badge(visibilityText, 'ok') : visibilityText === '未授权' ? badge(visibilityText, 'warn') : badge(visibilityText, 'neutral')
+      var capability = [model.supportsTools ? '工具' : null, model.supportsReasoning ? '推理' : null].filter(Boolean)
+      return {
+        cells: [
+          '<div class="cell-main mono">' + esc(model.id) + '</div><div class="cell-sub">' + esc(model.displayName) + '</div>',
+          esc(model.providerName),
+          '<span class="num">' + n(model.contextWindow) + '</span>',
+          '<span class="num">' + n(model.maxOutputTokens) + '</span><div class="cell-sub">默认 ' + n(model.defaultMaxTokens) + '</div>',
+          capability.length ? '<div class="chips">' + capability.map(function (item) { return '<span class="chip">' + esc(item) + '</span>' }).join('') + '</div>' : '<span class="muted">—</span>',
+          visibilityBadge,
+          model.status === 'enabled' ? badge('启用', 'ok') : model.status === 'deprecated' ? badge('弃用', 'warn') : badge('停用', 'neutral'),
+          model.ready ? badge('就绪', 'ok') : '<span title="' + esc(model.readyNote) + '">' + badge(model.readyNote || '未就绪', 'warn') + '</span>',
+          '<div class="btn-group">' +
+            '<button class="btn sm" data-action="edit-model" data-id="' + esc(model.id) + '">编辑</button>' +
+            '<button class="btn sm" data-action="model-visibility" data-id="' + esc(model.id) + '">可见性</button>' +
+            '<button class="btn sm" data-action="model-status" data-id="' + esc(model.id) + '">状态</button>' +
+          '</div>'
+        ]
+      }
+    })
+
+    var quotaRows = quotas.map(function (quota) {
+      var usage = quota.usage || {}
+      return {
+        cells: [
+          badge(quota.scope, 'neutral') + ' <span class="mono">' + esc(quota.subject) + '</span>' + (quota.orphan ? ' ' + badge(quota.orphanNote || '孤儿配额', 'warn') : ''),
+          '<span class="num">' + n(quota.tokensPerMinute) + '</span>',
+          '<span class="num">' + n(quota.tokensPerDay) + '</span>',
+          '<span class="num">' + n(quota.concurrency) + ' / ' + n(quota.requestsPerSecond) + ' rps</span>',
+          quota.onExceed === 'reject-429' ? badge('429 拒绝', 'danger') : badge('排队', 'warn'),
+          '<div style="min-width:110px">' + bar(usage.utilization, 1, usage.utilization > 0.8 ? 'danger' : '') + '<div class="cell-sub">' + pct(usage.utilization) + ' / 日</div></div>',
+          '<button class="btn sm" data-action="edit-quota" data-id="' + esc(quota.id) + '">编辑</button>'
+        ]
+      }
+    })
+
+    var reconRows = (reconciliation.rows || []).map(function (row) {
+      return {
+        cells: [
+          '<span class="mono">' + esc(row.model) + '</span>',
+          '<span class="num">' + n(row.runtimeTokens) + '</span>',
+          '<span class="num">' + n(row.gatewayTokens) + '</span>',
+          '<span class="num">' + n(row.diff) + '</span>',
+          row.alert ? badge(row.diffPct + '% 超阈值', 'danger') : badge(row.diffPct + '%', 'ok'),
+          row.reportedAt ? esc(ago(row.reportedAt)) : '—'
+        ]
+      }
+    })
+
+    return (
+      pageHead('模型网关与配额', '管理员接入 Provider、登记模型并授权；成员只能从已授权模型中选择。密钥只写不读。', '<button class="btn" data-action="check-quota">配额预演</button><button class="btn primary" data-action="create-provider">新建 Provider</button>') +
+      '<div class="grid grid-4" style="margin-bottom:14px">' +
+      stat('Provider', n(providers.length), '就绪 ' + n(readyCount) + ' / ' + n(providers.length)) +
+      stat('模型目录', n(models.length), '启用 ' + n(enabledModels.length) + ' · 未授权 ' + n(models.filter(function (model) { return !(model.visibility && model.visibility.allMembers) && !((model.visibility && model.visibility.memberIds) || []).length }).length)) +
+      stat('配额策略', n(quotas.length), '会话 > 成员 > 模型 > 组织') +
+      stat('对账告警', n(alerts.length), '网关计数 vs 运行时上报', alerts.length > 0 ? 'warn' : '') +
+      '</div>' +
+      '<div class="stack">' +
+      cardPlain('Provider', '接入地址、密钥与连接状态；未就绪的 Provider 其模型不可用', table(['名称', '接入地址', '模型', '状态', '就绪', '健康', '密钥', '最近检查', ''], providerRows, {
+        emptyTitle: '暂无 Provider',
+        emptyText: '先新建 Provider，再登记模型。',
+        emptyAction: '<div style="margin-top:12px"><button class="btn sm primary" data-action="create-provider">新建 Provider</button></div>'
+      }), '<button class="btn sm" data-action="create-provider">新建</button>') +
+      cardPlain('模型目录', '模型 ID 全局唯一；上下文与输出上限由目录决定', table(['模型', 'Provider', '上下文', '最大输出', '能力', '可见性', '状态', '就绪', ''], modelRows, {
+        emptyTitle: '暂无模型',
+        emptyText: '登记模型后才能授权与使用。',
+        emptyAction: '<div style="margin-top:12px"><button class="btn sm primary" data-action="create-model">新建模型</button></div>'
+      }), '<button class="btn sm" data-action="create-model">新建</button><button class="btn sm" data-action="model-preview">按成员预览</button>') +
+      '<div class="grid grid-main">' +
+      '<div class="stack">' +
+      cardPlain('配额策略', 'org / member / session / model 维度；超限 429', table(['范围', 'Tokens/分', 'Tokens/日', '并发 / 速率', '超限行为', '用量', ''], quotaRows, {
+        emptyTitle: '暂无配额策略',
+        emptyText: '未配置配额时默认放行。',
+        emptyAction: '<div style="margin-top:12px"><button class="btn sm primary" data-action="edit-quota">新增配额</button></div>'
+      }), '<button class="btn sm" data-action="edit-quota">新增</button>') +
+      cardPlain('用量对账', '差异超阈值告警，不静默吞掉', table(['模型', 'Runtime', 'Gateway', '差值', '判定', '上报时间'], reconRows, {
+        emptyTitle: '暂无对账数据',
+        emptyText: '网关计数通过「上报网关计数」写入；差异超过阈值会告警。'
+      }), '<button class="btn sm" data-action="report-usage">上报网关计数</button>') +
+      '</div>' +
+      '<div class="stack">' +
+      card('内容留档', '仅元数据 / 内容留档；加密位置', kv([
+        ['模式', archive.mode === 'content' ? badge('内容留档', 'warn') : badge('仅元数据', 'ok')],
+        ['存储', '<span class="mono small">' + esc(archive.storage) + '</span>'],
+        ['位置', '<span class="mono small">' + esc(archive.location) + '</span>']
+      ]) + '<div class="banner weak" style="margin-top:10px">留档内容不进入审计表；审计只记录事件与摘要。</div>', '<button class="btn sm" data-action="edit-archive">编辑</button>') +
+      card('凭证边界', 'provider key 只在网关进程使用', kv([
+        ['密钥存储', badge(gateway.secretStore === 'encrypted-file' ? '加密文件' : '内存（重启丢失）', gateway.secretStore === 'encrypted-file' ? 'ok' : 'warn')],
+        ['网关地址', '<span class="mono small">' + esc(gateway.gatewayUrl || '未配置') + '</span>'],
+        ['展示规则', '<span class="small">只显示末 4 位</span>']
+      ]) + '<div class="banner weak" style="margin-top:10px">管理台不读取、不回显密钥明文；轮换后旧密钥立即失效。</div>') +
+      '</div></div></div>'
+    )
+  }
+
+  // ── 会话监管 ────────────────────────────────────────────────────────────
+
+  function viewSessions(d) {
+    var sessions = d.sessions || []
+    var counts = d.counts || {}
+    var f = state.sessionFilters
+    var rows = sessions.map(function (session) {
+      return {
+        attrs: 'class="row-click" data-action="session-open" data-id="' + esc(session.sessionId) + '"',
+        cells: [
+          '<div class="cell-main mono">' + esc(session.sessionId) + '</div><div class="cell-sub">' + esc(session.ownerName) + ' · ' + esc(session.owner) + '</div>',
+          modeBadge(session.mode),
+          '<span class="mono small">' + esc(session.model) + '</span><div class="cell-sub">' + esc(session.status) + '</div>',
+          session.complianceTier === 'high' ? badge('high', 'danger') : badge('standard', 'neutral'),
+          gradeBadge(session),
+          '<span class="num">' + n(session.headSeq) + '</span>',
+          '<span class="num">' + n(session.pendingTasks.total) + '</span><div class="cell-sub">gen ' + n(session.pendingTasks.generation) + ' · tool ' + n(session.pendingTasks.tool) + '</div>',
+          session.lease ? '<span class="mono small">' + esc(session.lease.owner) + '</span><div class="cell-sub">epoch ' + n(session.lease.epoch) + (session.lease.active ? '' : ' · 已过期') + '</div>' : '<span class="muted">—</span>',
+          n(session.readonlyShares),
+          esc(ago(session.updatedAt)),
+          '<button class="btn sm" data-action="session-open" data-id="' + esc(session.sessionId) + '">查看</button>'
+        ]
+      }
+    })
+
+    return (
+      pageHead('会话监管', '管理台只读投影；不能提交输入、编辑 transcript 或绕过写租约。', '<button class="btn" data-action="refresh">刷新</button>') +
+      '<div class="chips" style="margin-bottom:12px">' +
+      '<span class="chip">全部<b>' + n(counts.total) + '</b></span>' +
+      '<span class="chip">managed<b>' + n(counts.managed) + '</b></span>' +
+      '<span class="chip">local<b>' + n(counts.local) + '</b></span>' +
+      '<span class="chip">高合规<b>' + n(counts.highCompliance) + '</b></span>' +
+      '<span class="chip">等待<b>' + n(counts.waiting) + '</b></span>' +
+      '<span class="chip">归档<b>' + n(counts.archived) + '</b></span>' +
+      '</div>' +
+      card('过滤', '按执行模式、审计等级、合规与等待状态筛选', '<form id="session-filter" class="inline-form">' +
+        '<div class="field"><label>关键字</label><input name="q" value="' + esc(f.q || '') + '" placeholder="会话 / owner / 模型" /></div>' +
+        '<div class="field small-field"><label>执行模式</label><select name="mode"><option value="">全部</option><option value="managed"' + (f.mode === 'managed' ? ' selected' : '') + '>managed</option><option value="local"' + (f.mode === 'local' ? ' selected' : '') + '>local</option></select></div>' +
+        '<div class="field small-field"><label>状态</label><select name="status"><option value="">全部</option><option value="active"' + (f.status === 'active' ? ' selected' : '') + '>active</option><option value="idle"' + (f.status === 'idle' ? ' selected' : '') + '>idle</option><option value="archived"' + (f.status === 'archived' ? ' selected' : '') + '>archived</option></select></div>' +
+        '<div class="field small-field"><label>审计等级</label><select name="auditGrade"><option value="">全部</option><option value="strong"' + (f.auditGrade === 'strong' ? ' selected' : '') + '>强</option><option value="weak"' + (f.auditGrade === 'weak' ? ' selected' : '') + '>弱</option></select></div>' +
+        '<div class="field small-field"><label>合规</label><select name="compliance"><option value="">全部</option><option value="standard"' + (f.compliance === 'standard' ? ' selected' : '') + '>standard</option><option value="high"' + (f.compliance === 'high' ? ' selected' : '') + '>high</option></select></div>' +
+        '<label class="check"><input type="checkbox" name="waiting"' + (f.waiting ? ' checked' : '') + '/>仅等待</label>' +
+        '<label class="check"><input type="checkbox" name="readonly"' + (f.readonly ? ' checked' : '') + '/>有分享</label>' +
+        '<button class="btn primary" type="submit">应用</button><button class="btn ghost" type="button" data-action="clear-session-filters">清空</button>' +
+        '</form>') +
+      '<div style="height:14px"></div>' +
+      cardPlain('会话列表', 'managed 强审计；local 与会话内容只做弱投影', table(['会话', '模式', '模型', '合规', '审计等级', 'Head', 'Pending', '写租约', '分享', '更新', ''], rows, {
+        emptyTitle: '暂无会话',
+        emptyText: '通过控制面 POST /sessions 创建会话后，这里会出现只读监管视图。',
+        emptyAction: '<div style="margin-top:12px"><a class="btn sm" href="#/boundary">查看管理台边界</a></div>'
+      })) +
+      '<div class="banner weak" style="margin-top:14px">local 会话：控制面只有元数据与弱投影，内容不落控制面，审计等级明确标注为不可信。</div>'
+    )
+  }
+
+  async function openSession(id) {
+    var pair = await Promise.all([
+      api('/sessions/' + encodeURIComponent(id)),
+      api('/sessions/' + encodeURIComponent(id) + '/projection?limit=200')
+    ])
+    var handle = openModal({
+      title: '会话 ' + id,
+      description: '只读投影 · 监管操作全部审计',
+      size: 'xl',
+      body: sessionPanelHtml(pair[0], pair[1]),
+      footer: '<button class="btn" data-close>关闭</button>'
+    })
+    handle.backdrop.setAttribute('data-session-id', id)
+  }
+
+  function sessionPanelHtml(detail, projection) {
+    var session = detail.session || {}
+    var doc = detail.document || {}
+    var lease = session.lease
+    var tasks = detail.pendingTasks || []
+    var shares = detail.shares || []
+    var takeovers = detail.takeovers || []
+    var mounts = detail.mounts || []
+    var taskRows = tasks.map(function (task) {
+      return { cells: ['<span class="mono small">' + esc(task.id) + '</span>', esc(task.kind), esc(task.status), n(task.attempts) + ' / ' + n(task.maxAttempts), esc(task.tool || '—'), esc(ago(task.updatedAt))] }
+    })
+    var shareRows = shares.map(function (share) {
+      return {
+        cells: [
+          '<span class="mono small">' + esc(share.id) + '</span>',
+          share.revokedAt ? badge('已撤销', 'neutral') : badge('有效', 'ok'),
+          esc(share.watermark),
+          esc(fmt(share.expiresAt)),
+          '<button class="btn sm danger" data-action="revoke-share" data-session="' + esc(session.sessionId) + '" data-share="' + esc(share.id) + '">撤销</button>'
+        ]
+      }
+    })
+    var entries = (projection.entries || []).map(function (entry) {
+      return {
+        cells: [
+          '<span class="mono small">#' + n(entry.seq) + '</span>',
+          '<span class="mono small">' + esc(entry.type) + '</span>',
+          '<div class="small">' + esc(entry.text || entry.summary || entry.reason || '') + '</div>',
+          esc(fmt(entry.at))
+        ]
+      }
+    })
+    var takeoverSteps = takeovers.length
+      ? takeovers.map(function (event) {
+          return '<div class="step"><span class="dot"></span><div><div class="what">' + esc(event.summary) + '</div><div class="when">' + esc(event.actor.name) + ' · ' + esc(fmt(event.at)) + '</div></div></div>'
+        }).join('')
+      : '<div class="muted small">暂无接管记录。接管事件由控制面 watcher 上报后写入审计。</div>'
+
+    return (
+      (session.mode === 'local'
+        ? '<div class="banner weak" style="margin-bottom:12px">local 会话 · 弱投影：控制面只有元数据，内容不在控制面留档，不可作为强证据。</div>'
+        : '<div class="banner strong" style="margin-bottom:12px">managed 会话 · 强审计：以下投影已剥离本地绝对路径与原始 payload。</div>') +
+      '<div class="split between" style="margin-bottom:12px"><div class="chips">' + modeBadge(session.mode) + gradeBadge(session) + (session.complianceTier === 'high' ? badge('高合规', 'danger') : badge('standard', 'neutral')) + badge(session.status, 'neutral') + '</div>' +
+      '<div class="btn-group"><button class="btn sm danger" data-action="stop-session" data-id="' + esc(session.sessionId) + '">强制停止</button><button class="btn sm danger" data-action="archive-session" data-id="' + esc(session.sessionId) + '">归档</button><button class="btn sm" data-action="annotate-session" data-id="' + esc(session.sessionId) + '">标注</button><button class="btn sm" data-action="revoke-tokens" data-id="' + esc(session.sessionId) + '">吊销会话令牌</button></div></div>' +
+      '<div class="grid grid-2" style="margin-bottom:12px">' +
+      '<div class="card"><div class="card-head"><div class="t">元数据</div></div><div class="card-body">' +
+      kv([
+        ['Owner', esc(session.ownerName) + ' <span class="mono small">' + esc(session.owner) + '</span>'],
+        ['模型', '<span class="mono small">' + esc(doc.model) + '</span>'],
+        ['工作目录', '<span class="mono small">' + esc(doc.cwdMasked) + '</span>'],
+        ['HeadSeq', n(session.headSeq)],
+        ['用量', n((session.usage || {}).inputTokens) + ' in / ' + n((session.usage || {}).outputTokens) + ' out · ' + n((session.usage || {}).requests) + ' 请求'],
+        ['合规', esc(session.complianceTier) + (session.tags && session.tags.length ? ' · ' + esc(session.tags.join(', ')) : '')],
+        ['分享 / 挂载', n(session.readonlyShares) + ' / ' + n(mounts.length)],
+        ['更新时间', esc(fmt(session.updatedAt))]
+      ]) + '</div></div>' +
+      '<div class="card"><div class="card-head"><div class="grow"><div class="t">写租约</div><div class="d">最后 commit_seq = HeadSeq；旧纪元提交被拒绝</div></div>' + (lease && lease.active ? badge('活跃', 'ok') : badge('无活跃租约', 'neutral')) + '</div><div class="card-body">' +
+      (lease
+        ? kv([['持有者', '<span class="mono small">' + esc(lease.owner) + '</span>'], ['Epoch', n(lease.epoch)], ['过期', esc(fmt(lease.expiresAt)) + ' · ' + (lease.active ? duration((lease.expiresAt - Date.now()) / 1000) + ' 后' : '已过期')]])
+        : '<div class="muted small">内核未持有写权（可能空闲或被逐出）。</div>') +
+      '<div class="banner weak" style="margin-top:10px">管理台不提供绕过租约直接写或伪造 epoch 的入口。</div></div></div>' +
+      '</div>' +
+      '<div class="grid grid-2" style="margin-bottom:12px">' +
+      '<div class="card"><div class="card-head"><div class="t">Pending 任务</div></div><div class="card-body tight">' + table(['任务', '类型', '状态', '尝试', '工具', '更新'], taskRows, { emptyTitle: '无未终结任务', emptyText: '崩溃续跑会从此处扫描。' }) + '</div></div>' +
+      '<div class="card"><div class="card-head"><div class="t">分享记录</div></div><div class="card-body tight">' + table(['分享', '状态', '水印', '过期', ''], shareRows, { emptyTitle: '暂无分享', emptyText: '分享由协作服务上报，管理台只撤销与留痕。' }) +
+      '<div style="padding:12px"><button class="btn sm" data-action="report-share" data-id="' + esc(session.sessionId) + '">登记外部分享（对账）</button></div></div></div>' +
+      '</div>' +
+      '<div class="card" style="margin-bottom:12px"><div class="card-head"><div class="grow"><div class="t">只读投影</div><div class="d">' + esc(projection.warning || '本地路径、原始 payload 已剥离；结果摘要截断。') + '</div></div>' + (projection.truncated ? badge('尾部窗口截断', 'warn') : badge('完整窗口', 'ok')) + '</div><div class="card-body tight">' +
+      table(['Seq', '类型', '内容摘要', '时间'], entries, { emptyTitle: projection.grade === 'weak' ? '弱投影不返回内容' : '暂无条目', emptyText: projection.grade === 'weak' ? 'local 会话内容不在控制面留档。' : '提交输入后会出现条目。' }) +
+      '</div></div>' +
+      '<div class="card"><div class="card-head"><div class="t">接管审计</div></div><div class="card-body"><div class="timeline">' + takeoverSteps + '</div><div style="margin-top:12px"><button class="btn sm" data-action="report-takeover" data-id="' + esc(session.sessionId) + '">上报接管事件（对账）</button></div></div></div>'
+    )
+  }
+
+  // ── 审计 ────────────────────────────────────────────────────────────────
+
+  function viewAudit(d) {
+    var audit = d.audit || {}
+    var events = audit.events || []
+    var compliance = d.compliance || {}
+    var exportsList = d.exports || []
+    var f = state.auditFilters
+    var rows = events.map(function (event) {
+      return {
+        attrs: 'class="row-click" data-action="audit-open" data-id="' + esc(event.id) + '"',
+        cells: [
+          '<span class="mono small">' + esc(fmt(event.at)) + '</span>',
+          esc(event.actor.name) + '<div class="cell-sub">' + esc(event.actor.role) + '</div>',
+          '<span class="mono small">' + esc(event.action) + '</span>',
+          esc(event.targetType) + (event.targetId ? '<div class="cell-sub mono">' + esc(event.targetId) + '</div>' : ''),
+          resultBadge(event.result),
+          evidenceBadge(event.evidence),
+          '<div class="small">' + esc(event.summary) + '</div>'
+        ]
+      }
+    })
+    var exportRows = exportsList.map(function (item) {
+      return {
+        cells: [
+          '<span class="mono small">' + esc(item.id) + '</span>',
+          esc(fmt(item.createdAt)),
+          esc(item.createdBy),
+          '<span class="num">' + n(item.count) + '</span>',
+          '<span class="mono small">' + esc(JSON.stringify(item.filters || {})) + '</span>',
+          '<button class="btn sm" data-action="download-export" data-id="' + esc(item.id) + '">下载 NDJSON</button>'
+        ]
+      }
+    })
+    var egressRows = ((compliance.egress || {}).targets || []).map(function (target) {
+      return { cells: [esc(fmt(target.at)), '<span class="mono small">' + esc(target.host) + '</span>', esc(target.summary)] }
+    })
+
+    return (
+      pageHead('审计与合规', 'append-only；强证据与弱证据逐条标注，导出本身也审计。', '<button class="btn" data-action="approval-chain">审批链还原</button><button class="btn primary" data-action="new-export">导出当前筛选</button>') +
+      '<div class="grid grid-4" style="margin-bottom:14px">' +
+      stat('审计事件', n(audit.total), '当前筛选结果') +
+      stat('高合规会话', n((compliance.sessions || {}).highCompliance), 'managed ' + n((compliance.sessions || {}).managed)) +
+      stat('容器执行占比', (compliance.execution || {}).containerRatio === null ? '—' : pct(((compliance.execution || {}).containerRatio || 0) / 100), '高合规调用 ' + n((compliance.execution || {}).highApprovals), 'warn') +
+      stat('Egress 拒绝', n((compliance.egress || {}).denials), '探测 ' + n((compliance.egress || {}).probes) + ' 次', (compliance.egress || {}).denials ? 'warn' : '') +
+      '</div>' +
+      card('查询', '按来源/actor/action/target/会话/时间/结果过滤', '<form id="audit-filter" class="inline-form">' +
+        '<div class="field"><label>action 包含</label><input name="action" value="' + esc(f.action || '') + '" placeholder="approval / session. / egress" /></div>' +
+        '<div class="field"><label>actor</label><input name="actor" value="' + esc(f.actor || '') + '" placeholder="成员 ID 或姓名" /></div>' +
+        '<div class="field"><label>会话</label><input name="sessionId" value="' + esc(f.sessionId || '') + '" placeholder="sess-…" /></div>' +
+        '<div class="field small-field"><label>来源</label><select name="source"><option value="">全部</option>' + ['admin-api', 'control-plane', 'pep', 'egress', 'system'].map(function (source) { return '<option value="' + source + '"' + (f.source === source ? ' selected' : '') + '>' + source + '</option>' }).join('') + '</select></div>' +
+        '<div class="field small-field"><label>结果</label><select name="result"><option value="">全部</option>' + ['success', 'failure', 'allowed', 'denied'].map(function (result) { return '<option value="' + result + '"' + (f.result === result ? ' selected' : '') + '>' + result + '</option>' }).join('') + '</select></div>' +
+        '<div class="field small-field"><label>证据</label><select name="evidence"><option value="">全部</option><option value="strong"' + (f.evidence === 'strong' ? ' selected' : '') + '>强</option><option value="weak"' + (f.evidence === 'weak' ? ' selected' : '') + '>弱</option></select></div>' +
+        '<button class="btn primary" type="submit">查询</button><button class="btn ghost" type="button" data-action="clear-audit-filters">清空</button>' +
+        '</form>') +
+      '<div style="height:14px"></div>' +
+      cardPlain('审计事件', '点击行查看参数摘要与原始 detail（凭证明文永不入库）', table(['时间', 'Actor', 'Action', 'Target', '结果', '证据', '摘要'], rows, {
+        emptyTitle: '没有匹配的审计事件',
+        emptyText: '调整筛选条件；或先执行一次监管/策略操作。'
+      })) +
+      '<div style="height:14px"></div>' +
+      '<div class="grid grid-main">' +
+      '<div class="stack">' +
+      cardPlain('导出任务', 'SIEM NDJSON；导出本身审计', table(['导出', '时间', '操作人', '条数', '筛选', ''], exportRows, {
+        emptyTitle: '暂无导出',
+        emptyText: '点击右上角「导出当前筛选」创建任务。'
+      })) +
+      cardPlain('高合规与出网报告', '容器执行占比来自审批台账，不以弱证据推算', (compliance.execution || {}).highApprovals
+        ? kv([
+            ['高合规调用', n((compliance.execution || {}).highApprovals)],
+            ['容器执行', n((compliance.execution || {}).containerExecutions)],
+            ['设备执行', n((compliance.execution || {}).deviceExecutions)],
+            ['容器占比', (compliance.execution || {}).containerRatio === null ? '—' : pct(((compliance.execution || {}).containerRatio || 0) / 100)]
+          ])
+        : '<div class="muted small">暂无高合规工具调用记录。执行 target 由 PEP 上报后计入占比。</div>') +
+      '</div>' +
+      '<div class="stack">' +
+      card('Egress 拒绝目标', '最近 20 条', table(['时间', '目标', '摘要'], egressRows, { emptyTitle: '暂无拒绝', emptyText: '在「策略与 PEP」中执行出网探测可产生记录。' })) +
+      card('审批链还原', '任意 callId 可还原谁、何时、参数摘要、结果摘要', '<div class="small muted" style="line-height:1.75">审批请求与决策来自审批台账；工具调用与结果摘要由 PEP 上报后写入审计。链完整性会显式标注，缺失时不会假装闭环。</div><div style="margin-top:10px"><button class="btn sm" data-action="approval-chain">输入 callId 查询</button></div>') +
+      '</div></div>'
+    )
+  }
+
+  // ── 共享资源 ────────────────────────────────────────────────────────────
+
+  function viewResources(d) {
+    var resources = d.resources || []
+    var mounts = d.mounts || []
+    var policy = d.mountPolicy || {}
+    var rows = resources.map(function (resource) {
+      return {
+        cells: [
+          '<div class="cell-main">' + esc(resource.name) + '</div><div class="cell-sub mono">' + esc(resource.id) + '</div>',
+          resource.kind === 'skill' ? badge('技能包', 'info') : resource.kind === 'knowledge' ? badge('知识库', 'neutral') : badge('提示词', 'warn'),
+          '<span class="mono">v' + esc(resource.version) + '</span>',
+          resource.status === 'published' ? badge('已发布', 'ok') : badge('已下线', 'neutral'),
+          '<span class="mono small">' + esc(resource.checksum) + '</span>',
+          n(resource.mountCount),
+          '<div class="btn-group"><button class="btn sm" data-action="upgrade-resource" data-id="' + esc(resource.id) + '">升级</button><button class="btn sm" data-action="edit-resource" data-id="' + esc(resource.id) + '">编辑</button></div>'
+        ]
+      }
+    })
+    var mountRows = mounts.map(function (mount) {
+      return {
+        cells: [
+          esc(mount.resourceName || mount.resourceId),
+          '<span class="mono small">' + esc(mount.sessionId) + '</span>',
+          '<span class="mono small">v' + esc(mount.version) + '</span>',
+          mount.mode === 'locked' ? badge('锁定版本', 'ok') : badge('follow-latest', 'warn'),
+          esc(fmt(mount.mountedAt))
+        ]
+      }
+    })
+
+    return (
+      pageHead('共享资源治理', '默认锁定版本；升级不静默热生效，受影响会话必须先确认。', '<button class="btn" data-action="report-mount">登记会话挂载</button><button class="btn primary" data-action="add-resource">登记资源</button>') +
+      '<div class="grid grid-4" style="margin-bottom:14px">' +
+      stat('资源', n(resources.length), '技能包 / 知识库 / 提示词') +
+      stat('已发布', n(resources.filter(function (r) { return r.status === 'published' }).length), '下线资源不可挂载') +
+      stat('挂载引用', n(mounts.length), '锁定 ' + n(mounts.filter(function (m) { return m.mode === 'locked' }).length)) +
+      stat('挂载策略', policy.lockVersionByDefault ? badge('默认锁定', 'ok') : badge('默认最新', 'warn'), policy.allowFollowLatest ? '允许 follow-latest' : '禁止 follow-latest') +
+      '</div>' +
+      cardPlain('资源注册表', '版本、校验和、发布状态', table(['资源', '类型', '版本', '状态', '校验和', '引用', ''], rows, {
+        emptyTitle: '暂无资源',
+        emptyText: '资源必须登记后才能被会话挂载。'
+      }), '<button class="btn sm" data-action="add-resource">登记</button>') +
+      '<div style="height:14px"></div>' +
+      '<div class="grid grid-main">' +
+      cardPlain('挂载引用', '会话引用资源版本可追溯', table(['资源', '会话', '版本', '模式', '挂载时间'], mountRows, {
+        emptyTitle: '暂无挂载',
+        emptyText: '挂载关系由资源注册中心上报；管理台只做治理与对账。'
+      })) +
+      card('挂载策略', '默认锁定版本，升级需显式确认', kv([
+        ['默认锁定版本', policy.lockVersionByDefault ? badge('是', 'ok') : badge('否', 'warn')],
+        ['允许 follow-latest', policy.allowFollowLatest ? badge('允许', 'warn') : badge('禁止', 'ok')],
+        ['允许范围', badge(policy.allowedScopes || 'org', 'info')]
+      ]) + '<div class="banner weak" style="margin-top:10px">升级会生成审计 entry；锁定版本的会话不随升级改变。</div>', '<button class="btn sm" data-action="edit-mount-policy">编辑</button>') +
+      '</div>'
+    )
+  }
+
+  // ── 审批与产物 ──────────────────────────────────────────────────────────
+
+  function viewApprovals(d) {
+    var approvals = (d.approvals && d.approvals.approvals) || []
+    var counts = (d.approvals && d.approvals.counts) || {}
+    var artifacts = (d.artifacts && d.artifacts.artifacts) || []
+    var artifactCounts = (d.artifacts && d.artifacts.counts) || {}
+    var artifactPolicy = (d.artifacts && d.artifacts.policy) || {}
+    var cleanupTasks = (d.artifacts && d.artifacts.cleanupTasks) || []
+    var pending = approvals.filter(function (a) { return a.status === 'pending' })
+    var rows = approvals.map(function (approval) {
+      return {
+        cells: [
+          '<div class="cell-main mono">' + esc(approval.tool) + '</div><div class="cell-sub">' + esc(approval.callId) + '</div>',
+          '<span class="mono small">' + esc(approval.sessionId) + '</span><div class="cell-sub">' + esc(approval.requesterName) + '</div>',
+          badge(approval.trustLevel, approval.trustLevel === 'device' ? 'warn' : 'neutral') + (approval.highCompliance ? ' ' + badge('高合规', 'danger') : ''),
+          '<span class="mono small">' + esc(approval.paramsDigest) + '</span><div class="cell-sub">' + esc(approval.paramsSummary).slice(0, 90) + '</div>',
+          approval.status === 'pending' ? badge('待审批', 'warn') : approval.status === 'approved' ? badge('通过', 'ok') : approval.status === 'denied' ? badge('拒绝', 'danger') : badge('超时', 'danger'),
+          duration(approval.ageSeconds) + '<div class="cell-sub">' + (approval.expired ? '已超时' : 'expire ' + fmt(approval.expiresAt)) + '</div>',
+          approval.status === 'pending'
+            ? '<div class="btn-group"><button class="btn sm" data-action="approve-approval" data-id="' + esc(approval.id) + '">通过</button><button class="btn sm danger" data-action="deny-approval" data-id="' + esc(approval.id) + '">拒绝</button></div>'
+            : '<span class="muted small">' + esc(approval.decidedBy || '—') + '</span>'
+        ]
+      }
+    })
+    var artifactRows = artifacts.map(function (artifact) {
+      return {
+        cells: [
+          '<span class="mono small">' + esc(artifact.id) + '</span>',
+          '<span class="mono small">' + esc(artifact.sessionId) + '</span>',
+          esc(artifact.mime),
+          '<span class="num">' + bytes(artifact.size) + '</span>',
+          artifact.status === 'available' ? badge('可用', 'ok') : artifact.status === 'expired' ? badge('过期', 'warn') : badge('已删除', 'neutral'),
+          esc(fmt(artifact.expiresAt))
+        ]
+      }
+    })
+    var cleanupRows = cleanupTasks.map(function (task) {
+      return {
+        cells: [
+          esc(fmt(task.createdAt)),
+          esc(task.kind),
+          task.dryRun ? badge('演练', 'warn') : badge('执行', 'ok'),
+          n(task.removed),
+          bytes(task.freedBytes),
+          esc(task.actor)
+        ]
+      }
+    })
+
+    return (
+      pageHead('审批与产物治理', '未审批调用不执行；审批超时 fail-closed，产物走旁路存储。', '<button class="btn" data-action="sweep-approvals">扫描超时</button><button class="btn primary" data-action="report-approval">登记审批请求</button>') +
+      '<div class="grid grid-4" style="margin-bottom:14px">' +
+      stat('待审批', n(counts.pending), '超时自动拒绝') +
+      stat('已通过', n(counts.approved), '决策全部审计') +
+      stat('已拒绝', n(counts.denied), '含超时') +
+      stat('产物占用', bytes(artifactCounts.bytes), '可用 ' + n(artifactCounts.available) + ' 个') +
+      '</div>' +
+      cardPlain('审批队列', '谁、何时、参数摘要、结果摘要与审批链', table(['工具 / callId', '会话 / 发起人', '信任级别', '参数摘要', '状态', '时长 / 超时', ''], rows, {
+        emptyTitle: '审批队列为空',
+        emptyText: '工具调用被策略拦截时，PEP 会登记审批请求；管理台负责决策与留痕。',
+        emptyAction: '<div style="margin-top:12px"><button class="btn sm" data-action="report-approval">登记一条（联调）</button></div>'
+      }), '<a class="btn sm" href="#/policies">审批策略</a>') +
+      '<div style="height:14px"></div>' +
+      '<div class="grid grid-main">' +
+      cardPlain('Artifact Store', '大产物旁路 invoke 通道；预签名令牌短 TTL', table(['产物', '会话', 'MIME', '大小', '状态', '过期'], artifactRows, {
+        emptyTitle: '暂无产物',
+        emptyText: '产物元数据由 Artifact Store 上报，管理台不读取内容。'
+      }), '<button class="btn sm" data-action="report-artifact">登记产物</button>') +
+      '<div class="stack">' +
+      card('保留与令牌策略', '保留期、配额、预签名 TTL、鉴权代理', kv([
+        ['保留期', n(artifactPolicy.retentionDays) + ' 天'],
+        ['存储配额', n(artifactPolicy.quotaGiB) + ' GiB'],
+        ['预签名 TTL', duration(artifactPolicy.presignedTtlSeconds)],
+        ['鉴权代理', artifactPolicy.authProxy ? badge('开启', 'ok') : badge('关闭', 'danger')]
+      ]), '<button class="btn sm" data-action="edit-artifact-policy">编辑</button>') +
+      card('清理任务', '过期产物与归档会话', '<div class="btn-group" style="margin-bottom:10px"><button class="btn sm" data-action="cleanup-artifacts">演练过期产物</button><button class="btn sm danger" data-action="cleanup-artifacts-apply">执行清理</button><button class="btn sm ghost" data-action="cleanup-sessions">统计归档会话</button></div>' +
+        table(['时间', '类型', '模式', '数量', '释放', '操作人'], cleanupRows, { emptyTitle: '暂无清理记录' })) +
+      '</div></div>'
+    )
+  }
+
+  // ── 系统 ────────────────────────────────────────────────────────────────
+
+  function viewSystem(d) {
+    var system = d.state || {}
+    var khs = d.khs || {}
+    var tests = d.contractTests || []
+    var settings = d.settings || {}
+    var testRows = tests.map(function (test) {
+      return {
+        cells: [
+          '<span class="mono">' + esc(test.candidateVersion) + '</span><div class="cell-sub">from ' + esc(test.dshVersion) + '</div>',
+          test.status === 'passed' ? badge('通过', 'ok') : test.status === 'failed' ? badge('失败', 'danger') : badge('运行中', 'warn'),
+          '<div class="small">' + (test.checks || []).map(function (check) { return (check.ok ? '✓ ' : '✕ ') + esc(check.name) }).join(' · ') + '</div>',
+          esc(fmt(test.finishedAt)),
+          test.upgradedAt ? badge('已升级', 'ok') : test.status === 'passed' ? '<button class="btn sm" data-action="upgrade-dsh" data-id="' + esc(test.id) + '">升级到该版本</button>' : '<span class="muted small">阻止升级</span>'
+        ]
+      }
+    })
+
+    return (
+      pageHead('系统与运维', '降级状态会真正拦截写入；契约测试失败阻止升级。', '<button class="btn" data-action="run-contract">运行契约测试</button><button class="btn primary" data-action="edit-settings">系统设置</button>') +
+      (system.degraded !== 'normal'
+        ? '<div class="alert ' + (system.degraded === 'read-only' ? 'critical' : 'warning') + '" style="margin-bottom:14px"><span class="icon">!</span><div class="body"><b>当前：' + esc(system.degraded) + '</b><p>' + esc(d.degradedEffect) + '</p></div></div>'
+        : '') +
+      '<div class="grid grid-4" style="margin-bottom:14px">' +
+      stat('实例', '<span class="mono" style="font-size:16px">' + esc(khs.instanceId) + '</span>', 'shards ' + n(khs.shards)) +
+      stat('活跃会话内核', n(khs.activeSessions) + '<small>/ ' + n(khs.maxActiveSessions) + '</small>', 'LRU 逐出无损') +
+      stat('降级状态', system.degraded === 'normal' ? badge('正常', 'ok') : system.degraded === 'read-only' ? badge('只读', 'danger') : badge('降级', 'warn'), d.degradedEffect) +
+      stat('DSH 版本', '<span class="mono" style="font-size:17px">' + esc(system.dshVersion) + '</span>', '升级必须契约通过') +
+      '</div>' +
+      '<div class="grid grid-main">' +
+      '<div class="stack">' +
+      cardPlain('契约测试与升级闸门', 'DSH 版本锁定；失败阻止升级', table(['候选版本', '结果', '检查项', '完成时间', ''], testRows, {
+        emptyTitle: '暂无契约测试',
+        emptyText: '升级前必须运行依赖面、会话回放、凭证隔离与 attach 续传测试。'
+      }), '<button class="btn sm" data-action="run-contract">运行</button>') +
+      card('KHS 实例', '分片与接管状态', kv([
+        ['实例', '<span class="mono small">' + esc(khs.instanceId) + '</span>'],
+        ['分片', n(khs.shards)],
+        ['活跃内核', n(khs.activeSessions) + ' / ' + n(khs.maxActiveSessions)],
+        ['逐出', esc(khs.evictions || '—')],
+        ['接管审计', n(khs.takeovers)],
+        ['说明', esc(khs.note || '—')]
+      ])) +
+      '</div>' +
+      '<div class="stack">' +
+      card('故障降级', '只读模式拒绝新建会话与提交', '<div class="stack" style="gap:10px">' +
+        '<div class="banner ' + (system.degraded === 'normal' ? 'strong' : 'weak') + '">' + esc(d.degradedEffect) + '</div>' +
+        '<div class="field"><label>目标状态</label><select id="degraded-select"><option value="normal"' + (system.degraded === 'normal' ? ' selected' : '') + '>normal</option><option value="degraded"' + (system.degraded === 'degraded' ? ' selected' : '') + '>degraded（允许写入）</option><option value="read-only"' + (system.degraded === 'read-only' ? ' selected' : '') + '>read-only（拒绝写入）</option></select></div>' +
+        '<button class="btn danger" data-action="apply-degraded">应用降级状态</button>' +
+        '<div class="small muted">降级切换会写审计；只读状态下 attach 的 submit / cancel 同样会失败。</div></div>') +
+      card('系统设置', '通知模板、审计保留、Worker 预算、功能开关', kv([
+        ['审计保留', n(settings.auditRetentionDays) + ' 天'],
+        ['Worker 预算', '¥' + (Number(settings.workerBudgetCents || 0) / 100).toFixed(2)],
+        ['会话队列上限', n(settings.sessionQueueLimit)],
+        ['对账阈值', n(settings.reconciliationThresholdPct) + '%'],
+        ['功能开关', '<div class="chips">' + Object.keys(settings.featureFlags || {}).map(function (key) { return '<span class="chip">' + esc(key) + '<b>' + (settings.featureFlags[key] ? 'on' : 'off') + '</b></span>' }).join('') + '</div>']
+      ]), '<button class="btn sm" data-action="edit-settings">编辑</button>') +
+      card('权限边界', '管理台能做什么、不能做什么', '<div class="small muted" style="line-height:1.8">不显示凭证明文；不提供绕过审批、编辑 transcript、伪造租约、直接写提交线的能力。所有监管操作都生成审计事件。</div><div style="margin-top:10px"><a class="btn sm" href="#/boundary">查看边界</a></div>') +
+      '</div></div>'
+    )
+  }
+
+  function viewBoundary(d) {
+    var boundary = d.boundary || []
+    var denied = d.denied || []
+    return (
+      pageHead('管理台权限边界', '这些限制是产品约束，不是“暂未实现”。', '') +
+      '<div class="grid grid-main">' +
+      '<div class="stack">' +
+      card('硬边界', '任何角色都不能突破', '<div class="stack" style="gap:10px">' + boundary.map(function (text, index) {
+        return '<div class="alert info"><span class="icon">' + (index + 1) + '</span><div class="body"><p>' + esc(text) + '</p></div></div>'
+      }).join('') + '</div>') +
+      card('被拒绝的路由', '尝试即留痕', table(['端点'], denied.map(function (route) { return { cells: ['<span class="mono small">' + esc(route) + '</span>'] } }), { emptyTitle: '无' })) +
+      '</div>' +
+      '<div class="stack">' +
+      card('凭证边界', 'provider / MCP 密钥不可见', '<div class="small" style="line-height:1.85">' + esc(d.credentials) + '</div><div class="banner weak" style="margin-top:10px">OIDC 客户端密钥只暴露“已配置”；provider 健康检查走网关 /healthz，不读取密钥。</div>') +
+      card('监管操作与审计', '所有写操作都落 append-only 审计', kv([
+        ['强制停止', badge('审计', 'ok')],
+        ['归档', badge('审计', 'ok')],
+        ['撤权 / 吊销令牌', badge('审计', 'ok')],
+        ['策略变更 / 回滚', badge('审计', 'ok')],
+        ['资源升级', badge('审计', 'ok')],
+        ['审批决策', badge('审计', 'ok')],
+        ['导出审计', badge('审计', 'ok')]
+      ])) +
+      card('只读投影', '证据等级不混淆', '<div class="small muted" style="line-height:1.85">managed 会话投影会剥离本地绝对路径与原始 payload；local 会话只返回元数据与弱投影，并明确标注“不可信”。管理台不提供“把弱证据当强证据”的开关。</div>') +
+      '</div></div>'
+    )
+  }
+
+  // ── 模态与表单 ──────────────────────────────────────────────────────────
+
+  function openModal(spec) {
+    var backdrop = document.createElement('div')
+    backdrop.className = 'modal-backdrop'
+    backdrop.innerHTML =
+      '<div class="modal ' +
+      (spec.size || '') +
+      '" role="dialog" aria-modal="true"><div class="modal-head"><div class="titles"><h3>' +
+      esc(spec.title || '') +
+      '</h3>' +
+      (spec.description ? '<p>' + esc(spec.description) + '</p>' : '') +
+      '</div><button class="modal-close" data-close aria-label="关闭">×</button></div>' +
+      '<div class="modal-body" data-body>' +
+      (spec.body || '') +
+      '</div>' +
+      (spec.footer ? '<div class="modal-foot">' + spec.footer + '</div>' : '') +
+      '</div>'
+    document.body.appendChild(backdrop)
+    var handle = {
+      backdrop: backdrop,
+      body: $('[data-body]', backdrop),
+      close: function () {
+        backdrop.remove()
+      }
+    }
+    backdrop.addEventListener('click', function (event) {
+      if (event.target === backdrop) handle.close()
+    })
+    Array.prototype.forEach.call(backdrop.querySelectorAll('[data-close]'), function (button) {
+      button.addEventListener('click', function () {
+        handle.close()
+      })
+    })
+    document.addEventListener('keydown', function onKey(event) {
+      if (event.key === 'Escape') {
+        handle.close()
+        document.removeEventListener('keydown', onKey)
+      }
+    })
+    var first = backdrop.querySelector('input, select, textarea, button')
+    if (first) setTimeout(function () { first.focus() }, 30)
+    return handle
+  }
+
+  function fieldHtml(field) {
+    var id = 'f-' + field.name
+    var value = field.value === undefined || field.value === null ? '' : String(field.value)
+    var label = '<label for="' + id + '">' + esc(field.label || field.name) + '</label>'
+    var help = field.help ? '<div class="help">' + esc(field.help) + '</div>' : ''
+    if (field.type === 'textarea' || field.type === 'json') {
+      return '<div class="field ' + (field.span ? 'span-2' : '') + '">' + label + '<textarea id="' + id + '" name="' + esc(field.name) + '" rows="' + (field.rows || 4) + '" placeholder="' + esc(field.placeholder || '') + '">' + esc(value) + '</textarea>' + help + '</div>'
+    }
+    if (field.type === 'select') {
+      return '<div class="field ' + (field.span ? 'span-2' : '') + '">' + label + '<select id="' + id + '" name="' + esc(field.name) + '">' + (field.options || []).map(function (option) {
+        var optionValue = typeof option === 'string' ? option : option.value
+        var optionLabel = typeof option === 'string' ? option : option.label
+        return '<option value="' + esc(optionValue) + '"' + (String(optionValue) === value ? ' selected' : '') + '>' + esc(optionLabel) + '</option>'
+      }).join('') + '</select>' + help + '</div>'
+    }
+    if (field.type === 'checkbox') {
+      return '<label class="check ' + (field.span ? 'span-2' : '') + '"><input type="checkbox" name="' + esc(field.name) + '"' + (field.value ? ' checked' : '') + '/><span>' + esc(field.label) + '</span></label>'
+    }
+    if (field.type === 'checks') {
+      return '<div class="field span-2"><label>' + esc(field.label) + '</label><div class="check-grid">' + (field.options || []).map(function (option) {
+        var optionValue = typeof option === 'string' ? option : option.value
+        var optionLabel = typeof option === 'string' ? option : option.label
+        var checked = Array.isArray(field.value) && field.value.indexOf(optionValue) !== -1
+        return '<label class="check"><input type="checkbox" name="' + esc(field.name) + '" value="' + esc(optionValue) + '"' + (checked ? ' checked' : '') + '/><span>' + esc(optionLabel) + '</span></label>'
+      }).join('') + '</div>' + help + '</div>'
+    }
+    var type = field.type === 'number' ? 'number' : field.type === 'password' ? 'password' : field.type === 'email' ? 'email' : 'text'
+    return '<div class="field ' + (field.span ? 'span-2' : '') + '">' + label + '<input id="' + id + '" name="' + esc(field.name) + '" type="' + type + '" value="' + esc(value) + '" placeholder="' + esc(field.placeholder || '') + '"' + (field.min !== undefined ? ' min="' + field.min + '"' : '') + (field.max !== undefined ? ' max="' + field.max + '"' : '') + (field.step !== undefined ? ' step="' + field.step + '"' : '') + ' />' + help + '</div>'
+  }
+
+  function openForm(spec) {
+    return new Promise(function (resolve) {
+      var gridClass = spec.two ? 'form-grid two' : 'form-grid'
+      var formHtml = '<form id="modal-form" class="' + gridClass + '">' + (spec.fields || []).map(fieldHtml).join('') + '</form>'
+      var handle = openModal({
+        title: spec.title,
+        description: spec.description,
+        size: spec.size,
+        body: formHtml,
+        footer: '<button class="btn" data-cancel>取消</button><button class="btn ' + (spec.danger ? 'danger' : 'primary') + '" type="submit" form="modal-form">' + esc(spec.submitLabel || '保存') + '</button>'
+      })
+      var form = $('#modal-form', handle.backdrop)
+      var cancel = handle.backdrop.querySelector('[data-cancel]')
+      if (cancel) cancel.addEventListener('click', function () {
+        handle.close()
+        resolve(null)
+      })
+      form.addEventListener('submit', function (event) {
+        event.preventDefault()
+        var values = {}
+        var fields = spec.fields || []
+        try {
+          fields.forEach(function (field) {
+            if (field.type === 'checks') {
+              values[field.name] = Array.prototype.map.call(
+                form.querySelectorAll('input[name="' + field.name + '"]:checked'),
+                function (input) { return input.value }
+              )
+              return
+            }
+            var input = form.querySelector('[name="' + field.name + '"]')
+            if (!input) return
+            if (field.type === 'checkbox') {
+              values[field.name] = input.checked
+              return
+            }
+            if (field.type === 'number') {
+              values[field.name] = input.value === '' ? undefined : Number(input.value)
+              return
+            }
+            if (field.type === 'comma') {
+              values[field.name] = input.value.split(',').map(function (item) { return item.trim() }).filter(Boolean)
+              return
+            }
+            if (field.type === 'json') {
+              values[field.name] = input.value.trim() === '' ? undefined : JSON.parse(input.value)
+              return
+            }
+            values[field.name] = input.value
+            if (field.required && String(values[field.name]).trim() === '') throw new Error(field.label + ' 不能为空')
+          })
+        } catch (error) {
+          toast(error.message, 'err')
+          return
+        }
+        handle.close()
+        resolve(values)
+      })
+    })
+  }
+
+  function confirmDialog(spec) {
+    return new Promise(function (resolve) {
+      var handle = openModal({
+        title: spec.title,
+        description: spec.description,
+        body: '<div class="small" style="line-height:1.8">' + (spec.message || '') + '</div>' + (spec.warning ? '<div class="alert ' + (spec.danger ? 'critical' : 'warning') + '" style="margin-top:12px"><span class="icon">!</span><div class="body"><p>' + esc(spec.warning) + '</p></div></div>' : ''),
+        footer: '<button class="btn" data-cancel>取消</button><button class="btn ' + (spec.danger ? 'danger' : 'primary') + '" data-ok>' + esc(spec.confirmLabel || '确认') + '</button>'
+      })
+      handle.backdrop.querySelector('[data-cancel]').addEventListener('click', function () {
+        handle.close()
+        resolve(false)
+      })
+      handle.backdrop.querySelector('[data-ok]').addEventListener('click', function () {
+        handle.close()
+        resolve(true)
+      })
+    })
+  }
+
+  function detailPanel(title, description, bodyHtml, size) {
+    return openModal({ title: title, description: description, body: bodyHtml, size: size || 'lg', footer: '<button class="btn" data-close>关闭</button>' })
+  }
+
+  // ── 动作 ────────────────────────────────────────────────────────────────
+
+  function findById(list, id) {
+    for (var i = 0; i < (list || []).length; i += 1) if (list[i].id === id) return list[i]
+    return null
+  }
+
+  var ACTIONS = {}
+
+  ACTIONS.refresh = function () {
+    return renderRoute()
+  }
+
+  ACTIONS.logout = async function () {
+    try {
+      await api('/auth/logout', { method: 'POST' })
+    } catch (error) {
+      // 忽略登出审计失败，客户端仍然清理令牌。
+    }
+    sessionStorage.removeItem(TOKEN_KEY)
+    state.token = null
+    state.me = null
+    state.shellReady = false
+    renderLogin()
+  }
+
+  ACTIONS['clear-session-filters'] = function () {
+    state.sessionFilters = {}
+    return renderRoute()
+  }
+
+  ACTIONS['clear-audit-filters'] = function () {
+    state.auditFilters = {}
+    return renderRoute()
+  }
+
+  // 成员
+  ACTIONS['add-member'] = async function () {
+    var values = await openForm({
+      title: '新增成员',
+      description: '令牌只显示一次；不写入审计、不进入任何响应。',
+      fields: [
+        { name: 'name', label: '姓名', required: true },
+        { name: 'email', label: '邮箱', type: 'email', required: true },
+        { name: 'role', label: '角色', type: 'select', options: ['viewer', 'member', 'admin', 'owner'], value: 'member', help: '只有 owner 能授予 owner。' }
+      ]
+    })
+    if (!values) return
+    var result = await api('/members', { method: 'POST', body: values })
+    detailPanel('成员已创建', '请立即把令牌交给本人；关闭后不可再次查看。', kv([
+      ['成员', esc(result.member.name) + ' <span class="mono small">' + esc(result.member.id) + '</span>'],
+      ['角色', roleBadge(result.member.role)],
+      ['一次性令牌', '<pre class="code" style="margin-top:6px">' + esc(result.token) + '</pre>']
+    ]), 'lg')
+    toast('成员已创建')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-member'] = async function (element) {
+    var data = state.cache[state.route] || {}
+    var members = (data.members && data.members.members) || []
+    var member = findById(members, element.dataset.id)
+    if (!member) return
+    var values = await openForm({
+      title: '编辑成员 ' + member.name,
+      description: '角色变更与启停用都会写审计；最后一名 owner 不可降级。',
+      fields: [
+        { name: 'role', label: '角色', type: 'select', options: ['viewer', 'member', 'admin', 'owner'], value: member.role },
+        { name: 'status', label: '状态', type: 'select', options: [{ value: 'active', label: '启用' }, { value: 'disabled', label: '停用' }], value: member.status }
+      ]
+    })
+    if (!values) return
+    await api('/members/' + encodeURIComponent(member.id), { method: 'PATCH', body: values })
+    toast('成员已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-identity'] = async function () {
+    var data = state.cache[state.route] || {}
+    var identity = (data.members && data.members.identity) || {}
+    var values = await openForm({
+      title: '身份与登录策略',
+      description: '只保存配置状态；OIDC 客户端密钥由 Vault 托管，不经过管理台。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'oidcIssuer', label: 'OIDC Issuer', value: identity.oidcIssuer, span: true },
+        { name: 'oidcClientId', label: 'Client ID', value: identity.oidcClientId },
+        { name: 'redirectUri', label: 'Redirect URI', value: identity.redirectUri },
+        { name: 'oidcClientSecretSet', label: 'Vault 中已配置客户端密钥', type: 'checkbox', value: identity.oidcClientSecretSet, span: true },
+        { name: 'allowedEmailDomains', label: '允许邮箱域（逗号分隔）', type: 'comma', value: (identity.allowedEmailDomains || []).join(','), span: true },
+        { name: 'mfaRequired', label: '强制 MFA', type: 'checkbox', value: identity.mfaRequired },
+        { name: 'passwordLoginEnabled', label: '允许本地密码登录', type: 'checkbox', value: identity.passwordLoginEnabled },
+        { name: 'sessionTtlMinutes', label: '会话 TTL（分钟）', type: 'number', value: identity.sessionTtlMinutes, min: 5 }
+      ]
+    })
+    if (!values) return
+    await api('/identity', { method: 'PUT', body: values })
+    toast('身份策略已更新')
+    return renderRoute()
+  }
+
+  // 设备
+  ACTIONS['enroll-device'] = async function () {
+    var data = state.cache[state.route] || {}
+    var members = (data.members && data.members.members) || []
+    if (members.length === 0) return toast('没有可用成员', 'err')
+    var values = await openForm({
+      title: '生成设备授权码',
+      description: '授权码 30 分钟有效；批准后才生成设备证书台账。',
+      fields: [
+        { name: 'memberId', label: '绑定成员', type: 'select', options: members.map(function (m) { return { value: m.id, label: m.name + ' · ' + m.role } }) },
+        { name: 'name', label: '设备名', required: true, placeholder: '例如：陈可的 MacBook Pro' },
+        { name: 'kind', label: '设备类型', type: 'select', options: [{ value: 'desktop', label: '桌面执行端' }, { value: 'headless', label: '无头 worker' }, { value: 'ssh', label: 'SSH 主机' }] }
+      ]
+    })
+    if (!values) return
+    var result = await api('/devices/enrollments', { method: 'POST', body: values })
+    detailPanel('设备授权码', '把授权码交给设备持有人，在设备端完成注册后回到这里批准。', kv([
+      ['授权码', '<span class="mono" style="font-size:16px">' + esc(result.code) + '</span>'],
+      ['成员', esc(result.memberId)],
+      ['设备', esc(result.name) + ' · ' + esc(result.kind)],
+      ['过期', esc(fmt(result.expiresAt))]
+    ]), 'lg')
+    return renderRoute()
+  }
+
+  ACTIONS['approve-enrollment'] = async function (element) {
+    var ok = await confirmDialog({ title: '批准设备接入', message: '批准后生成设备台账；设备首次连接即上线。', confirmLabel: '批准' })
+    if (!ok) return
+    await api('/devices/enrollments/' + encodeURIComponent(element.dataset.code) + '/approve', { method: 'POST' })
+    toast('设备已批准')
+    return renderRoute()
+  }
+
+  ACTIONS['deny-enrollment'] = async function (element) {
+    var ok = await confirmDialog({ title: '拒绝设备接入', message: '授权码将被标记为已拒绝。', danger: true, confirmLabel: '拒绝' })
+    if (!ok) return
+    await api('/devices/enrollments/' + encodeURIComponent(element.dataset.code) + '/deny', { method: 'POST' })
+    toast('已拒绝')
+    return renderRoute()
+  }
+
+  ACTIONS['revoke-device'] = async function (element) {
+    var ok = await confirmDialog({
+      title: '吊销设备 ' + (element.dataset.name || ''),
+      message: '吊销后设备强制下线，证书失效。',
+      warning: '重新接入必须重新走授权码审批。',
+      danger: true,
+      confirmLabel: '吊销'
+    })
+    if (!ok) return
+    await api('/devices/' + encodeURIComponent(element.dataset.id) + '/revoke', { method: 'POST' })
+    toast('设备已吊销')
+    return renderRoute()
+  }
+
+  // Worker / Pool
+  ACTIONS['register-worker'] = async function () {
+    var data = state.cache[state.route] || {}
+    var pools = data.pools || []
+    if (pools.length === 0) return toast('请先创建执行池', 'err')
+    var values = await openForm({
+      title: '登记 Worker',
+      description: '生产环境应由 worker 主动外连注册；此入口用于联调与台账修复。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'name', label: '名称', required: true },
+        { name: 'kind', label: '类型', type: 'select', options: [{ value: 'desktop', label: '桌面' }, { value: 'headless', label: '无头' }, { value: 'ssh', label: 'SSH' }, { value: 'container', label: '容器' }] },
+        { name: 'poolId', label: '池', type: 'select', options: pools.map(function (pool) { return { value: pool.id, label: pool.name + ' · ' + pool.kind } }) },
+        { name: 'capacity', label: '并发槽位', type: 'number', value: 1, min: 1 },
+        { name: 'tags', label: '标签（逗号分隔）', type: 'comma', span: true, placeholder: 'macos, cn-east, user:u-chen' },
+        { name: 'capabilities', label: '能力命名空间（逗号分隔）', type: 'comma', span: true, placeholder: 'fs.*, browser.*' },
+        { name: 'version', label: '版本', value: '0.9.4' },
+        { name: 'contractStatus', label: '契约状态', type: 'select', options: ['pending', 'passed', 'failed'] }
+      ]
+    })
+    if (!values) return
+    await api('/workers', { method: 'POST', body: values })
+    toast('Worker 已登记')
+    return renderRoute()
+  }
+
+  ACTIONS['drain-worker'] = async function (element) {
+    var ok = await confirmDialog({
+      title: 'Drain Worker',
+      message: 'drain 期间不再接新单；需要等在途调用结束才能下线。',
+      confirmLabel: '开始 drain'
+    })
+    if (!ok) return
+    await api('/workers/' + encodeURIComponent(element.dataset.id) + '/drain', { method: 'POST', body: { drain: true } })
+    toast('已进入 drain')
+    return renderRoute()
+  }
+
+  ACTIONS['resume-worker'] = async function (element) {
+    await api('/workers/' + encodeURIComponent(element.dataset.id) + '/drain', { method: 'POST', body: { drain: false } })
+    toast('已恢复接单')
+    return renderRoute()
+  }
+
+  ACTIONS['decommission-worker'] = async function (element) {
+    var ok = await confirmDialog({
+      title: '下线 Worker ' + (element.dataset.name || ''),
+      message: '只有在 pending call 与租约全部释放后才允许下线。',
+      warning: '若 drain 未完成，服务端会拒绝并写审计。',
+      danger: true,
+      confirmLabel: '下线'
+    })
+    if (!ok) return
+    await api('/workers/' + encodeURIComponent(element.dataset.id) + '/decommission', { method: 'POST' })
+    toast('Worker 已下线')
+    return renderRoute()
+  }
+
+  ACTIONS['add-pool'] = async function () {
+    var values = await openForm({
+      title: '新建执行池',
+      description: '容量治理：并发上限、排队上限与超时均为管理台可配置项。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'name', label: '名称', required: true },
+        { name: 'kind', label: '类型', type: 'select', options: [{ value: 'desktop', label: '桌面' }, { value: 'headless', label: '无头' }, { value: 'ssh', label: 'SSH' }, { value: 'container', label: '容器' }] },
+        { name: 'maxConcurrency', label: '并发上限', type: 'number', value: 8, min: 1 },
+        { name: 'queueLimit', label: '排队上限', type: 'number', value: 20, min: 0 },
+        { name: 'queueTimeoutSeconds', label: '排队超时（秒）', type: 'number', value: 120, min: 10 },
+        { name: 'fairness', label: '公平性策略', type: 'select', options: ['quota-first', 'priority-fifo', 'fifo'] },
+        { name: 'egressAllowlist', label: 'Egress 白名单（逗号分隔）', type: 'comma', span: true, help: '私网/回环地址会被拒绝。' },
+        { name: 'imagePolicy', label: '镜像策略（容器池）', span: true, placeholder: 'registry.internal/agent-sandbox@sha256:…' }
+      ]
+    })
+    if (!values) return
+    await api('/pools', { method: 'POST', body: values })
+    toast('执行池已创建')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-pool'] = async function (element) {
+    var data = state.cache[state.route] || {}
+    var pool = findById(data.pools || [], element.dataset.id)
+    if (!pool) return
+    var values = await openForm({
+      title: '编辑执行池 ' + pool.name,
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'maxConcurrency', label: '并发上限', type: 'number', value: pool.maxConcurrency, min: 1 },
+        { name: 'queueLimit', label: '排队上限', type: 'number', value: pool.queueLimit, min: 0 },
+        { name: 'queueTimeoutSeconds', label: '排队超时（秒）', type: 'number', value: pool.queueTimeoutSeconds, min: 10 },
+        { name: 'fairness', label: '公平性策略', type: 'select', options: ['quota-first', 'priority-fifo', 'fifo'], value: pool.fairness },
+        { name: 'egressAllowlist', label: 'Egress 白名单（逗号分隔）', type: 'comma', value: (pool.egressAllowlist || []).join(','), span: true },
+        { name: 'imagePolicy', label: '镜像策略', value: pool.imagePolicy || '', span: true },
+        { name: 'recycleAfterCalls', label: '回收阈值（调用数）', type: 'number', value: pool.recycleAfterCalls === null ? '' : pool.recycleAfterCalls }
+      ]
+    })
+    if (!values) return
+    if (values.recycleAfterCalls === undefined) values.recycleAfterCalls = null
+    await api('/pools/' + encodeURIComponent(pool.id), { method: 'PATCH', body: values })
+    toast('执行池已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['toggle-pool-drain'] = async function (element) {
+    var drain = element.dataset.drain === 'true'
+    var ok = await confirmDialog({
+      title: drain ? '暂停执行池接单' : '恢复执行池接单',
+      message: drain ? '暂停后不再接新单，已有调用继续完成。' : '恢复后池重新参与路由。',
+      confirmLabel: drain ? '暂停' : '恢复',
+      danger: drain
+    })
+    if (!ok) return
+    await api('/pools/' + encodeURIComponent(element.dataset.id), { method: 'PATCH', body: { draining: drain } })
+    toast(drain ? '已暂停接单' : '已恢复接单')
+    return renderRoute()
+  }
+
+  // 能力
+  function capabilityFormFields(pools, capability) {
+    capability = capability || {}
+    return [
+      { name: 'name', label: '能力名', value: capability.name || '', required: true, placeholder: 'fs.read / code.run' },
+      { name: 'version', label: '版本', value: capability.version || '1.0.0' },
+      { name: 'trustLevel', label: '信任级别', type: 'select', options: ['trusted', 'code', 'device'], value: capability.trustLevel || 'device' },
+      { name: 'defaultPool', label: '默认放置池', type: 'select', options: [{ value: '', label: '无' }].concat(pools.map(function (pool) { return { value: pool.id, label: pool.name } })), value: capability.defaultPool || '' },
+      { name: 'allowedPools', label: '允许放置池', type: 'checks', options: pools.map(function (pool) { return { value: pool.id, label: pool.name + ' · ' + pool.kind } }), value: capability.allowedPools || [], span: true },
+      { name: 'allowDesktop', label: '允许桌面执行端', type: 'checkbox', value: capability.allowDesktop === true },
+      { name: 'allowSsh', label: '允许 SSH 主机', type: 'checkbox', value: capability.allowSsh === true },
+      { name: 'enabled', label: '启用', type: 'checkbox', value: capability.enabled !== false },
+      { name: 'denyReason', label: '禁用原因', value: capability.denyReason || '', span: true }
+    ]
+  }
+
+  ACTIONS['add-capability'] = async function () {
+    var data = state.cache[state.route] || {}
+    var values = await openForm({
+      title: '登记能力',
+      description: '新增能力必须显式登记信任级别与允许放置范围，否则不可调用。',
+      size: 'lg',
+      two: true,
+      fields: capabilityFormFields(data.pools || [], null)
+    })
+    if (!values) return
+    if (!values.defaultPool) values.defaultPool = null
+    await api('/capabilities', { method: 'POST', body: values })
+    toast('能力已登记')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-capability'] = async function (element) {
+    var data = state.cache[state.route] || {}
+    var capability = (data.capabilities || []).filter(function (cap) { return cap.name === element.dataset.name })[0]
+    if (!capability) return
+    var values = await openForm({
+      title: '编辑能力 ' + capability.name,
+      size: 'lg',
+      two: true,
+      fields: capabilityFormFields(data.pools || [], capability)
+    })
+    if (!values) return
+    if (!values.defaultPool) values.defaultPool = null
+    await api('/capabilities', { method: 'POST', body: values })
+    toast('能力已更新')
+    return renderRoute()
+  }
+
+  // 策略
+  ACTIONS['add-dlp'] = async function () {
+    var values = await openForm({
+      title: '新增 DLP 规则',
+      description: '正则按大小写不敏感编译；保存前会校验。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'name', label: '规则名', required: true },
+        { name: 'scope', label: '作用域', type: 'select', options: [{ value: 'context-pre', label: '上下文前置' }, { value: 'tool-output', label: '工具输出' }] },
+        { name: 'pattern', label: '正则模式', required: true, span: true, placeholder: '\\bsecret_[A-Za-z0-9]{16}\\b' },
+        { name: 'action', label: '动作', type: 'select', options: [{ value: 'block', label: '阻断' }, { value: 'redact', label: '脱敏' }] },
+        { name: 'severity', label: '级别', type: 'select', options: ['low', 'medium', 'high'] }
+      ]
+    })
+    if (!values) return
+    await api('/policies/dlp', { method: 'POST', body: values })
+    toast('规则已新增，策略版本已递增')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-dlp'] = async function (element) {
+    var data = state.cache[state.route] || {}
+    var rules = (data.policies && data.policies.dlp) || []
+    var rule = findById(rules, element.dataset.id)
+    if (!rule) return
+    var values = await openForm({
+      title: '编辑 DLP 规则',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'name', label: '规则名', value: rule.name, required: true },
+        { name: 'scope', label: '作用域', type: 'select', options: [{ value: 'context-pre', label: '上下文前置' }, { value: 'tool-output', label: '工具输出' }], value: rule.scope },
+        { name: 'pattern', label: '正则模式', value: rule.pattern, required: true, span: true },
+        { name: 'action', label: '动作', type: 'select', options: [{ value: 'block', label: '阻断' }, { value: 'redact', label: '脱敏' }], value: rule.action },
+        { name: 'severity', label: '级别', type: 'select', options: ['low', 'medium', 'high'], value: rule.severity },
+        { name: 'enabled', label: '启用', type: 'checkbox', value: rule.enabled, span: true },
+        { name: 'falsePositiveAppeal', label: '允许误报申诉', type: 'checkbox', value: rule.falsePositiveAppeal, span: true }
+      ]
+    })
+    if (!values) return
+    await api('/policies/dlp/' + encodeURIComponent(rule.id), { method: 'PATCH', body: values })
+    toast('规则已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['toggle-dlp'] = async function (element) {
+    await api('/policies/dlp/' + encodeURIComponent(element.dataset.id), {
+      method: 'PATCH',
+      body: { enabled: element.dataset.enabled === 'true' }
+    })
+    toast('规则状态已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['delete-dlp'] = async function (element) {
+    var ok = await confirmDialog({
+      title: '删除 DLP 规则 ' + (element.dataset.name || ''),
+      message: '删除后规则立即不再生效，历史版本仍可回滚。',
+      danger: true,
+      confirmLabel: '删除'
+    })
+    if (!ok) return
+    await api('/policies/dlp/' + encodeURIComponent(element.dataset.id), { method: 'DELETE' })
+    toast('规则已删除')
+    return renderRoute()
+  }
+
+  ACTIONS['test-dlp'] = async function () {
+    var values = await openForm({
+      title: 'DLP 试跑',
+      description: '只做本地规则匹配与脱敏预览，不修改策略。',
+      size: 'lg',
+      fields: [
+        { name: 'scope', label: '作用域', type: 'select', options: [{ value: 'context-pre', label: '上下文前置' }, { value: 'tool-output', label: '工具输出' }] },
+        { name: 'text', label: '待检测文本', type: 'textarea', rows: 6, required: true, span: true }
+      ]
+    })
+    if (!values) return
+    var result = await api('/pep/dlp/test', { method: 'POST', body: values })
+    detailPanel('DLP 试跑结果', result.blocked ? '命中阻断规则：内容不得进入模型上下文。' : '未命中阻断规则。', '<div class="stack" style="gap:12px">' +
+      '<div class="chips">' + (result.matches.length ? result.matches.map(function (match) { return '<span class="chip">' + esc(match.name) + ' · ' + esc(match.action) + '</span>' }).join('') : '<span class="chip">无命中</span>') + '</div>' +
+      (result.blocked ? '<div class="alert critical"><span class="icon">!</span><div class="body"><b>已阻断</b><p>不会进入模型上下文。</p></div></div>' : '') +
+      '<pre class="code">' + esc(result.redacted) + '</pre></div>', 'lg')
+  }
+
+  ACTIONS['edit-approval'] = async function () {
+    var data = state.cache[state.route] || {}
+    var policy = (data.policies && data.policies.approval) || {}
+    var members = data.members || []
+    var values = await openForm({
+      title: '编辑工具审批策略',
+      description: '超时动作固定为 deny（fail-closed），不可改为放行。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'enabled', label: '启用审批', type: 'checkbox', value: policy.enabled, span: true },
+        { name: 'requireFor', label: '需审批信任级别', type: 'checks', options: ['trusted', 'code', 'device'], value: policy.requireFor || [], span: true },
+        { name: 'toolPatterns', label: '工具模式（逗号分隔）', type: 'comma', value: (policy.toolPatterns || []).join(','), span: true },
+        { name: 'approvers', label: '审批人', type: 'checks', options: members.map(function (m) { return { value: m.id, label: m.name + ' · ' + m.role } }), value: policy.approvers || [], span: true },
+        { name: 'delegates', label: '代理人映射（JSON）', type: 'json', value: JSON.stringify(policy.delegates || {}, null, 2), rows: 4, span: true, help: '格式：{"审批人ID":["代理人ID"]}' },
+        { name: 'timeoutSeconds', label: '超时（秒）', type: 'number', value: policy.timeoutSeconds, min: 30, span: true }
+      ]
+    })
+    if (!values) return
+    await api('/policies/approval', { method: 'PUT', body: values })
+    toast('审批策略已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-routing'] = async function () {
+    var data = state.cache[state.route] || {}
+    var policy = (data.policies && data.policies.routing) || {}
+    var high = policy.highCompliance || {}
+    var values = await openForm({
+      title: '编辑路由策略',
+      description: 'fail-closed 与默认拒绝固定开启；高合规约束直接影响路由模拟与执行。',
+      size: 'lg',
+      fields: [
+        { name: 'forceContainer', label: '高合规强制容器（code 能力）', type: 'checkbox', value: high.forceContainer },
+        { name: 'egressAllowlist', label: '高合规强制 egress 白名单', type: 'checkbox', value: high.egressAllowlist },
+        { name: 'allowDesktop', label: '高合规允许桌面承接', type: 'checkbox', value: high.allowDesktop },
+        { name: 'allowSsh', label: '高合规允许 SSH 承接', type: 'checkbox', value: high.allowSsh },
+        { name: 'allowLocal', label: '高合规允许 local 承接', type: 'checkbox', value: high.allowLocal }
+      ]
+    })
+    if (!values) return
+    await api('/policies/routing', {
+      method: 'PUT',
+      body: {
+        highCompliance: {
+          forceContainer: values.forceContainer,
+          egressAllowlist: values.egressAllowlist,
+          allowDesktop: values.allowDesktop,
+          allowSsh: values.allowSsh,
+          allowLocal: values.allowLocal
+        }
+      }
+    })
+    toast('路由策略已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-egress'] = async function () {
+    var data = state.cache[state.route] || {}
+    var policy = (data.policies && data.policies.egress) || {}
+    var values = await openForm({
+      title: '编辑出网策略',
+      description: '容器强制白名单；私网与回环地址不允许登记。',
+      size: 'lg',
+      fields: [
+        { name: 'containerAllowlist', label: '容器 egress 白名单（逗号分隔）', type: 'comma', value: (policy.containerAllowlist || []).join(','), span: true, help: '支持 *.example.com 通配。' }
+      ]
+    })
+    if (!values) return
+    await api('/policies/egress', { method: 'PUT', body: values })
+    toast('出网策略已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-personal'] = async function () {
+    var data = state.cache[state.route] || {}
+    var policy = (data.policies && data.policies.personal) || {}
+    var members = data.members || []
+    var values = await openForm({
+      title: '个人模式治理',
+      description: 'local 模式是例外通道：默认关闭，开启后仅白名单成员可创建。',
+      warning: 'local 会话审计完整性低于 managed，管理台会标注为弱投影。',
+      size: 'lg',
+      danger: false,
+      fields: [
+        { name: 'enabled', label: '全局启用 local 模式', type: 'checkbox', value: policy.enabled },
+        { name: 'requiresOwnDevice', label: '仅允许本人设备', type: 'checkbox', value: policy.requiresOwnDevice },
+        { name: 'allowedMembers', label: '白名单成员（空 = 无人可用）', type: 'checks', options: members.map(function (m) { return { value: m.id, label: m.name + ' · ' + m.role } }), value: policy.allowedMembers || [], span: true }
+      ]
+    })
+    if (!values) return
+    await api('/policies/personal', { method: 'PUT', body: values })
+    toast('个人模式策略已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['rollback-policy'] = async function (element) {
+    var ok = await confirmDialog({
+      title: '回滚策略到 v' + element.dataset.version,
+      message: '回滚会生成一个新的策略版本，历史版本不会被删除。',
+      warning: '回滚动作本身会写审计。',
+      confirmLabel: '回滚'
+    })
+    if (!ok) return
+    await api('/policies/versions/' + encodeURIComponent(element.dataset.version) + '/rollback', { method: 'POST' })
+    toast('策略已回滚')
+    return renderRoute()
+  }
+
+  ACTIONS['check-egress'] = async function () {
+    var values = await openForm({
+      title: '出网探测',
+      description: '只做策略判定，不实际发起网络连接。',
+      fields: [{ name: 'host', label: '目标主机', required: true, placeholder: 'registry.npmjs.org' }]
+    })
+    if (!values) return
+    var result = await api('/pep/egress/check', { method: 'POST', body: values })
+    detailPanel('出网探测结果', result.note, kv([
+      ['目标', '<span class="mono">' + esc(result.host) + '</span>'],
+      ['判定', result.allowed ? badge('放行', 'ok') : badge('拒绝', 'danger')],
+      ['私网/回环', result.privateHost ? badge('是', 'danger') : badge('否', 'ok')],
+      ['命中白名单', result.matchedAllowlist ? badge('是', 'ok') : badge('否', 'warn')]
+    ]), 'lg')
+  }
+
+  // 网关：Provider 与模型目录（管理端 §6）
+  function gatewayData() {
+    return state.cache[state.route] || {}
+  }
+
+  function providerList() {
+    return (gatewayData().gateway && gatewayData().gateway.providers) || []
+  }
+
+  function modelList() {
+    return (gatewayData().gateway && gatewayData().gateway.models) || []
+  }
+
+  function memberOptions() {
+    var members = (gatewayData().gateway && gatewayData().gateway.members) || []
+    return members.map(function (member) { return { value: member.id, label: member.name + ' · ' + member.id } })
+  }
+
+  function providerFormFields(provider) {
+    return [
+      { name: 'name', label: '名称', required: true, value: provider ? provider.name : '' },
+      { name: 'baseUrl', label: '接入地址', required: true, value: provider ? provider.baseUrl : 'https://api.deepseek.com/v1', span: true, help: '只填到版本前缀；仅 https，回环地址可用 http' },
+      { name: 'timeoutMs', label: '超时（毫秒）', type: 'number', value: provider ? provider.timeoutMs : 120000, min: 30000, max: 600000 },
+      { name: 'maxRetries', label: '重试次数', type: 'number', value: provider ? provider.maxRetries : 1, min: 0, max: 3 }
+    ]
+  }
+
+  ACTIONS['create-provider'] = async function () {
+    var values = await openForm({
+      title: '新建 Provider',
+      description: '保存后无需重启即可被网关使用；密钥只写不读。',
+      two: true,
+      fields: providerFormFields(null).concat([
+        { name: 'apiKey', label: 'API Key（可稍后补录）', type: 'password', span: true, help: '保存后只显示末 4 位' }
+      ])
+    })
+    if (!values) return
+    var body = { name: values.name, baseUrl: values.baseUrl, timeoutMs: values.timeoutMs, maxRetries: values.maxRetries }
+    if (values.apiKey) body.apiKey = values.apiKey
+    await api('/providers', { method: 'POST', body: body })
+    toast('Provider 已创建')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-provider'] = async function (element) {
+    var provider = findById(providerList(), element.dataset.id)
+    if (!provider) return
+    var values = await openForm({
+      title: '编辑 Provider ' + provider.name,
+      description: '修改接入地址后，新请求立即生效；进行中的请求按原地址完成。',
+      two: true,
+      fields: providerFormFields(provider)
+    })
+    if (!values) return
+    await api('/providers/' + encodeURIComponent(provider.id), { method: 'PATCH', body: values })
+    toast('Provider 已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['rotate-secret'] = async function (element) {
+    var provider = findById(providerList(), element.dataset.id)
+    if (!provider) return
+    var ok = await confirmDialog({
+      title: '轮换密钥',
+      description: provider.name,
+      message: '旧密钥会立即失效，下一次调用使用新密钥。',
+      warning: '轮换期间正在进行的请求不受影响，但失败重试会使用新密钥。',
+      danger: true,
+      confirmLabel: '继续轮换'
+    })
+    if (!ok) return
+    var values = await openForm({
+      title: '录入密钥',
+      description: '密钥只写不读，保存后仅显示末 4 位。',
+      fields: [{ name: 'apiKey', label: 'API Key', type: 'password', required: true, span: true }]
+    })
+    if (!values) return
+    var result = await api('/providers/' + encodeURIComponent(provider.id) + '/secret', { method: 'PUT', body: { apiKey: values.apiKey } })
+    toast('密钥已更新（' + (result.apiKeyHint || '已保存') + '）')
+    return renderRoute()
+  }
+
+  ACTIONS['test-provider'] = async function (element) {
+    var result = await api('/providers/' + encodeURIComponent(element.dataset.id) + '/check', { method: 'POST' })
+    var detail = result.result || {}
+    if (detail.ok) {
+      toast('连接正常 · ' + detail.latencyMs + 'ms')
+      return renderRoute()
+    }
+    detailPanel('测试连接失败', '只做连通性与鉴权检查，不修改配置。', kv([
+      ['结果', detail.category === 'unauthorized' ? badge('密钥无效', 'danger') : detail.category === 'timeout' ? badge('超时', 'danger') : badge('不可达', 'danger')],
+      ['说明', esc(detail.detail || '')],
+      ['耗时', n(detail.latencyMs) + 'ms'],
+      ['HTTP', detail.status === null ? '—' : String(detail.status)]
+    ]), 'md')
+    return renderRoute()
+  }
+
+  ACTIONS['toggle-provider'] = async function (element) {
+    var provider = findById(providerList(), element.dataset.id)
+    if (!provider) return
+    var disabling = element.dataset.status === 'enabled'
+    if (disabling) {
+      var ok = await confirmDialog({
+        title: '停用 Provider ' + provider.name,
+        message: '停用后其模型立即不可用于新建会话，已有会话下一次提交会被拒绝。',
+        warning: '不删除任何配置；恢复后模型按原可见性继续生效。',
+        danger: true,
+        confirmLabel: '停用'
+      })
+      if (!ok) return
+    }
+    var result = await api('/providers/' + encodeURIComponent(provider.id) + '/' + (disabling ? 'disable' : 'enable'), { method: 'POST' })
+    if (disabling && result.affectedSessions && result.affectedSessions.length > 0) {
+      detailPanel('Provider 已停用', '以下活跃会话的下一次提交会被拒绝。', '<div class="chips">' + result.affectedSessions.map(function (id) { return '<span class="chip mono">' + esc(id) + '</span>' }).join('') + '</div>', 'md')
+    } else {
+      toast(disabling ? 'Provider 已停用' : 'Provider 已恢复')
+    }
+    return renderRoute()
+  }
+
+  function modelFormFields(model) {
+    var providers = providerList().filter(function (provider) { return provider.status === 'enabled' })
+    var options = providers.map(function (provider) { return { value: provider.id, label: provider.name } })
+    return [
+      { name: 'id', label: '模型 ID（全局唯一，创建后不可改）', required: !model, value: model ? model.id : '', span: true },
+      { name: 'displayName', label: '展示名', value: model ? model.displayName : '' },
+      { name: 'providerId', label: '所属 Provider', type: 'select', options: options, value: model ? model.providerId : (options[0] && options[0].value) },
+      { name: 'contextWindow', label: '上下文窗口（tokens）', type: 'number', required: true, value: model ? model.contextWindow : 65536, min: 1024, max: 10000000 },
+      { name: 'maxOutputTokens', label: '最大输出（tokens）', type: 'number', required: true, value: model ? model.maxOutputTokens : 8192, min: 1 },
+      { name: 'defaultMaxTokens', label: '默认输出（tokens）', type: 'number', value: model ? model.defaultMaxTokens : 4096, min: 1 },
+      { name: 'supportsTools', label: '支持工具调用', type: 'checkbox', value: model ? model.supportsTools : true },
+      { name: 'supportsReasoning', label: '支持推理', type: 'checkbox', value: model ? model.supportsReasoning : false }
+    ]
+  }
+
+  ACTIONS['create-model'] = async function () {
+    if (providerList().filter(function (provider) { return provider.status === 'enabled' }).length === 0) {
+      toast('先创建并启用一个 Provider', 'err')
+      return
+    }
+    var values = await openForm({
+      title: '新建模型',
+      description: '新建模型默认不授权任何成员，保存后再设置可见性。',
+      two: true,
+      fields: modelFormFields(null)
+    })
+    if (!values) return
+    await api('/models', { method: 'POST', body: values })
+    toast('模型已创建（默认未授权）')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-model'] = async function (element) {
+    var model = findById(modelList(), element.dataset.id)
+    if (!model) return
+    var values = await openForm({
+      title: '编辑模型 ' + model.id,
+      description: '修改上下文或输出上限后，新请求立即按新值判断，历史会话不受影响。',
+      two: true,
+      fields: modelFormFields(model).filter(function (field) { return field.name !== 'id' })
+    })
+    if (!values) return
+    await api('/models/' + encodeURIComponent(model.id), { method: 'PATCH', body: values })
+    toast('模型已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['model-visibility'] = async function (element) {
+    var model = findById(modelList(), element.dataset.id)
+    if (!model) return
+    var visibility = model.visibility || { allMembers: false, memberIds: [] }
+    var values = await openForm({
+      title: '可见性 · ' + model.id,
+      description: '可见性只决定能否选择，不改变模型能力与执行位置。',
+      fields: [
+        { name: 'allMembers', label: '全员可见（勾选后忽略下面的成员列表）', type: 'checkbox', value: visibility.allMembers, span: true },
+        { name: 'memberIds', label: '指定成员', type: 'checks', options: memberOptions(), value: visibility.memberIds || [] }
+      ]
+    })
+    if (!values) return
+    if (!values.allMembers && values.memberIds.length === 0) {
+      var ok = await confirmDialog({
+        title: '取消所有授权',
+        message: '保存后该模型对所有人不可见：不影响已有会话，但下一次提交会被拒绝。',
+        warning: '如只是暂时停用，建议改用「停用模型」。',
+        danger: true,
+        confirmLabel: '仍然保存'
+      })
+      if (!ok) return
+    }
+    await api('/models/' + encodeURIComponent(model.id) + '/visibility', { method: 'PUT', body: { allMembers: values.allMembers, memberIds: values.memberIds } })
+    toast('可见性已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['model-status'] = async function (element) {
+    var model = findById(modelList(), element.dataset.id)
+    if (!model) return
+    var values = await openForm({
+      title: '模型状态 · ' + model.id,
+      description: '弃用：已有会话可继续，新建不可选；停用：下一次提交立即被拒绝。',
+      fields: [
+        { name: 'status', label: '状态', type: 'select', options: [{ value: 'enabled', label: '启用' }, { value: 'deprecated', label: '弃用' }, { value: 'disabled', label: '停用' }], value: model.status, span: true }
+      ]
+    })
+    if (!values) return
+    await api('/models/' + encodeURIComponent(model.id) + '/status', { method: 'PUT', body: { status: values.status } })
+    toast('模型状态已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['model-preview'] = async function () {
+    var values = await openForm({
+      title: '按成员预览可见模型',
+      description: '只读核对授权结果，不消耗配额、不写拒绝审计。',
+      fields: [{ name: 'memberId', label: '成员', type: 'select', options: memberOptions(), span: true }]
+    })
+    if (!values) return
+    var result = await api('/models/preview', { method: 'POST', body: { memberId: values.memberId } })
+    var visible = (result.models || []).map(function (model) { return '<span class="chip">' + esc(model.id) + '</span>' }).join('')
+    var hidden = (result.hidden || []).map(function (model) { return '<span class="chip">' + esc(model.id) + ' · ' + esc(model.reason) + '</span>' }).join('')
+    detailPanel(
+      result.memberName + ' 可见模型',
+      '只读预览：管理员不能代替成员提交或试用模型。',
+      '<div class="small muted" style="margin-bottom:6px">可见</div><div class="chips">' + (visible || '<span class="muted">无</span>') + '</div>' +
+        '<div class="small muted" style="margin:14px 0 6px">不可见</div><div class="chips">' + (hidden || '<span class="muted">无</span>') + '</div>',
+      'lg'
+    )
+  }
+
+  ACTIONS['edit-quota'] = async function (element) {
+    var data = state.cache[state.route] || {}
+    var quotas = (data.gateway && data.gateway.quotas) || []
+    var quota = element && element.dataset && element.dataset.id ? findById(quotas, element.dataset.id) : null
+    var members = (state.cache.org && state.cache.org.members && state.cache.org.members.members) || []
+    var values = await openForm({
+      title: quota ? '编辑配额 ' + quota.scope + ':' + quota.subject : '新增配额',
+      description: '未配置配额时默认放行；超限返回 429，不伪装上下文溢出。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'scope', label: '维度', type: 'select', options: ['org', 'member', 'session', 'model'], value: quota ? quota.scope : 'member' },
+        { name: 'subject', label: '对象（org 用 *，member 用成员 ID）', value: quota ? quota.subject : '*', required: true },
+        { name: 'tokensPerMinute', label: 'Tokens / 分', type: 'number', value: quota ? quota.tokensPerMinute : 30000, min: 1 },
+        { name: 'tokensPerDay', label: 'Tokens / 日', type: 'number', value: quota ? quota.tokensPerDay : 800000, min: 1 },
+        { name: 'concurrency', label: '并发上限', type: 'number', value: quota ? quota.concurrency : 4, min: 1 },
+        { name: 'requestsPerSecond', label: '请求 / 秒', type: 'number', value: quota ? quota.requestsPerSecond : 6, min: 1 },
+        { name: 'onExceed', label: '超限行为', type: 'select', options: [{ value: 'reject-429', label: '429 拒绝' }, { value: 'queue', label: '排队' }], value: quota ? quota.onExceed : 'reject-429', span: true }
+      ]
+    })
+    if (!values) return
+    await api('/quotas', { method: 'POST', body: values })
+    toast('配额已保存')
+    return renderRoute()
+  }
+
+  ACTIONS['check-quota'] = async function () {
+    var values = await openForm({
+      title: '配额判定',
+      description: '默认 dry-run 不扣减；勾选 commit 才会记入窗口。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'memberId', label: '成员 ID', required: true, value: 'u-chen' },
+        { name: 'sessionId', label: '会话 ID', required: true, value: 'manual-check' },
+        { name: 'model', label: '模型', required: true, value: 'deepseek-chat' },
+        { name: 'tokens', label: '计划 tokens', type: 'number', required: true, value: 1000, min: 1 },
+        { name: 'concurrency', label: '当前并发', type: 'number', value: 0, min: 0 },
+        { name: 'commit', label: '实际记入窗口', type: 'checkbox', span: true }
+      ]
+    })
+    if (!values) return
+    try {
+      var result = await api('/quotas/check', { method: 'POST', body: values })
+      detailPanel('配额判定', result.decision.reason, kv([
+        ['策略', '<span class="mono small">' + esc(result.decision.policyId || '—') + '</span>'],
+        ['判定', badge(result.decision.decision, 'ok')],
+        ['剩余 tokens', n(result.decision.remainingTokens)]
+      ]), 'lg')
+    } catch (error) {
+      if (error.code === 'QUOTA_EXCEEDED') {
+        detailPanel('配额拒绝（429）', '超限返回 429，不伪装上下文溢出。', kv([
+          ['原因', esc(error.message)],
+          ['重试', duration((error.detail && error.detail.retryAfterSeconds) || 0)],
+          ['策略', '<span class="mono small">' + esc((error.detail && error.detail.decision && error.detail.decision.policyId) || '—') + '</span>']
+        ]), 'lg')
+        return
+      }
+      throw error
+    }
+  }
+
+  ACTIONS['report-usage'] = async function () {
+    var values = await openForm({
+      title: '上报网关计数',
+      description: '用于与运行时 usage 对账；差异超过阈值会告警。',
+      fields: [
+        { name: 'model', label: '模型', required: true, value: 'deepseek-chat' },
+        { name: 'tokens', label: 'Tokens', type: 'number', required: true, min: 0 },
+        { name: 'requests', label: '请求数', type: 'number', required: true, min: 0 }
+      ]
+    })
+    if (!values) return
+    await api('/reconciliation/report', { method: 'POST', body: values })
+    toast('网关计数已登记')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-archive'] = async function () {
+    var data = state.cache[state.route] || {}
+    var policy = (data.gateway && data.gateway.archivePolicy) || {}
+    var values = await openForm({
+      title: '内容留档策略',
+      description: '留档内容不进入审计表；审计只记录事件与摘要。',
+      fields: [
+        { name: 'mode', label: '模式', type: 'select', options: [{ value: 'metadata', label: '仅元数据' }, { value: 'content', label: '内容留档' }], value: policy.mode },
+        { name: 'storage', label: '存储', type: 'select', options: [{ value: 'vault-encrypted', label: 'Vault 加密' }, { value: 'local-encrypted', label: '本地加密' }], value: policy.storage },
+        { name: 'location', label: '位置', value: policy.location, span: true }
+      ]
+    })
+    if (!values) return
+    await api('/archive-policy', { method: 'PUT', body: values })
+    toast('留档策略已更新')
+    return renderRoute()
+  }
+
+  // 会话
+  ACTIONS['session-open'] = async function (element) {
+    if (element.tagName === 'TR' && element.dataset.action === 'session-open') {
+      // 行点击与行内按钮都不冲突。
+    }
+    await openSession(element.dataset.id)
+  }
+
+  ACTIONS['stop-session'] = async function (element) {
+    var ok = await confirmDialog({
+      title: '强制停止会话',
+      message: '会取消当前 turn；已提交内容不受影响。',
+      warning: '操作写入审计；不提供编辑 transcript。',
+      danger: true,
+      confirmLabel: '停止'
+    })
+    if (!ok) return
+    await api('/sessions/' + encodeURIComponent(element.dataset.id) + '/stop', { method: 'POST' })
+    toast('已强制停止')
+    closeTopModal()
+    return renderRoute()
+  }
+
+  ACTIONS['archive-session'] = async function (element) {
+    var ok = await confirmDialog({
+      title: '归档会话',
+      message: '归档后运行时会被释放；会话内容仍按提交线保留。',
+      danger: true,
+      confirmLabel: '归档'
+    })
+    if (!ok) return
+    await api('/sessions/' + encodeURIComponent(element.dataset.id) + '/archive', { method: 'POST' })
+    toast('会话已归档')
+    closeTopModal()
+    return renderRoute()
+  }
+
+  ACTIONS['annotate-session'] = async function (element) {
+    var id = element.dataset.id
+    var values = await openForm({
+      title: '会话标注',
+      description: '合规档位影响路由约束；标签用于监管筛选。',
+      fields: [
+        { name: 'complianceTier', label: '合规档位', type: 'select', options: [{ value: 'standard', label: 'standard' }, { value: 'high', label: 'high（强制容器/禁桌面）' }] },
+        { name: 'tags', label: '标签（逗号分隔）', type: 'comma', span: true, placeholder: 'dept:platform, audit:2026Q4' }
+      ]
+    })
+    if (!values) return
+    await api('/sessions/' + encodeURIComponent(id) + '/annotation', { method: 'PATCH', body: values })
+    toast('标注已更新')
+    closeTopModal()
+    await openSession(id)
+    return renderRoute()
+  }
+
+  ACTIONS['revoke-tokens'] = async function (element) {
+    var ok = await confirmDialog({
+      title: '吊销会话令牌',
+      message: '所有已签发的会话级令牌立即失效；分享链接需要重新签发。',
+      danger: true,
+      confirmLabel: '吊销'
+    })
+    if (!ok) return
+    var result = await api('/sessions/' + encodeURIComponent(element.dataset.id) + '/revoke-tokens', { method: 'POST' })
+    toast('令牌已吊销，generation ' + result.generation)
+    closeTopModal()
+    return renderRoute()
+  }
+
+  ACTIONS['revoke-share'] = async function (element) {
+    await api('/sessions/' + encodeURIComponent(element.dataset.session) + '/shares/' + encodeURIComponent(element.dataset.share) + '/revoke', { method: 'POST' })
+    toast('分享已撤销')
+    closeTopModal()
+    return renderRoute()
+  }
+
+  ACTIONS['report-share'] = async function (element) {
+    var values = await openForm({
+      title: '登记外部分享（对账）',
+      description: '分享由协作服务创建；管理台登记后即可撤销与留痕。',
+      fields: [
+        { name: 'watermark', label: '水印', value: 'pobuddy-admin' },
+        { name: 'expiresInMinutes', label: '有效分钟', type: 'number', value: 60, min: 1 }
+      ]
+    })
+    if (!values) return
+    await api('/sessions/' + encodeURIComponent(element.dataset.id) + '/shares', { method: 'POST', body: values })
+    toast('分享已登记')
+    closeTopModal()
+    await openSession(element.dataset.id)
+    return renderRoute()
+  }
+
+  ACTIONS['report-takeover'] = async function (element) {
+    var values = await openForm({
+      title: '上报接管事件（对账）',
+      description: '控制面 watcher 检测到租约接管后上报；管理台只展示与留痕。',
+      fields: [
+        { name: 'reason', label: '接管原因', required: true },
+        { name: 'direction', label: '方向', type: 'select', options: [{ value: 'inbound', label: '本实例接管' }, { value: 'outbound', label: '让出给其他实例' }] },
+        { name: 'workspaceCommit', label: '工作区提交 SHA', placeholder: '可选' }
+      ]
+    })
+    if (!values) return
+    await api('/sessions/' + encodeURIComponent(element.dataset.id) + '/takeover', { method: 'POST', body: values })
+    toast('接管事件已记录')
+    closeTopModal()
+    await openSession(element.dataset.id)
+    return renderRoute()
+  }
+
+  // 审计
+  ACTIONS['audit-open'] = function (element) {
+    var data = state.cache[state.route] || {}
+    var events = (data.audit && data.audit.events) || []
+    var event = findById(events, element.dataset.id)
+    if (!event) return
+    detailPanel('审计事件 ' + event.action, event.summary, '<div class="stack" style="gap:12px">' +
+      kv([
+        ['时间', esc(fmt(event.at))],
+        ['Actor', esc(event.actor.name) + ' · ' + esc(event.actor.id) + ' · ' + esc(event.actor.role)],
+        ['来源', esc(event.source)],
+        ['目标', esc(event.targetType) + ' · ' + esc(event.targetId || '—')],
+        ['会话', esc(event.sessionId || '—')],
+        ['结果', resultBadge(event.result)],
+        ['证据', evidenceBadge(event.evidence)]
+      ]) +
+      '<pre class="code">' + esc(JSON.stringify(event.detail, null, 2)) + '</pre></div>', 'lg')
+  }
+
+  ACTIONS['new-export'] = async function () {
+    var filters = state.auditFilters || {}
+    var ok = await confirmDialog({
+      title: '导出审计',
+      message: '按当前筛选导出 NDJSON；导出任务本身会写审计。',
+      confirmLabel: '导出'
+    })
+    if (!ok) return
+    var result = await api('/audit/exports', { method: 'POST', body: filters })
+    toast('导出已生成：' + result.count + ' 条')
+    return renderRoute()
+  }
+
+  ACTIONS['download-export'] = async function (element) {
+    var response = await fetch(API + '/audit/exports/' + encodeURIComponent(element.dataset.id) + '/download', {
+      headers: { authorization: 'Bearer ' + state.token }
+    })
+    if (!response.ok) {
+      var payload = null
+      try { payload = await response.json() } catch (error) { payload = null }
+      throw ApiError((payload && payload.error && payload.error.message) || '下载失败', response.status, (payload && payload.error && payload.error.code) || 'DOWNLOAD_FAILED', null)
+    }
+    var blob = await response.blob()
+    var url = URL.createObjectURL(blob)
+    var link = document.createElement('a')
+    link.href = url
+    link.download = element.dataset.id + '.ndjson'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(function () { URL.revokeObjectURL(url) }, 2000)
+  }
+
+  ACTIONS['approval-chain'] = async function () {
+    var values = await openForm({
+      title: '审批链还原',
+      description: '输入 callId，还原谁、何时、参数摘要、结果摘要与审批链。',
+      fields: [{ name: 'callId', label: 'callId', required: true }]
+    })
+    if (!values) return
+    var chain = await api('/audit/approval-chain?callId=' + encodeURIComponent(values.callId))
+    var steps = (chain.chain || []).map(function (step) {
+      return '<div class="step"><span class="dot"></span><div><div class="what">' + esc(step.kind) + ' · ' + esc(step.summary) + '</div><div class="when">' + esc(step.actor) + ' · ' + esc(fmt(step.at)) + ' · ' + esc(step.status) + '</div></div></div>'
+    }).join('')
+    detailPanel('审批链 ' + values.callId, chain.note, '<div class="stack" style="gap:12px">' +
+      (chain.complete ? '<div class="banner strong">链路完整：参数摘要、决策与结果摘要均可还原。</div>' : '<div class="banner weak">链路不完整：缺失审批或结果摘要，不能声称审计闭环。</div>') +
+      '<div class="timeline">' + steps + '</div></div>', 'lg')
+  }
+
+  // 资源
+  ACTIONS['add-resource'] = async function () {
+    var values = await openForm({
+      title: '登记共享资源',
+      description: '技能包、知识库、提示词资产统一注册、版本化。',
+      fields: [
+        { name: 'name', label: '名称', required: true },
+        { name: 'kind', label: '类型', type: 'select', options: [{ value: 'skill', label: '技能包' }, { value: 'knowledge', label: '知识库' }, { value: 'prompt', label: '提示词' }] },
+        { name: 'version', label: '版本', required: true, value: '1.0.0' }
+      ]
+    })
+    if (!values) return
+    await api('/resources', { method: 'POST', body: values })
+    toast('资源已登记')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-resource'] = async function (element) {
+    var data = state.cache[state.route] || {}
+    var resource = findById(data.resources || [], element.dataset.id)
+    if (!resource) return
+    var values = await openForm({
+      title: '编辑资源 ' + resource.name,
+      fields: [
+        { name: 'name', label: '名称', value: resource.name, required: true },
+        { name: 'kind', label: '类型', type: 'select', options: [{ value: 'skill', label: '技能包' }, { value: 'knowledge', label: '知识库' }, { value: 'prompt', label: '提示词' }], value: resource.kind },
+        { name: 'version', label: '版本', value: resource.version, required: true },
+        { name: 'status', label: '状态', type: 'select', options: [{ value: 'published', label: '已发布' }, { value: 'offline', label: '已下线' }], value: resource.status }
+      ]
+    })
+    if (!values) return
+    await api('/resources/' + encodeURIComponent(resource.id), { method: 'PATCH', body: values })
+    toast('资源已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['upgrade-resource'] = async function (element) {
+    var impact = await api('/resources/' + encodeURIComponent(element.dataset.id) + '/impact')
+    var affected = impact.affectedSessions || []
+    var values = await openForm({
+      title: '升级资源 ' + impact.resource.name,
+      description: '受影响会话：' + (affected.length ? affected.join('、') : '无'),
+      warning: affected.length ? '升级会标记受影响会话；必须先勾选确认，不能静默热升级。' : null,
+      fields: [
+        { name: 'version', label: '目标版本', required: true, value: impact.resource.version },
+        { name: 'acknowledge', label: '我已确认升级影响', type: 'checkbox', value: false, span: true, help: affected.length ? '存在受影响会话时必须勾选' : '无受影响会话时可留空' }
+      ]
+    })
+    if (!values) return
+    await api('/resources/' + encodeURIComponent(element.dataset.id) + '/upgrade', { method: 'POST', body: values })
+    toast('资源已升级并写审计')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-mount-policy'] = async function () {
+    var data = state.cache[state.route] || {}
+    var policy = data.mountPolicy || {}
+    var values = await openForm({
+      title: '资源挂载策略',
+      fields: [
+        { name: 'lockVersionByDefault', label: '默认锁定版本', type: 'checkbox', value: policy.lockVersionByDefault },
+        { name: 'allowFollowLatest', label: '允许 follow-latest', type: 'checkbox', value: policy.allowFollowLatest },
+        { name: 'allowedScopes', label: '允许范围', type: 'select', options: [{ value: 'org', label: '组织级' }, { value: 'team', label: '团队级' }], value: policy.allowedScopes }
+      ]
+    })
+    if (!values) return
+    await api('/resources/policy', { method: 'PUT', body: values })
+    toast('挂载策略已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['report-mount'] = async function () {
+    var data = state.cache[state.route] || {}
+    var resources = data.resources || []
+    if (resources.length === 0) return toast('暂无资源', 'err')
+    var values = await openForm({
+      title: '登记会话挂载（对账）',
+      description: '挂载关系由注册中心上报；管理台用于影响分析与审计。',
+      fields: [
+        { name: 'resourceId', label: '资源', type: 'select', options: resources.map(function (resource) { return { value: resource.id, label: resource.name + '@' + resource.version } }) },
+        { name: 'sessionId', label: '会话 ID', required: true },
+        { name: 'mode', label: '锁定方式', type: 'select', options: [{ value: 'locked', label: '锁定版本' }, { value: 'follow-latest', label: 'follow-latest' }] }
+      ]
+    })
+    if (!values) return
+    var resourceId = values.resourceId
+    delete values.resourceId
+    await api('/resources/' + encodeURIComponent(resourceId) + '/mounts', { method: 'POST', body: values })
+    toast('挂载已登记')
+    return renderRoute()
+  }
+
+  // 审批与产物
+  ACTIONS['report-approval'] = async function () {
+    var values = await openForm({
+      title: '登记审批请求',
+      description: 'PEP 拦截工具调用后登记；不需要人工审批时按策略自动通过。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'sessionId', label: '会话 ID', required: true },
+        { name: 'callId', label: 'callId', required: true },
+        { name: 'tool', label: '工具', required: true, placeholder: 'fs.write' },
+        { name: 'trustLevel', label: '信任级别', type: 'select', options: ['device', 'code', 'trusted'] },
+        { name: 'paramsSummary', label: '参数摘要', type: 'textarea', rows: 3, required: true, span: true, help: '会做路径脱敏与截断' },
+        { name: 'target', label: '执行 target', placeholder: 'container:pool-container / worker:w-…' },
+        { name: 'highCompliance', label: '高合规会话', type: 'checkbox' }
+      ]
+    })
+    if (!values) return
+    var approval = await api('/approvals', { method: 'POST', body: values })
+    detailPanel('审批请求已登记', approval.status === 'approved' ? '策略判定不需要人工审批，已自动通过。' : '等待审批人处理；超时 fail-closed。', kv([
+      ['审批 ID', '<span class="mono small">' + esc(approval.id) + '</span>'],
+      ['状态', approval.status === 'approved' ? badge('自动通过', 'ok') : badge('待审批', 'warn')],
+      ['参数摘要', '<span class="mono small">' + esc(approval.paramsDigest) + '</span>']
+    ]), 'lg')
+    return renderRoute()
+  }
+
+  ACTIONS['approve-approval'] = async function (element) {
+    var values = await openForm({
+      title: '通过审批',
+      description: '填写结果摘要以便审批链还原；结果会写入审计。',
+      fields: [
+        { name: 'reason', label: '审批说明', value: '审批通过' },
+        { name: 'resultSummary', label: '结果摘要', type: 'textarea', rows: 3, span: true, help: '工具执行结果摘要（不含原始 payload）。' }
+      ]
+    })
+    if (!values) return
+    await api('/approvals/' + encodeURIComponent(element.dataset.id) + '/decide', { method: 'POST', body: { decision: 'approve', reason: values.reason, resultSummary: values.resultSummary } })
+    toast('审批已通过')
+    return renderRoute()
+  }
+
+  ACTIONS['deny-approval'] = async function (element) {
+    var values = await openForm({
+      title: '拒绝审批',
+      description: '拒绝后调用不会执行；审批链保留。',
+      danger: true,
+      fields: [{ name: 'reason', label: '拒绝原因', type: 'textarea', rows: 3, required: true, span: true }]
+    })
+    if (!values) return
+    await api('/approvals/' + encodeURIComponent(element.dataset.id) + '/decide', { method: 'POST', body: { decision: 'deny', reason: values.reason } })
+    toast('审批已拒绝')
+    return renderRoute()
+  }
+
+  ACTIONS['sweep-approvals'] = async function () {
+    var ok = await confirmDialog({
+      title: '扫描超时审批',
+      message: '所有超过 timeoutSeconds 的待审批会标记为超时并按 fail-closed 拒绝。',
+      confirmLabel: '扫描'
+    })
+    if (!ok) return
+    var result = await api('/approvals/sweep', { method: 'POST' })
+    toast('已处理超时审批 ' + result.expired + ' 条')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-artifact-policy'] = async function () {
+    var data = state.cache[state.route] || {}
+    var policy = (data.artifacts && data.artifacts.policy) || {}
+    var values = await openForm({
+      title: '产物保留与令牌策略',
+      fields: [
+        { name: 'retentionDays', label: '保留天数', type: 'number', value: policy.retentionDays, min: 1 },
+        { name: 'quotaGiB', label: '存储配额（GiB）', type: 'number', value: policy.quotaGiB, min: 1 },
+        { name: 'presignedTtlSeconds', label: '预签名 TTL（秒）', type: 'number', value: policy.presignedTtlSeconds, min: 30, max: 3600 },
+        { name: 'authProxy', label: '下载经控制面鉴权代理', type: 'checkbox', value: policy.authProxy, span: true }
+      ]
+    })
+    if (!values) return
+    await api('/artifacts/policy', { method: 'PUT', body: values })
+    toast('产物策略已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['report-artifact'] = async function () {
+    var values = await openForm({
+      title: '登记产物元数据',
+      description: 'Artifact Store 上报元数据；管理台不读取产物内容。',
+      fields: [
+        { name: 'sessionId', label: '会话 ID', required: true },
+        { name: 'digest', label: '摘要', required: true, placeholder: 'sha256:…' },
+        { name: 'size', label: '大小（bytes）', type: 'number', required: true, min: 0 },
+        { name: 'mime', label: 'MIME', required: true, value: 'application/octet-stream' }
+      ]
+    })
+    if (!values) return
+    await api('/artifacts', { method: 'POST', body: values })
+    toast('产物已登记')
+    return renderRoute()
+  }
+
+  async function runCleanup(kind, dryRun) {
+    var ok = await confirmDialog({
+      title: dryRun ? '演练清理' : '执行清理',
+      message: kind === 'artifacts' ? '过期产物将被' + (dryRun ? '统计（不修改）' : '标记为已删除') + '。' : '归档会话只统计不删除（提交线不可变）。',
+      danger: !dryRun,
+      confirmLabel: dryRun ? '演练' : '执行'
+    })
+    if (!ok) return
+    var task = await api('/artifacts/cleanup', { method: 'POST', body: { kind: kind, dryRun: dryRun } })
+    toast((dryRun ? '演练完成：' : '清理完成：') + task.removed + ' 项，释放 ' + bytes(task.freedBytes))
+    return renderRoute()
+  }
+
+  ACTIONS['cleanup-artifacts'] = function () { return runCleanup('artifacts', true) }
+  ACTIONS['cleanup-artifacts-apply'] = function () { return runCleanup('artifacts', false) }
+  ACTIONS['cleanup-sessions'] = function () { return runCleanup('archived-sessions', true) }
+
+  // 系统
+  ACTIONS['apply-degraded'] = async function () {
+    var select = $('#degraded-select')
+    if (!select) return
+    var target = select.value
+    var ok = await confirmDialog({
+      title: '切换降级状态：' + target,
+      message: target === 'read-only' ? '只读模式会立即拒绝新建会话与提交输入。' : '状态切换会写审计。',
+      warning: target === 'read-only' ? 'attach 的写操作同样会失败；请确认运维窗口。' : null,
+      danger: target === 'read-only',
+      confirmLabel: '应用'
+    })
+    if (!ok) return
+    await api('/system/state', { method: 'PUT', body: { degraded: target } })
+    toast('降级状态已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-settings'] = async function () {
+    var data = state.cache[state.route] || {}
+    var settings = data.settings || {}
+    var values = await openForm({
+      title: '系统设置',
+      description: '所有变更写审计；审计保留只影响导出/归档策略，不提供删除审计的入口。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'auditRetentionDays', label: '审计保留（天）', type: 'number', value: settings.auditRetentionDays, min: 7 },
+        { name: 'workerBudgetCents', label: 'Worker 预算（分）', type: 'number', value: settings.workerBudgetCents, min: 0 },
+        { name: 'sessionQueueLimit', label: '会话队列上限', type: 'number', value: settings.sessionQueueLimit, min: 1 },
+        { name: 'reconciliationThresholdPct', label: '对账阈值（%）', type: 'number', value: settings.reconciliationThresholdPct, min: 0, max: 100 },
+        { name: 'featureFlags', label: '功能开关（JSON）', type: 'json', value: JSON.stringify(settings.featureFlags || {}, null, 2), rows: 4, span: true },
+        { name: 'notificationTemplates', label: '通知模板（JSON）', type: 'json', value: JSON.stringify(settings.notificationTemplates || {}, null, 2), rows: 4, span: true }
+      ]
+    })
+    if (!values) return
+    await api('/system/settings', { method: 'PUT', body: values })
+    toast('系统设置已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['run-contract'] = async function () {
+    var values = await openForm({
+      title: '运行契约测试',
+      description: '升级前必须全部通过；失败会阻止升级。勾选代表该项通过。',
+      size: 'lg',
+      fields: [
+        { name: 'candidateVersion', label: '候选 DSH 版本', required: true, placeholder: '0.3.0-rc.5' },
+        { name: 'checks', label: '检查项', type: 'checks', value: ['dsh-surface', 'session-replay', 'credential-isolation', 'attach-resume'], options: [
+          { value: 'dsh-surface', label: '依赖面符号断言' },
+          { value: 'session-replay', label: '会话回放一致' },
+          { value: 'credential-isolation', label: '凭证不出网关' },
+          { value: 'attach-resume', label: 'attach 续传无丢失' }
+        ], span: true, help: '全部勾选 = 通过；任一未勾选 = 失败并阻止升级。' }
+      ]
+    })
+    if (!values) return
+    var all = ['dsh-surface', 'session-replay', 'credential-isolation', 'attach-resume']
+    var checks = all.map(function (name) {
+      return { name: name, ok: values.checks.indexOf(name) !== -1, detail: values.checks.indexOf(name) !== -1 ? '人工确认通过' : '未通过' }
+    })
+    await api('/system/contracts', { method: 'POST', body: { candidateVersion: values.candidateVersion, checks: checks } })
+    toast('契约测试结果已登记')
+    return renderRoute()
+  }
+
+  ACTIONS['upgrade-dsh'] = async function (element) {
+    var ok = await confirmDialog({
+      title: '升级 DSH',
+      message: '仅当契约测试全部通过时允许升级；升级会更新系统版本并写审计。',
+      warning: '升级后建议重跑全量测试与会话回放。',
+      confirmLabel: '升级'
+    })
+    if (!ok) return
+    var stateResult = await api('/system/contracts/' + encodeURIComponent(element.dataset.id) + '/upgrade', { method: 'POST' })
+    state.meta = Object.assign({}, state.meta, { dshVersion: stateResult.dshVersion })
+    updateEnv()
+    toast('已升级到 ' + stateResult.dshVersion)
+    return renderRoute()
+  }
+
+  // ── 表单提交（页面内） ──────────────────────────────────────────────────
+
+  document.addEventListener('submit', async function (event) {
+    var form = event.target
+    if (!(form instanceof HTMLFormElement)) return
+    if (form.id === 'login-form') return
+    event.preventDefault()
+    try {
+      if (form.id === 'session-filter') {
+        var filters = {}
+        filters.q = form.q.value.trim()
+        filters.mode = form.mode.value
+        filters.status = form.status.value
+        filters.auditGrade = form.auditGrade.value
+        filters.compliance = form.compliance.value
+        if (form.waiting.checked) filters.waiting = true
+        if (form.readonly.checked) filters.readonly = true
+        state.sessionFilters = filters
+        return renderRoute()
+      }
+      if (form.id === 'device-filter') {
+        state.deviceVersion = form.version.value
+        return renderRoute()
+      }
+      if (form.id === 'audit-filter') {
+        state.auditFilters = {
+          action: form.action.value.trim(),
+          actor: form.actor.value.trim(),
+          sessionId: form.sessionId.value.trim(),
+          source: form.source.value,
+          result: form.result.value,
+          evidence: form.evidence.value
+        }
+        return renderRoute()
+      }
+      if (form.id === 'simulate-form') {
+        var body = {
+          capability: form.capability.value,
+          mode: form.mode.value,
+          complianceTier: form.complianceTier.value,
+          pool: form.pool.value,
+          desktop: form.desktop.value
+        }
+        var result = await api('/capabilities/simulate', { method: 'POST', body: body })
+        state.simResult = { input: body, result: result }
+        return renderRoute()
+      }
+      if (form.id === 'egress-probe') {
+        var probe = await api('/pep/egress/check', { method: 'POST', body: { host: form.host.value } })
+        detailPanel('出网探测结果', probe.note, kv([
+          ['目标', '<span class="mono">' + esc(probe.host) + '</span>'],
+          ['判定', probe.allowed ? badge('放行', 'ok') : badge('拒绝', 'danger')],
+          ['私网/回环', probe.privateHost ? badge('是', 'danger') : badge('否', 'ok')]
+        ]), 'lg')
+        return
+      }
+    } catch (error) {
+      fail(error)
+    }
+  })
+
+  // ── 全局点击委托 ────────────────────────────────────────────────────────
+
+  document.addEventListener('click', function (event) {
+    var element = event.target.closest('[data-action]')
+    if (!element) return
+    var action = ACTIONS[element.dataset.action]
+    if (!action) return
+    event.preventDefault()
+    event.stopPropagation()
+    Promise.resolve(action(element, element.dataset)).catch(fail)
+  })
+
+  window.addEventListener('hashchange', function () {
+    if (!state.me) return
+    return renderRoute()
+  })
+
+  function closeTopModal() {
+    var modals = document.querySelectorAll('.modal-backdrop')
+    if (modals.length > 0) modals[modals.length - 1].remove()
+  }
+
+  // ── 启动 ────────────────────────────────────────────────────────────────
+
+  async function boot() {
+    try {
+      state.meta = await api('/auth/meta', { noAuth: true })
+    } catch (error) {
+      state.meta = { product: 'pobuddy 管理台', version: '0.1.0', dshVersion: '0.3.0-rc.4', devTokens: false, devAccounts: [] }
+    }
+    var token = sessionStorage.getItem(TOKEN_KEY)
+    if (token) {
+      state.token = token
+      try {
+        var me = await api('/auth/me', { noAuth: true })
+        state.me = { principal: me.principal, permissions: me.permissions, boundary: me.boundary }
+      } catch (error) {
+        sessionStorage.removeItem(TOKEN_KEY)
+        state.token = null
+      }
+    }
+    if (state.me) {
+      ensureShell()
+      updateEnv()
+      if (!location.hash) location.hash = '#/overview'
+      await renderRoute()
+    } else {
+      renderLogin()
+    }
+  }
+
+  boot().catch(function (error) {
+    var app = $('#app')
+    if (app) {
+      app.innerHTML = '<div class="error-box" style="margin:40px"><h3>管理台启动失败</h3><p>' + esc(error && error.message ? error.message : String(error)) + '</p></div>'
+    }
+  })
+})()

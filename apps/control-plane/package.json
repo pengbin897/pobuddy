@@ -1,0 +1,27 @@
+{
+  "name": "@pobuddy/control-plane",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@pobuddy/client-app": "workspace:*",
+    "@pobuddy/dsh-kernel": "workspace:*",
+    "@pobuddy/durable-task": "workspace:*",
+    "@pobuddy/exec-host": "workspace:*",
+    "@pobuddy/governance": "workspace:*",
+    "@pobuddy/mysql": "workspace:*",
+    "@pobuddy/protocol": "workspace:*",
+    "@pobuddy/session-store": "workspace:*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@pobuddy/test-support": "workspace:*",
+    "@types/ws": "^8.5.13"
+  }
+}

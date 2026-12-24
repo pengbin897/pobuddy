@@ -1,0 +1,241 @@
+# pobuddy-dsh
+
+企业级 Agent 管控平台的控制面实现，以 [DeepSeek Harness](https://www.npmjs.com/org/deepseek-ai) 为内核底座。
+
+目标架构、执行路由、治理与协作模型已在设计文档中定义，本文只记录**实现状态、运行方式与验收入口**：[`design/enterprise-agent-platform-on-dsh.md`](design/enterprise-agent-platform-on-dsh.md)；管理端实现契约见 [`design/管理端WEB功能详细设计.md`](design/管理端WEB功能详细设计.md)，端侧实现契约见 [`design/端侧APP详细设计.md`](design/端侧APP详细设计.md)。
+
+**当前里程碑：M1（设计文档阶段 0 + 阶段 1）** —— 控制面内核可用：单提交线会话状态、崩溃续跑、内核托管、模型网关、接入协议、分叉与 reset。
+
+在此之上已落地**管理控制台 v1 与治理域台账**（阶段 3 主线）：RBAC、策略版本化、DLP/egress 检查、配额令牌桶、审批 fail-closed、只读投影、审计查询与 SIEM 导出，以及 12 个板块的 Web 管理台。
+端侧以 **WebUI 测试形态**同源托管在 `/app`（Electron 壳只提供窗口与安全基线），覆盖 [`design/端侧APP详细设计.md`](design/端侧APP详细设计.md) 第 2 章会话工作台与第 7 章全局状态；设备准入、OIDC、附件与产物、本机执行端、会话内审批未启用，见 T9。
+尚未落地的部分：阶段 2 执行面（容器/Managed Worker 路由调度），以及把 PEP 真正内联到内核工具调用链、provider 凭证入 Vault、Artifact 旁路存储。
+
+## 一条命令验收
+
+```bash
+pnpm install
+pnpm verify:m1      # 逐条跑 M1 验收矩阵并打印 PASS/FAIL
+pnpm test           # 全量测试（135 项；配置 POBUDDY_TEST_MYSQL_URL 后 155 项）
+pnpm typecheck      # 全量类型检查
+pnpm check:dsh      # DSH 依赖面校验（升级前必跑）
+```
+
+## 快速开始
+
+```bash
+# 一条命令起控制面（8787）+ 模型网关（8788）；Ctrl+C 同时关闭两侧
+# 默认监听 0.0.0.0（局域网可访问）；只在本机使用时加 POBUDDY_HOST=127.0.0.1
+POBUDDY_DATA_DIR=./.data \
+POBUDDY_SECRET_KEY=$(openssl rand -hex 24) \
+pnpm dev                                      # 需要改代码自动重启时用 pnpm dev:watch
+```
+
+也可以分两个终端启动，便于单独调参：
+
+```bash
+# 终端 1：控制面（含管理台与治理台账）
+POBUDDY_DATA_DIR=./.data \
+POBUDDY_SECRET_KEY=$(openssl rand -hex 24) \
+pnpm dev:control                              # 默认 127.0.0.1:8787
+
+# 终端 2：模型网关（唯一出模型口；模型目录与密钥从控制面拉取）
+POBUDDY_CONTROL_PLANE_URL=http://127.0.0.1:8787 \
+pnpm dev:gateway                              # 默认 127.0.0.1:8788
+```
+
+打开 `http://127.0.0.1:8787/admin` → 「模型网关与配额」：新建 Provider（接入地址 + API Key）→ 测试连接 → 新建模型（上下文 / 最大输出）→ 设置可见性。完成后再建会话：
+
+```bash
+# 建会话（模型必须是目录里已授权且就绪的模型）
+curl -sX POST localhost:8787/sessions \
+  -H 'content-type: application/json' \
+  -d '{"model":"deepseek-chat","cwd":"/tmp","tools":[]}'
+
+# 提交输入（turn 结果通过 attach 事件流观察）
+curl -sX POST localhost:8787/sessions/<id>/submit \
+  -H 'content-type: application/json' -d '{"text":"你好"}'
+
+# 只读/协作接入
+websocat ws://127.0.0.1:8787/attach   # hello → submit / resume / cancel
+```
+
+没有 API key 时，测试用 `ScriptedUpstream`（确定性脚本化上游）跑通完整 turn，因此**全部验收都不依赖外网**。
+
+## Docker Compose 部署（server 侧）
+
+编排 MySQL 8.4 + 控制面 + 模型网关三个节点：会话日志与治理台账都落 MySQL，内核 `kernel-sessions` 与 Provider 密钥文件落 `pobuddy-data` 命名卷。
+
+```bash
+cp .env.example .env          # 修改全部 change-me 值（管理令牌 / 加密密钥 / 数据库口令）
+docker compose up -d --build  # 等价 pnpm docker:up
+docker compose ps             # 等三个服务 healthy
+docker compose logs -f control-plane model-gateway   # 等价 pnpm docker:logs
+docker compose down           # 数据保留在 mysql-data / pobuddy-data 卷
+```
+
+- 控制面 `http://localhost:8787`（管理台 `/admin`），网关 `http://localhost:8788`；MySQL 只在 compose 网络内可达，不映射宿主端口。
+- 首次启动自动建表（`pobuddy_session_journal`、`pobuddy_governance_snapshot/_audit/_export`），没有手工迁移步骤；后续升级执行 `docker compose up -d --build` 即可。
+- 不想用 Compose 时，给控制面设置 `POBUDDY_SESSION_STORE=mysql` 与 `POBUDDY_MYSQL_URL`（或 `POBUDDY_MYSQL_HOST/PORT/USER/PASSWORD/DATABASE`），同样的建表逻辑会在启动时执行。
+- 多实例：多个控制面副本指向同一 MySQL 时，会话写权仍由纪元接管；治理台账使用版本化快照 + 乐观并发，每个管理端/端侧请求前对齐最新版本，不会相互覆盖。
+- 说明：会话日志仍是 append-only 全量回放（进程启动时重建内存态），百万级条目下的启动与首屏基准仍按 T5 跟踪；内核自身 `session/event` 的第二存储问题仍是 T1。
+
+MySQL 集成测试（无 MySQL 时自动跳过）：
+
+```bash
+export POBUDDY_TEST_MYSQL_URL='mysql://root:password@127.0.0.1:3306/pobuddy_test'
+pnpm test:store:mysql        # 会话日志契约（含重启回放）
+pnpm test:governance:mysql   # 治理台账契约 + 双实例共享/并发写入
+pnpm test                    # 全量（崩溃续跑也会跑 MySQL 后端）
+pnpm bench:audit             # 10 万条审计：分页 P95 与 NDJSON 导出均需 < 2s
+```
+
+## 管理控制台
+
+控制面在同一端口下发管理台（默认 `http://127.0.0.1:8787/admin`），无独立前端构建步骤：静态 HTML/CSS/JS 由服务端读盘下发，`no-store` + 严格 CSP，无内联脚本。
+
+```bash
+pnpm dev:control                                               # 未配置令牌 → 启用开发演示账号
+POBUDDY_ADMIN_TOKEN=$(openssl rand -hex 24) pnpm dev:control    # 生产形态：只认 break-glass 令牌
+```
+
+开发演示账号（仅 `devTokens` 开启时可用，登录框可一键填充）：
+
+| 角色 | 成员 | 令牌 | 能力 |
+|---|---|---|---|
+| owner | 平台 Owner | `dev-owner-token` | 全部写操作、策略回滚、契约测试与升级 |
+| admin | 治理管理员 | `dev-admin-token` | 除回滚/升级外的全部写操作 |
+| member | 陈 | `dev-member-token` | 只读 + 审批决策 + 监管操作 |
+| viewer | 观察者 | `dev-viewer-token` | 纯只读 |
+
+管理台 12 个板块（治理概览、组织与成员、设备准入、Worker 池、能力路由、策略与 PEP、模型网关、会话监管、审计与合规、共享资源、审批与产物、系统与运维）的板块划分、功能点与关键提示以 [`design/管理端WEB功能清单.md`](design/管理端WEB功能清单.md) 为准，本文不重复列举。
+
+权限边界由服务端强制（不是 UI 隐藏）：越过清单 §12 边界的请求命中即 403 并写 `boundary.denied` 审计；`local` 会话只返回空投影并标注「不可信」。管理策略在控制面入口真实生效：`POST /sessions` 受只读降级、模型目录与可见性、个人模式门禁约束，提交同样经过 `guard.assertSubmit`。
+
+模型接入（「模型网关与配额」板块，契约见 [`design/管理端WEB功能详细设计.md`](design/管理端WEB功能详细设计.md) 第 6 章）：
+
+- **Provider**：录入接入地址（https，回环允许 http）与 API Key；密钥只写不读，界面与审计只显示末 4 位。未配密钥或已停用的 Provider 视为未就绪。
+- **模型目录**：模型 ID 全局唯一、创建后不可改；上下文窗口与最大输出是硬约束，网关按此判断超限并截断 `max_tokens`。
+- **可见性**：新建模型默认不授权；可设「全员可见」或勾选成员。撤销后该成员下一次提交被拒，不自动切换模型。
+- **门禁**：`POST /sessions` 与 `submit` 会校验「模型存在 + 已启用 + Provider 就绪 + 成员已授权」，拒绝写 `model.select.denied` 审计。
+- **网关**：只认模型 ID，Provider/地址/密钥全部来自控制面快照（etag + 最大陈旧期，超期返回 `GATEWAY_CONFIG_STALE` 503）。
+- **对账与留档**：会话侧与网关侧计数并列展示，超阈值告警；留档模式与位置可配。
+
+验收：`packages/governance/src/service.test.ts`（25 项治理域断言）+ `packages/governance/src/store.test.ts`（3 项台账迁移与持久化）+ `packages/governance/src/store.contract.test.ts` / `store.mysql.test.ts`（内存/文件/MySQL 契约、双实例共享与引导竞争）+ `tests/e2e/admin-console.test.ts`（9 项 HTTP 断言）+ `tests/e2e/model-gateway-provider.test.ts`（5 项 Provider/目录/可见性与网关路由断言）。10 万条审计的分页/导出基准见 `scripts/bench-audit.ts`（P95 140ms / 导出 436ms，本机 MySQL 8.3）。
+
+## 端侧工作台（WebUI 测试形态）
+
+控制面同源托管端侧工作台，默认关闭，需显式开启（同时要求管理台开启）：
+
+```bash
+POBUDDY_APP_UI_ENABLED=1 pnpm dev
+# 打开 http://127.0.0.1:8787/app
+```
+
+身份沿用 M1 开发身份：界面里选择测试账号后，请求携带 `x-pobuddy-user: <memberId>`；服务端按账号做成员隔离与角色判定（viewer 只读、只读降级时拒绝写入），但**不构成认证**。页面常驻「开发身份，非生产可用」「设备准入未启用」提示，只能在本机或受信内网使用。
+
+控制面默认监听 `0.0.0.0`，同一局域网内可用 `http://<本机IP>:8787/app` 打开；不需要局域网访问时用 `POBUDDY_HOST=127.0.0.1` 收回回环。
+
+- **已覆盖**：会话列表（我的/归档、状态筛选、游标分页）、新建会话（按 Provider 分组，只展示已授权且就绪的模型）、会话详情（attach 续传与断线重连、提交/取消、归档/恢复、运行状态与用量徽标、turn 失败以 `system.notice` 呈现）、只读降级与全局只读横幅、设置页。
+- **未启用**：设备准入与证书、OIDC、附件与产物、本机执行端、会话内审批、多人协作。界面与设置页显式标注「未启用」，欠账见 [`design/TODO.md`](design/TODO.md) T9。
+- **Electron 壳**（窗口基线、单实例、同源导航与外链拦截、渲染进程隔离）：
+
+```bash
+pnpm desktop:dev                                             # 默认加载 http://127.0.0.1:8787/app
+POBUDDY_APP_URL=http://127.0.0.1:8787/app pnpm desktop:dev
+```
+
+端侧契约由 `apps/control-plane/src/client-http.ts`（`/app/api`、成员隔离、摘要投影）与 `packages/client-app`（静态资源托管）实现。验收：`tests/e2e/client-app.test.ts`（11 项，随 `pnpm verify:m1` 的 `2.1` 一起执行）、端侧核心模块单元测试（21 项）与 Electron 壳基线（4 项）。
+
+## 环境变量
+
+| 变量 | 作用 | 默认 |
+|---|---|---|
+| `PORT` | 控制面端口（单独启动网关时作为网关端口回退） | 8787 |
+| `POBUDDY_HOST` | 控制面与网关的监听地址（`dev` / `dev:control` / `dev:gateway` 均生效）；`127.0.0.1` 可收回回环 | `0.0.0.0` |
+| `POBUDDY_GATEWAY_PORT` | 网关端口（一键启动与单独启动都优先于 `PORT`） | 8788 |
+| `POBUDDY_CONTROL_PLANE_URL` | 网关拉取模型目录的控制面地址 | `http://127.0.0.1:8787` |
+| `POBUDDY_GATEWAY_CONFIG_REFRESH` | 目录快照缓存新鲜期（秒） | 10 |
+| `POBUDDY_GATEWAY_CONFIG_MAX_STALE` | 控制面不可达时允许使用旧快照的秒数；超期 fail-closed | 300 |
+| `GATEWAY_BEARER_TOKEN` | 控制面 ↔ 网关共享令牌（网关鉴权 + 目录拉取） | 无（仅测试可省略） |
+| `POBUDDY_GATEWAY_URL` | 控制面指向的网关地址 | `http://127.0.0.1:8788` |
+| `POBUDDY_DATA_DIR` | 落盘目录（省略则全内存） | 内存 |
+| `POBUDDY_SESSION_STORE` | 会话日志后端：`memory` / `file` / `mysql`；不给 `dataDir` 时为 `memory`，给了为 `file` | 自动 |
+| `POBUDDY_MYSQL_URL` | MySQL 连接串（`mysql://user:pass@host:3306/db`）；设置任一分项变量也会启用 MySQL | 无 |
+| `POBUDDY_MYSQL_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_DATABASE` | 分项 MySQL 连接配置 | `127.0.0.1` / `3306` / `root` / 空 / `pobuddy` |
+| `POBUDDY_MYSQL_POOL_SIZE` | 控制面 MySQL 连接池上限 | 10 |
+| `POBUDDY_MYSQL_CONNECT_RETRIES` / `_CONNECT_RETRY_DELAY_MS` | 启动时连接重试（等待数据库就绪） | 30 / 1000 |
+| `POBUDDY_MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL` | 非 TLS 下允许索取 RSA 公钥（MySQL 8 `caching_sha2_password`）；容器内网才建议开 | 关闭 |
+| `POBUDDY_GATEWAY_RPS` / `_BURST` | 用户级令牌桶 | 5 / 10 |
+| `POBUDDY_ADMIN_ENABLED` | 是否挂载管理台与治理域（`0/false` 关闭） | 开启 |
+| `POBUDDY_ADMIN_TOKEN` | 管理台 break-glass owner 令牌；设置后默认关闭开发令牌 | 无 |
+| `POBUDDY_ADMIN_DEV_TOKENS` | 开发演示令牌开关（显式值优先于 token 推断） | 未设 token 时开 |
+| `POBUDDY_ADMIN_DATA_DIR` | 治理台账目录（未启用 MySQL 时使用 `governance.json` + `audit.ndjson` + `exports/`） | `<dataDir>/admin`，无 dataDir 则内存 |
+| `POBUDDY_DSH_VERSION` | 台账中锁定的 DSH 版本（契约测试与升级闸门用） | `0.3.0-rc.4` |
+| `POBUDDY_SECRET_KEY` | Provider 密钥的加密主密钥（AES-256-GCM）；缺失时退化为内存存储 | 无 |
+| `POBUDDY_APP_UI_ENABLED` | 端侧工作台 `/app` 入口开关（`1/true/yes` 开启；管理台关闭时忽略） | 关闭 |
+| `POBUDDY_APP_ENV_LABEL` | 端侧界面展示的环境标签 | `测试环境` |
+| `POBUDDY_APP_WORKSPACE` | 端侧新建会话的测试工作区（作为会话 cwd，投影时脱敏为 `<workspace>`） | `<系统临时目录>/pobuddy-client` |
+| `POBUDDY_APP_VERSION` | 端侧界面展示的版本号 | 控制面版本 |
+| `POBUDDY_APP_URL` | Electron 壳加载的入口地址（仅 http/https） | `http://127.0.0.1:8787/app` |
+
+## 架构
+
+目标态与不变式（单提交线、单写者纪元、崩溃续跑、凭证隔离）见设计 §2、§3.1。本仓库只补充与目标态的差异：
+
+- ExecHost 已实现 `InProcessExecHost` 与 `WsRemoteExecHost`（帧协议 invoke/result/cancel，callId 幂等）；Capability Registry、Router/Scheduler、容器池与 Managed Worker 属设计 §3.3–§3.4，尚未落地（见 T6）。
+- 控制面进程内装配 Attach Gateway + Session Store + Kernel Host + 治理域；模型出口独立为 `apps/model-gateway`，provider 密钥只在该进程内解析。
+- 内核每活跃会话一个 `dsh-agent` 实例，空闲 LRU 逐出，激活时从 Session Store 重建。
+
+## 目录与设计章节对照
+
+| 目录 | 职责 | 设计章节 |
+|---|---|---|
+| `packages/protocol` | 领域契约单一出口：Entry/Document/Task/Commit/Attach/ExecHost/网关帧/错误码 | §3.1、§3.7、§3.4 |
+| `packages/session-store` | 单提交线、写权纪元、原子提交、事件广播；内存 + 文件日志 + **MySQL** 三后端 + **可复用契约测试** | §3.1 |
+| `packages/durable-task` | 任务状态机、检查点、启动扫描续跑、重试策略 | §3.1 第 4 条、§3.5 |
+| `packages/exec-host` | ExecHost 抽象 + 进程内实现 + WS 远程实现 + Worker 帧协议 | §3.3、§3.4 |
+| `packages/dsh-kernel` | **唯一** import `@deepseek-ai/dsh-*` 之处：内核组合、网关适配器、agent 作用域、LRU 逐出 | §3.2、§6 |
+| `apps/model-gateway` | 唯一出模型口：凭证存储、NDJSON 流、限流、取消传播 | §3.2、§3.4 |
+| `apps/control-plane` | HTTP API、Attach WS（续传/只读/inbox）、运行时装配、冷启动恢复 | §3.7、§4 |
+| `packages/governance` | 治理域与管理台：RBAC、策略版本化、DLP/egress、配额、审批、审计台账（文件 / MySQL 版本化快照 + 审计表）、只读投影、静态 UI 与 `/admin/api` | §3.5、§3.6、§5 阶段 3 |
+| `packages/mysql` | MySQL 连接池封装、环境变量配置解析与迁移执行器（会话日志与治理台账共用） | §3.1 |
+| `packages/client-app` | 端侧工作台静态资源与托管：无构建步骤、字面量白名单、CSP、`no-store`；客户端核心模块（attach/投影/模型/错误文案）可被 vitest 直测 | 端侧 §2、§7 |
+| `apps/desktop` | Electron 壳：窗口安全基线、单实例、同源导航与外链拦截、preload 运行形态标记 | 端侧 §0.7 |
+| `tests/e2e` | 阶段 0/1 与端侧工作台验收 | §5、§7；端侧 §0.6 |
+| `scripts/check-dsh-surface.ts` | 底座依赖面闸门 | §6 风险表 |
+| `scripts/verify-m1.ts` | 验收矩阵执行器 | §7 |
+
+内核装配顺序（由 DSH 服务依赖决定，全部收敛在 `packages/dsh-kernel/src/composition.ts`）：
+
+```
+timer → llm → sessionPersistence → sessionData → sessions → sessionProjections
+      → systemPrompt → tools → nativeToolRegistry → agents → agentLoop
+```
+
+## M1 验收矩阵
+
+验收标准见设计 §5 阶段 0/1 表格中的同名任务，本表只记录测试映射与状态（1.1a 为 1.1 的提交原子性子检查；2.1 为端侧 P1 工作台在 WebUI 测试形态下的覆盖，设计 §0.6 的 Electron 形态验收仍欠，见 T9）：
+
+| 编号 | 测试 | 状态 |
+|---|---|---|
+| 0.1 | `tests/e2e/turn-roundtrip.test.ts` | ✅ |
+| 0.2 | `tests/e2e/remote-exec-kill.test.ts` | ✅ |
+| 0.3 | `tests/e2e/crash-resume.test.ts` | ✅ |
+| 1.1 | `packages/session-store/src/store.test.ts`（内存 + 文件日志双后端，24 项） | ✅ |
+| 1.1a | `packages/session-store/src/backends/file-journal.test.ts`（尾部撕裂整批丢弃） | ✅ |
+| 1.2 | `packages/durable-task/src/scheduler.test.ts` | ✅ |
+| 1.3 | `packages/dsh-kernel/src/host.test.ts` | ✅ |
+| 1.4 | `tests/e2e/cancel-propagation.test.ts`、`tests/e2e/credential-isolation.test.ts` | ✅ |
+| 1.5 | `tests/e2e/attach-resume.test.ts` | ✅ |
+| 1.6 | `tests/e2e/fork-reset.test.ts` | ✅ |
+| 2.1 | `tests/e2e/client-app.test.ts`（静态托管与 CSP、成员隔离、attach 身份/续传/resync、只读、归档恢复、模型目录、失败可见） | ✅ |
+
+## 已知欠账
+
+全部已知欠账（T1–T9，含现状、影响、收敛动作与**可执行的完成判据**）统一维护在 [`design/TODO.md`](design/TODO.md)，该文件是唯一维护处，本文不重复列举。
+
+## 底座版本策略
+
+- 全部 DSH 依赖锁定在 `0.3.0-rc.4`（`cordis` 4.2.1、`cordis-plugin-timer` 1.3.1），声明集中在 `packages/dsh-kernel/package.json`。
+- 升级流程：改版本 → `pnpm install` → `pnpm check:dsh`（符号面闸门）→ `pnpm test`（135 项；含 MySQL 时 155 项）。任一失败即回滚。
+- 只有 `packages/dsh-kernel` 与（适配器所在的）同一包可以 import `@deepseek-ai/*`；其余包禁止直接依赖底座，保证内核可替换、可回放。

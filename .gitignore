@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.tsbuild/
+*.tsbuildinfo
+
+# 本地运行数据（会话日志、内核会话目录）
+.data/
+*.ndjson
+
+# 本地部署密钥
+.env
+.env.local
+
+.DS_Store
+*.log

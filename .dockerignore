@@ -1,0 +1,17 @@
+node_modules
+**/node_modules
+.pnpm-store
+.data
+dist
+.tsbuild
+*.tsbuildinfo
+.git
+.github
+.codebuddy
+*.ndjson
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+tests

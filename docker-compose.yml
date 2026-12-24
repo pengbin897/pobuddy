@@ -1,0 +1,109 @@
+# server 侧节点编排：MySQL + 控制面 + 模型网关。
+#
+# 首次部署：
+#   cp .env.example .env   # 修改所有 change-me 值
+#   docker compose up -d --build
+#
+# 控制面默认 http://localhost:8787（管理台 /admin），网关 8788。
+name: pobuddy
+
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${POBUDDY_MYSQL_ROOT_PASSWORD:?set POBUDDY_MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${POBUDDY_MYSQL_DATABASE:-pobuddy}
+      MYSQL_USER: ${POBUDDY_MYSQL_USER:-pobuddy}
+      MYSQL_PASSWORD: ${POBUDDY_MYSQL_PASSWORD:?set POBUDDY_MYSQL_PASSWORD in .env}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ['CMD-SHELL', 'mysqladmin ping -h 127.0.0.1 -u"$$MYSQL_USER" -p"$$MYSQL_PASSWORD" --silent']
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+
+  control-plane:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    command: ['node', '--import', 'tsx', 'apps/control-plane/src/index.ts']
+    environment:
+      PORT: '8787'
+      POBUDDY_HOST: 0.0.0.0
+      POBUDDY_DATA_DIR: /data
+      # 会话日志落 MySQL；内核 jsonl 与治理密钥文件仍留在 /data 命名卷。
+      POBUDDY_SESSION_STORE: mysql
+      POBUDDY_MYSQL_HOST: mysql
+      POBUDDY_MYSQL_PORT: '3306'
+      POBUDDY_MYSQL_DATABASE: ${POBUDDY_MYSQL_DATABASE:-pobuddy}
+      POBUDDY_MYSQL_USER: ${POBUDDY_MYSQL_USER:-pobuddy}
+      POBUDDY_MYSQL_PASSWORD: ${POBUDDY_MYSQL_PASSWORD:?set POBUDDY_MYSQL_PASSWORD in .env}
+      POBUDDY_MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL: 'true'
+      POBUDDY_GATEWAY_URL: http://model-gateway:8788
+      GATEWAY_BEARER_TOKEN: ${GATEWAY_BEARER_TOKEN:?set GATEWAY_BEARER_TOKEN in .env}
+      POBUDDY_ADMIN_TOKEN: ${POBUDDY_ADMIN_TOKEN:?set POBUDDY_ADMIN_TOKEN in .env}
+      POBUDDY_SECRET_KEY: ${POBUDDY_SECRET_KEY:?set POBUDDY_SECRET_KEY in .env}
+      POBUDDY_APP_UI_ENABLED: ${POBUDDY_APP_UI_ENABLED:-0}
+      POBUDDY_APP_ENV_LABEL: ${POBUDDY_APP_ENV_LABEL:-生产环境}
+      POBUDDY_DSH_VERSION: ${POBUDDY_DSH_VERSION:-0.3.0-rc.4}
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - '${POBUDDY_CONTROL_PORT:-8787}:8787'
+    volumes:
+      - pobuddy-data:/data
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'node -e "fetch(''http://127.0.0.1:8787/healthz'').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"',
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  model-gateway:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    command: ['node', '--import', 'tsx', 'apps/model-gateway/src/index.ts']
+    environment:
+      POBUDDY_HOST: 0.0.0.0
+      POBUDDY_GATEWAY_PORT: '8788'
+      POBUDDY_CONTROL_PLANE_URL: http://control-plane:8787
+      GATEWAY_BEARER_TOKEN: ${GATEWAY_BEARER_TOKEN:?set GATEWAY_BEARER_TOKEN in .env}
+      POBUDDY_GATEWAY_CONFIG_REFRESH: ${POBUDDY_GATEWAY_CONFIG_REFRESH:-10}
+      POBUDDY_GATEWAY_CONFIG_MAX_STALE: ${POBUDDY_GATEWAY_CONFIG_MAX_STALE:-300}
+      POBUDDY_GATEWAY_RPS: ${POBUDDY_GATEWAY_RPS:-5}
+      POBUDDY_GATEWAY_BURST: ${POBUDDY_GATEWAY_BURST:-10}
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    ports:
+      - '${POBUDDY_GATEWAY_HOST_PORT:-8788}:8788'
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'node -e "fetch(''http://127.0.0.1:8788/healthz'').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"',
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+volumes:
+  mysql-data:
+  pobuddy-data:

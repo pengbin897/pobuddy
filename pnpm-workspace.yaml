@@ -1,0 +1,8 @@
+packages:
+  - 'packages/*'
+  - 'apps/*'
+
+# 只允许必要的最小构建脚本集合
+allowBuilds:
+  esbuild: true
+  koffi: true

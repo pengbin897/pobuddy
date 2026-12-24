@@ -1,0 +1,426 @@
+import {
+  PobuddyError,
+  asSessionId,
+  asSeq,
+  asWriterId,
+  createDocument,
+  toErrorShape,
+  withDocumentVersion,
+  type AgentConfig,
+  type CommitEvent,
+  type PobuddyErrorShape,
+  type SessionDocument,
+  type SessionId,
+  type SessionStore,
+  type SessionSummary,
+  type UserId,
+  type WriterId,
+  type WriterLease,
+} from '@pobuddy/protocol'
+import { withWriter } from '@pobuddy/session-store'
+import type { DshKernelHost, KernelEntryEmission } from '@pobuddy/dsh-kernel'
+import type { ControlGuard } from '@pobuddy/governance'
+
+export interface ControlPlaneOptions {
+  readonly store: SessionStore
+  readonly kernel: DshKernelHost
+  /** 写权租约时长与续约间隔。 */
+  readonly leaseTtlMs?: number
+  readonly now?: () => number
+  readonly logger?: (line: string) => void
+  /** 治理门禁：只读降级、模型白名单、个人模式在真正写入前校验。 */
+  readonly guard?: ControlGuard
+  /** 全局只读状态（来自治理域），供端侧摘要与 attach 展示。 */
+  readonly readOnly?: () => boolean
+}
+
+interface SessionRuntimeState {
+  readonly lease: WriterLease
+  readonly renewTimer: NodeJS.Timeout
+  queue: Promise<void>
+}
+
+/**
+ * 控制面运行时（Kernel Host Service 与单提交线的粘合层）。
+ *
+ * 提交权责：
+ * - 内核产出的每个事实（用户消息/模型响应/工具结果）由本层经持有写权的
+ *   `commit` 落库后才可见——不存在"内存态"第二个事实源；
+ * - 提交输入进入会话 inbox 队列串行化（多人 steer 不丢不乱）；
+ * - 写权租约自动续约，实例宕机后由其他实例按纪元接管。
+ */
+export class ControlPlane {
+  private readonly store: SessionStore
+  private readonly kernel: DshKernelHost
+  private readonly leaseTtlMs: number
+  private readonly now: () => number
+  private readonly log: (line: string) => void
+  private readonly guard: ControlGuard | undefined
+  private readonly readOnly: () => boolean
+  private readonly runtimes = new Map<SessionId, SessionRuntimeState>()
+  private readonly phase = new Map<SessionId, 'running' | 'idle'>()
+  private readonly writerId: WriterId = asWriterId(`cp-${process.pid}`)
+  private readonly unsubscribe: () => void
+  private closed = false
+
+  constructor(options: ControlPlaneOptions) {
+    this.store = options.store
+    this.kernel = options.kernel
+    this.leaseTtlMs = options.leaseTtlMs ?? 30_000
+    this.now = options.now ?? (() => Date.now())
+    this.log = options.logger ?? (() => undefined)
+    this.guard = options.guard
+    this.readOnly = options.readOnly ?? (() => false)
+    this.unsubscribe = this.kernel.onEmission((emission) => {
+      void this.persistEmission(emission)
+    })
+  }
+
+  async createSession(input: {
+    readonly sessionId?: string
+    readonly owner?: string
+    readonly title?: string
+    readonly agent: AgentConfig
+    readonly executionMode?: 'managed' | 'local'
+  }): Promise<SessionSummary> {
+    const sessionId = asSessionId(input.sessionId ?? `sess-${crypto.randomUUID()}`)
+    const owner = (input.owner ?? 'anonymous') as UserId
+    await this.guard?.assertSessionCreate({
+      ...(input.owner === undefined ? {} : { owner: input.owner }),
+      model: input.agent.model,
+      tools: input.agent.tools,
+      ...(input.executionMode === undefined ? {} : { executionMode: input.executionMode }),
+    })
+    const document = createDocument({
+      sessionId,
+      owner,
+      agent: input.agent,
+      now: new Date(this.now()).toISOString(),
+      ...(input.executionMode === undefined ? {} : { executionMode: input.executionMode }),
+      ...(input.title === undefined ? {} : { title: input.title }),
+    })
+    await this.store.createSession(document)
+    this.log(`session.create id=${sessionId} owner=${owner}`)
+    return { sessionId, headSeq: asSeq(0), document }
+  }
+
+  /** 分叉：从已提交前缀创建独立会话，原会话不受影响（任务 1.6）。 */
+  async forkSession(sessionId: SessionId, options: { fromSeq?: number; owner?: string } = {}): Promise<SessionSummary> {
+    const parent = await this.store.readSummary(sessionId)
+    const fromSeq = options.fromSeq ?? parent.headSeq
+    if (fromSeq > parent.headSeq) {
+      throw new PobuddyError('BAD_REQUEST', `fromSeq ${fromSeq} exceeds head ${parent.headSeq}`)
+    }
+    const childId = asSessionId(`sess-${crypto.randomUUID()}`)
+    const now = new Date(this.now()).toISOString()
+    const childDocument: SessionDocument = {
+      ...parent.document,
+      sessionId: childId,
+      version: 0,
+      status: 'active',
+      owner: (options.owner ?? parent.document.owner) as UserId,
+      createdAt: now,
+      updatedAt: now,
+      usage: { inputTokens: 0, outputTokens: 0, requests: 0 },
+    }
+    await this.store.createSession(childDocument)
+
+    if (fromSeq > 0) {
+      const page = await this.store.readEntries(sessionId, asSeq(0), Number(fromSeq))
+      await withWriter(this.store, childId, this.writerId, async (lease) => {
+        const entries = page.entries.map((entry) => ({
+          type: entry.type,
+          data: entry.data,
+        }))
+        if (entries.length > 0) {
+          await this.store.commit({ sessionId: childId, epoch: lease.epoch, entries }, this.now())
+        }
+      })
+    }
+    this.log(`session.fork parent=${sessionId} child=${childId} fromSeq=${fromSeq}`)
+    return this.store.readSummary(childId)
+  }
+
+  /** reset：写入一条 reset 标记，模型可见窗口从该点之后重新开始。 */
+  async resetSession(sessionId: SessionId, reason?: string): Promise<CommitEvent> {
+    const result = await withWriter(this.store, sessionId, this.writerId, async (lease) =>
+      this.store.commit(
+        {
+          sessionId,
+          epoch: lease.epoch,
+          entries: [{ type: 'session.reset', data: reason === undefined ? {} : { reason } }],
+        },
+        this.now(),
+      ),
+    )
+    await this.dropRuntime(sessionId)
+    return result.events[0] as CommitEvent
+  }
+
+  async archiveSession(sessionId: SessionId): Promise<void> {
+    await this.setStatus(sessionId, 'archived')
+    await this.dropRuntime(sessionId)
+    this.phase.delete(sessionId)
+  }
+
+  /** 恢复归档会话：重新校验模型可见性与只读状态，失败时保持归档。 */
+  async resumeSession(sessionId: SessionId): Promise<SessionSummary> {
+    const document = await this.store.readDocument(sessionId)
+    if (document.status !== 'archived') return this.store.readSummary(sessionId)
+    await this.guard?.assertSubmit(sessionId)
+    await this.setStatus(sessionId, 'active')
+    this.log(`session.resume id=${sessionId}`)
+    return this.store.readSummary(sessionId)
+  }
+
+  /** 端侧展示用运行态；仅来自服务端进程内状态，不由客户端推断。 */
+  statusOf(sessionId: SessionId): 'running' | 'idle' {
+    return this.phase.get(sessionId) ?? 'idle'
+  }
+
+  isReadOnly(): boolean {
+    return this.readOnly()
+  }
+
+  /** 提交用户输入：进入 inbox 队列串行执行，返回该轮结束的 promise。 */
+  /**
+   * 提交前门禁的同步预检：让治理拒绝（只读、模型停用、授权撤销）能直接体现在 HTTP 状态码上，
+   * 而不是先回 202、失败只留在日志里。
+   */
+  async precheckSubmit(sessionId: SessionId): Promise<void> {
+    await this.guard?.assertSubmit(sessionId)
+  }
+
+  async submit(sessionId: SessionId, text: string): Promise<void> {
+    const runtime = await this.ensureRuntime(sessionId)
+    const task = runtime.queue.then(async () => {
+      await this.guard?.assertSubmit(sessionId)
+      const document = await this.store.readDocument(sessionId)
+      if (document.status === 'archived' || document.status === 'closed') {
+        throw new PobuddyError('BAD_REQUEST', `session ${sessionId} is ${document.status}`)
+      }
+      this.phase.set(sessionId, 'running')
+      try {
+        await this.kernel.ensureSession({ sessionId, agent: document.agent })
+        await this.kernel.submit(sessionId, text)
+      } catch (error) {
+        await this.recordTurnFailure(sessionId, error)
+        throw error
+      } finally {
+        this.phase.set(sessionId, 'idle')
+      }
+    })
+    runtime.queue = task.catch(() => undefined)
+    await task
+  }
+
+  async cancel(sessionId: SessionId): Promise<void> {
+    await this.kernel.cancel(sessionId)
+  }
+
+  /** 冷启动：扫描未终结任务并逐会话恢复内核（设计 §4.3）。 */
+  async recover(): Promise<{ resumed: number }> {
+    const pending = await this.store.scanPendingTasks()
+    const sessionIds = new Set(pending.map((task) => task.sessionId))
+    for (const sessionId of sessionIds) {
+      try {
+        await this.ensureRuntime(sessionId)
+      } catch (error) {
+        this.log(`recover.failed session=${sessionId} ${describe(error)}`)
+      }
+    }
+    return { resumed: sessionIds.size }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    this.unsubscribe()
+    for (const sessionId of [...this.runtimes.keys()]) await this.dropRuntime(sessionId)
+    // 关闭不应被挂起的 turn 无限期拖住：有界等待后强制收尾。
+    await Promise.race([
+      this.kernel.shutdown(),
+      new Promise<void>((resolve) => {
+        setTimeout(() => {
+          this.log('runtime.shutdown_timeout')
+          resolve()
+        }, 3_000).unref?.()
+      }),
+    ])
+  }
+
+  // ── 内部 ──────────────────────────────────────────────────────────────
+
+  private async ensureRuntime(sessionId: SessionId): Promise<SessionRuntimeState> {
+    if (this.closed) throw new PobuddyError('KERNEL_UNAVAILABLE', 'control plane is closed')
+    const existing = this.runtimes.get(sessionId)
+    if (existing !== undefined) {
+      await this.store.readDocument(sessionId) // 确认会话仍存在
+      return existing
+    }
+    const ttlMs = this.leaseTtlMs
+    const lease = await this.acquireLeaseWithRetry(sessionId, ttlMs)
+    const renewTimer = setInterval(() => {
+      void this.store
+        .renewWriter(lease, ttlMs, this.now())
+        .catch((error: unknown) => this.log(`lease.renew_failed session=${sessionId} ${describe(error)}`))
+    }, Math.max(1_000, Math.floor(ttlMs / 3)))
+    renewTimer.unref?.()
+
+    const state: SessionRuntimeState = { lease, renewTimer, queue: Promise.resolve() }
+    this.runtimes.set(sessionId, state)
+    this.log(`runtime.activate session=${sessionId} epoch=${lease.epoch}`)
+    return state
+  }
+
+  private async acquireLeaseWithRetry(sessionId: SessionId, ttlMs: number): Promise<WriterLease> {
+    let lastError: unknown
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        return await this.store.acquireWriter(sessionId, this.writerId, ttlMs, this.now())
+      } catch (error) {
+        lastError = error
+        if (!(error instanceof PobuddyError) || !error.retryable) throw error
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+    }
+    throw lastError ?? new PobuddyError('STORE_WRITER_HELD', `cannot acquire writer for ${sessionId}`)
+  }
+
+  private async dropRuntime(sessionId: SessionId): Promise<void> {
+    const state = this.runtimes.get(sessionId)
+    this.phase.delete(sessionId)
+    if (state === undefined) return
+    this.runtimes.delete(sessionId)
+    clearInterval(state.renewTimer)
+    await state.queue.catch(() => undefined)
+    await this.store.releaseWriter(state.lease).catch(() => undefined)
+    await this.kernel.evict(sessionId).catch(() => undefined)
+    this.log(`runtime.deactivate session=${sessionId}`)
+  }
+
+  /** 内核事实 → 单提交线。只有成功提交后才对 attach 可见。 */
+  private async persistEmission(emission: KernelEntryEmission): Promise<void> {
+    if (emission.status !== undefined) this.phase.set(emission.sessionId, emission.status)
+    if (emission.error !== undefined) await this.recordTurnFailure(emission.sessionId, emission.error)
+    const state = this.runtimes.get(emission.sessionId)
+    if (state === undefined) {
+      this.log(`emission.dropped session=${emission.sessionId} reason=no-runtime`)
+      return
+    }
+    try {
+      if (emission.entry !== undefined) {
+        await this.store.commit(
+          { sessionId: emission.sessionId, epoch: state.lease.epoch, entries: [emission.entry] },
+          this.now(),
+        )
+      }
+      if (emission.usage !== undefined) {
+        await this.accumulateUsage(emission.sessionId, emission.usage.inputTokens, emission.usage.outputTokens)
+      }
+    } catch (error) {
+      this.log(`emission.persist_failed session=${emission.sessionId} ${describe(error)}`)
+    }
+  }
+
+  private async accumulateUsage(sessionId: SessionId, inputTokens: number, outputTokens: number): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const document = await this.store.readDocument(sessionId)
+      const next = withDocumentVersion(
+        document,
+        {
+          usage: {
+            inputTokens: document.usage.inputTokens + inputTokens,
+            outputTokens: document.usage.outputTokens + outputTokens,
+            requests: document.usage.requests + 1,
+          },
+        },
+        new Date(this.now()).toISOString(),
+      )
+      const state = this.runtimes.get(sessionId)
+      if (state === undefined) return
+      try {
+        await this.store.commit(
+          { sessionId, epoch: state.lease.epoch, document: { expectedVersion: document.version, next } },
+          this.now(),
+        )
+        return
+      } catch (error) {
+        if (!(error instanceof PobuddyError) || error.code !== 'STORE_DOCUMENT_VERSION_CONFLICT') throw error
+      }
+    }
+  }
+
+  /** 本轮失败要可见：提交一条系统提示（取消/中止除外），再向调用方抛出。 */
+  private async recordTurnFailure(sessionId: SessionId, error: unknown): Promise<void> {
+    if (error instanceof Error && error.name === 'AbortError') return
+    const shape = toErrorShape(error)
+    if (shape.code === 'GATEWAY_ABORTED') return
+    const entry = {
+      type: 'system.notice' as const,
+      data: {
+        level: 'warning' as const,
+        text: noticeText(shape),
+        code: shape.code,
+        retryable: shape.retryable,
+      },
+    }
+    const at = this.now()
+    try {
+      const state = this.runtimes.get(sessionId)
+      if (state !== undefined) {
+        await this.store.commit({ sessionId, epoch: state.lease.epoch, entries: [entry] }, at)
+        return
+      }
+      await withWriter(this.store, sessionId, this.writerId, async (lease) => {
+        await this.store.commit({ sessionId, epoch: lease.epoch, entries: [entry] }, at)
+      })
+    } catch (failure) {
+      this.log(`submit.notice_failed session=${sessionId} ${describe(failure)}`)
+    }
+  }
+
+  /** CAS 修改会话状态；有活跃运行时用该写权，否则临时持权。 */
+  private async setStatus(sessionId: SessionId, status: SessionDocument['status']): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const document = await this.store.readDocument(sessionId)
+      const next = withDocumentVersion(document, { status }, new Date(this.now()).toISOString())
+      const mutation = { expectedVersion: document.version, next }
+      const state = this.runtimes.get(sessionId)
+      if (state !== undefined) {
+        await this.store.commit({ sessionId, epoch: state.lease.epoch, document: mutation }, this.now())
+        return
+      }
+      const committed = await withWriter(this.store, sessionId, this.writerId, async (lease) => {
+        await this.store.commit({ sessionId, epoch: lease.epoch, document: mutation }, this.now())
+        return true
+      }).catch((error: unknown) => {
+        if (error instanceof PobuddyError && error.code === 'STORE_DOCUMENT_VERSION_CONFLICT') return false
+        throw error
+      })
+      if (committed === true) return
+    }
+    throw new PobuddyError('STORE_DOCUMENT_VERSION_CONFLICT', `cannot update status for ${sessionId}`)
+  }
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+const NOTICE_COPY: Partial<Record<PobuddyErrorShape['code'], string>> = {
+  MODEL_NOT_VISIBLE: '模型授权已撤销，无法继续提交',
+  MODEL_DISABLED: '模型已停用，请选择其他模型',
+  MODEL_NOT_FOUND: '模型已下线，请选择其他模型',
+  MODEL_CONTEXT_EXCEEDED: '输入超出模型窗口，请压缩会话或减小输入',
+  QUOTA_EXCEEDED: '配额已用尽，请稍后重试',
+  GATEWAY_RATE_LIMITED: '请求过于频繁，请稍后重试',
+  GATEWAY_CONFIG_STALE: '服务端模型配置同步中，暂不可提交',
+  GATEWAY_UPSTREAM_FAILED: '模型服务暂不可用',
+  PROVIDER_UNREACHABLE: '模型服务暂不可用',
+  ADMIN_READ_ONLY: '服务端只读维护中',
+  KERNEL_AGENT_FAILED: '本轮执行失败，请重试',
+}
+
+function noticeText(shape: PobuddyErrorShape): string {
+  return NOTICE_COPY[shape.code] ?? '本轮执行失败，请重试或联系管理员'
+}

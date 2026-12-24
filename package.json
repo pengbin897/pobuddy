@@ -1,0 +1,39 @@
+{
+  "name": "pobuddy-dsh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "packageManager": "pnpm@12.6.0",
+  "scripts": {
+    "typecheck": "tsc -b --pretty false",
+    "check:dsh": "tsx scripts/check-dsh-surface.ts",
+    "dev": "tsx scripts/dev.ts",
+    "dev:watch": "tsx watch scripts/dev.ts",
+    "dev:gateway": "tsx apps/model-gateway/src/index.ts",
+    "dev:control": "tsx apps/control-plane/src/index.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:store:mysql": "vitest run packages/session-store/src/backends/mysql.test.ts",
+    "test:governance:mysql": "vitest run packages/governance/src/store.mysql.test.ts",
+    "bench:audit": "tsx scripts/bench-audit.ts",
+    "docker:build": "docker compose build",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f control-plane model-gateway mysql",
+    "verify:m1": "tsx scripts/verify-m1.ts",
+    "dev:control:watch": "tsx watch apps/control-plane/src/index.ts",
+    "dev:gateway:watch": "tsx watch apps/model-gateway/src/index.ts",
+    "desktop:dev": "npx --yes electron@33 apps/desktop"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8",
+    "ws": "^8.18.0",
+    "@types/ws": "^8.5.13"
+  }
+}

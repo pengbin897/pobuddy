@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "moduleDetection": "force",
+    "types": ["node"],
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "useUnknownInCatchVariables": true,
+
+    "declaration": false,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+
+    "baseUrl": ".",
+    "paths": {
+      "@pobuddy/protocol": ["packages/protocol/src/index.ts"],
+      "@pobuddy/mysql": ["packages/mysql/src/index.ts"],
+      "@pobuddy/session-store": ["packages/session-store/src/index.ts"],
+      "@pobuddy/durable-task": ["packages/durable-task/src/index.ts"],
+      "@pobuddy/exec-host": ["packages/exec-host/src/index.ts"],
+      "@pobuddy/dsh-kernel": ["packages/dsh-kernel/src/index.ts"],
+      "@pobuddy/governance": ["packages/governance/src/index.ts"],
+      "@pobuddy/client-app": ["packages/client-app/src/index.ts"],
+      "@pobuddy/test-support": ["packages/test-support/src/index.ts"],
+      "@pobuddy/model-gateway": ["apps/model-gateway/src/index.ts"],
+      "@pobuddy/control-plane": ["apps/control-plane/src/index.ts"]
+    }
+  }
+}

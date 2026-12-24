@@ -1,0 +1,129 @@
+export * from './runtime.ts'
+export * from './http.ts'
+export * from './attach.ts'
+export * from './client-http.ts'
+export * from './server.ts'
+
+import { mysqlConfigFromEnv, type MysqlConfigInput } from '@pobuddy/mysql'
+import { startPlatform, type AdminConsoleOptions, type ClientAppConfig, type Platform } from './server.ts'
+
+export type SessionStoreMode = 'memory' | 'file' | 'mysql'
+
+export interface ControlPlaneEnvConfig {
+  readonly port: number
+  /** 监听地址；默认全部网卡，收回回环用 POBUDDY_HOST=127.0.0.1。 */
+  readonly host: string
+  readonly gatewayUrl: string
+  readonly gatewayToken?: string
+  readonly upstreamProvider?: string
+  readonly dataDir?: string
+  readonly sessionStore?: SessionStoreMode
+  readonly mysql?: MysqlConfigInput
+  readonly admin: AdminConsoleOptions
+  readonly app: ClientAppConfig
+}
+
+function envFlag(value: string | undefined): boolean | undefined {
+  if (value === undefined) return undefined
+  return value === '1' || value.toLowerCase() === 'true' || value.toLowerCase() === 'yes'
+}
+
+function sessionStoreMode(value: string | undefined): SessionStoreMode | undefined {
+  if (value === undefined || value.trim().length === 0) return undefined
+  if (value === 'memory' || value === 'file' || value === 'mysql') return value
+  throw new Error(`POBUDDY_SESSION_STORE must be one of memory|file|mysql, received "${value}"`)
+}
+
+export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ControlPlaneEnvConfig {
+  const adminToken = env['POBUDDY_ADMIN_TOKEN']
+  const adminEnabled = envFlag(env['POBUDDY_ADMIN_ENABLED'])
+  const adminDevTokens = envFlag(env['POBUDDY_ADMIN_DEV_TOKENS'])
+  const appEnabled = envFlag(env['POBUDDY_APP_UI_ENABLED'])
+  const mode = sessionStoreMode(env['POBUDDY_SESSION_STORE'])
+  const mysql = mysqlConfigFromEnv(env)
+  return {
+    port: Number(env['PORT'] ?? 8787),
+    host: env['POBUDDY_HOST'] ?? '0.0.0.0',
+    gatewayUrl: env['POBUDDY_GATEWAY_URL'] ?? 'http://127.0.0.1:8788',
+    ...(env['GATEWAY_BEARER_TOKEN'] === undefined ? {} : { gatewayToken: env['GATEWAY_BEARER_TOKEN'] }),
+    ...(env['POBUDDY_UPSTREAM_PROVIDER'] === undefined
+      ? {}
+      : { upstreamProvider: env['POBUDDY_UPSTREAM_PROVIDER'] }),
+    ...(env['POBUDDY_DATA_DIR'] === undefined ? {} : { dataDir: env['POBUDDY_DATA_DIR'] }),
+    ...(mode === undefined ? {} : { sessionStore: mode }),
+    ...(mysql === undefined ? {} : { mysql }),
+    admin: {
+      ...(adminEnabled === undefined ? {} : { enabled: adminEnabled }),
+      ...(adminToken === undefined ? {} : { token: adminToken }),
+      // 配置了 break-glass 令牌时默认关闭开发演示令牌；显式开关优先。
+      ...(adminDevTokens === undefined ? {} : { devTokens: adminDevTokens }),
+      ...(env['POBUDDY_DSH_VERSION'] === undefined ? {} : { dshVersion: env['POBUDDY_DSH_VERSION'] }),
+      ...(env['POBUDDY_ADMIN_DATA_DIR'] === undefined ? {} : { dataDir: env['POBUDDY_ADMIN_DATA_DIR'] }),
+      ...(env['POBUDDY_SECRET_KEY'] === undefined ? {} : { secretKey: env['POBUDDY_SECRET_KEY'] }),
+    },
+    app: {
+      // 默认关闭：端侧入口需显式开启，避免生产镜像意外暴露测试形态。
+      enabled: appEnabled === true,
+      ...(env['POBUDDY_APP_ENV_LABEL'] === undefined ? {} : { envLabel: env['POBUDDY_APP_ENV_LABEL'] }),
+      ...(env['POBUDDY_APP_WORKSPACE'] === undefined ? {} : { workspace: env['POBUDDY_APP_WORKSPACE'] }),
+      ...(env['POBUDDY_APP_VERSION'] === undefined ? {} : { version: env['POBUDDY_APP_VERSION'] }),
+    },
+  }
+}
+
+/** 独立进程启动（`pnpm dev:control`）。 */
+export async function main(env: NodeJS.ProcessEnv = process.env): Promise<Platform> {
+  const config = configFromEnv(env)
+  const platform = await startPlatform({
+    port: config.port,
+    host: config.host,
+    gatewayUrl: config.gatewayUrl,
+    ...(config.gatewayToken === undefined ? {} : { gatewayToken: config.gatewayToken }),
+    ...(config.upstreamProvider === undefined ? {} : { upstreamProvider: config.upstreamProvider }),
+    ...(config.dataDir === undefined ? {} : { dataDir: config.dataDir }),
+    ...(config.sessionStore === undefined ? {} : { sessionStore: config.sessionStore }),
+    ...(config.mysql === undefined ? {} : { mysql: config.mysql }),
+    admin: config.admin,
+    clientApp: config.app,
+    logger: (line) => process.stderr.write(`${line}\n`),
+  })
+  const wildcard = config.host === '0.0.0.0' || config.host === '::' || config.host === '[::]'
+  const displayHost = wildcard ? '127.0.0.1' : config.host
+  process.stderr.write(
+    `control-plane listening on ${config.host}:${platform.port} (local http://${displayHost}:${platform.port}, attach ws://${displayHost}:${platform.port}/attach)\n`,
+  )
+  if (platform.adminUrl !== null) {
+    process.stderr.write(`admin console: http://${displayHost}:${platform.port}/admin\n`)
+  }
+  if (platform.appUrl !== null) {
+    process.stderr.write(`app (webui, dev identity): http://${displayHost}:${platform.port}/app\n`)
+  }
+  installShutdown(platform)
+  return platform
+}
+
+/** 容器编排（SIGTERM）与 Ctrl+C 都走优雅关闭：停接请求、收尾写权、释放 MySQL 连接。 */
+function installShutdown(platform: Platform): void {
+  let closing = false
+  const shutdown = (signal: string): void => {
+    if (closing) return
+    closing = true
+    process.stderr.write(`control-plane: ${signal.toLowerCase()} → shutting down\n`)
+    const hardStop = setTimeout(() => process.exit(1), 25_000)
+    hardStop.unref?.()
+    void platform
+      .close()
+      .then(() => process.exit(0))
+      .catch((error: unknown) => {
+        process.stderr.write(`control-plane: close failed: ${String(error)}\n`)
+        process.exit(1)
+      })
+  }
+  process.once('SIGTERM', () => shutdown('SIGTERM'))
+  process.once('SIGINT', () => shutdown('SIGINT'))
+}
+
+const invokedDirectly = process.argv[1] !== undefined && /control-plane\/src\/index\.ts$/.test(process.argv[1])
+if (invokedDirectly) {
+  await main()
+}
