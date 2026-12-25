@@ -34,6 +34,7 @@ export class AttachClient {
     this.onState = options.onState ?? (() => undefined)
     this.onWelcome = options.onWelcome ?? (() => undefined)
     this.onEvent = options.onEvent ?? (() => undefined)
+    this.onStream = options.onStream ?? (() => undefined)
     this.onError = options.onError ?? (() => undefined)
     this.onResync = options.onResync ?? (() => undefined)
     this.onAck = options.onAck ?? (() => undefined)
@@ -248,6 +249,13 @@ export class AttachClient {
 
     if (frame.type === 'event') {
       this.deliver(frame.event, false)
+      return
+    }
+
+    // 未提交的输出增量：不参与 seq 去重与游标推进，直接交给渲染层。
+    if (frame.type === 'stream') {
+      const delta = frame.delta
+      if (delta !== null && typeof delta === 'object' && delta.sessionId === this.sessionId) this.onStream(delta)
       return
     }
 

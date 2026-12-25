@@ -28,6 +28,32 @@ export type AttachClientFrame =
   | { readonly type: 'resume'; readonly cursor: Seq }
   | { readonly type: 'ping' }
 
+/**
+ * 未提交的模型输出增量（流式渲染用）。
+ *
+ * 它不是事实源：`assistant.message` 条目提交后由端侧丢弃；断线重连以
+ * welcome 里的 `stream` 快照重新对齐，不参与 `seq` 续传与去重。
+ */
+export interface AttachStreamDelta {
+  readonly sessionId: SessionId
+  /** 一次模型调用的标识；变化表示上一段输出已经结算。 */
+  readonly attemptId: string
+  readonly phase: 'start' | 'delta' | 'end'
+  /** 增量正文（phase = delta）。 */
+  readonly text?: string
+  /** 增量思考内容（phase = delta）。 */
+  readonly reasoning?: string
+  /** phase = end 的结局：已落成条目 / 放弃（失败或未产生内容）。 */
+  readonly outcome?: 'committed' | 'abandoned'
+}
+
+/** welcome 下发的累积快照：中途接入时补齐已输出的前缀。 */
+export interface AttachStreamSnapshot {
+  readonly attemptId: string
+  readonly text: string
+  readonly reasoning: string
+}
+
 /** server → client */
 export type AttachServerFrame =
   | {
@@ -45,8 +71,11 @@ export type AttachServerFrame =
       /** 当前只读状态（全局降级、归档、viewer）。 */
       readonly readOnly?: boolean
       readonly readOnlyReason?: string | null
+      /** 此刻正在流式输出的内容；无输出时缺省。 */
+      readonly stream?: AttachStreamSnapshot | null
     }
   | { readonly type: 'event'; readonly seq: Seq; readonly event: CommitEvent }
+  | { readonly type: 'stream'; readonly delta: AttachStreamDelta }
   | { readonly type: 'submission_ack'; readonly submissionId: SubmissionId; readonly seq: Seq }
   | { readonly type: 'resync_required'; readonly fromSeq: Seq }
   | { readonly type: 'error'; readonly error: PobuddyErrorShape }

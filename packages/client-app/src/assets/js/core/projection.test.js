@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
   applyCommitEvent,
+  applyStreamDelta,
   buildItems,
   endsTurn,
   eventSignature,
   mergeEntries,
+  streamFromSnapshot,
   thinkingLabel,
   toolStatus,
 } from './projection.js'
@@ -93,6 +95,60 @@ describe('提交事件投影', () => {
       entry('e1', 1, 'system.notice', { level: 'warning', text: '会话状态已变化', code: 'ATTACH_FORBIDDEN' }),
     ])
     expect(items[0].retryable).toBe(false)
+  })
+
+  it('assistant 条目的思考内容进入业务条目，可与正文分别展示', () => {
+    const items = buildItems([
+      entry('e1', 1, 'assistant.message', { role: 'assistant', text: '结论', reasoning: '推理过程' }),
+      entry('e2', 2, 'assistant.message', { role: 'assistant', text: '', reasoning: '只有思考' }),
+    ])
+    expect(items[0]).toMatchObject({ kind: 'assistant', text: '结论', reasoning: '推理过程' })
+    expect(items[1]).toMatchObject({ kind: 'assistant', text: '', reasoning: '只有思考' })
+  })
+})
+
+describe('实时流增量', () => {
+  const start = { sessionId: 'sess-1', attemptId: 'a1', phase: 'start' }
+
+  it('start → delta → end 累积正文与思考内容，结算后保留供提交条目接管', () => {
+    const afterStart = applyStreamDelta(null, start)
+    expect(afterStart).toEqual({ attemptId: 'a1', text: '', reasoning: '', status: 'streaming' })
+
+    const afterReasoning = applyStreamDelta(afterStart, {
+      sessionId: 'sess-1',
+      attemptId: 'a1',
+      phase: 'delta',
+      reasoning: '先',
+    })
+    const afterText = applyStreamDelta(afterReasoning, { sessionId: 'sess-1', attemptId: 'a1', phase: 'delta', text: '答' })
+    expect(afterText).toMatchObject({ text: '答', reasoning: '先', status: 'streaming' })
+
+    const settled = applyStreamDelta(afterText, { sessionId: 'sess-1', attemptId: 'a1', phase: 'end', outcome: 'committed' })
+    expect(settled).toMatchObject({ text: '答', reasoning: '先', status: 'settled' })
+  })
+
+  it('取消（abandoned）立即丢弃，不伪造输出', () => {
+    const live = applyStreamDelta(null, { sessionId: 'sess-1', attemptId: 'a1', phase: 'delta', text: '半句' })
+    expect(applyStreamDelta(live, { sessionId: 'sess-1', attemptId: 'a1', phase: 'end', outcome: 'abandoned' })).toBeNull()
+  })
+
+  it('attempt 不匹配的迟到增量不污染新一段输出', () => {
+    const live = applyStreamDelta(null, start)
+    expect(applyStreamDelta(live, { sessionId: 'sess-1', attemptId: 'a0', phase: 'delta', text: '旧' })).toEqual(live)
+  })
+
+  it('空 attempt 的帧直接忽略', () => {
+    expect(applyStreamDelta(null, { sessionId: 'sess-1', attemptId: '', phase: 'start' })).toBeNull()
+  })
+
+  it('welcome 快照复原实时态时保持 streaming', () => {
+    expect(streamFromSnapshot({ attemptId: 'a1', text: '前半', reasoning: '想' })).toEqual({
+      attemptId: 'a1',
+      text: '前半',
+      reasoning: '想',
+      status: 'streaming',
+    })
+    expect(streamFromSnapshot(null)).toBeNull()
   })
 })
 

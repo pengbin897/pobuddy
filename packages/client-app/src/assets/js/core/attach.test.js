@@ -70,6 +70,7 @@ function makeClient(overrides = {}) {
   const states = []
   const errors = []
   const resyncs = []
+  const streams = []
   const client = new AttachClient({
     url: 'ws://localhost/attach',
     sessionId: 's1',
@@ -80,12 +81,13 @@ function makeClient(overrides = {}) {
     onState: (state) => states.push(state),
     onWelcome: () => undefined,
     onEvent: (event, meta) => events.push({ event, meta }),
+    onStream: (delta) => streams.push(delta),
     onError: (error) => errors.push(error),
     onResync: (info) => resyncs.push(info),
     onAck: () => undefined,
     ...overrides,
   })
-  return { client, timers, events, states, errors, resyncs }
+  return { client, timers, events, states, errors, resyncs, streams }
 }
 
 describe('Attach 客户端状态机', () => {
@@ -166,6 +168,33 @@ describe('Attach 客户端状态机', () => {
     })
     await expect(readonly.client.submit('hi')).rejects.toMatchObject({ code: 'ADMIN_READ_ONLY' })
     readonly.client.stop()
+  })
+
+  it('流式增量交给渲染层，不推进游标也不参与事件去重', () => {
+    const { client, events, streams } = makeClient()
+    client.start()
+    const socket = FakeSocket.instances[0]
+    socket.open()
+    socket.receive({
+      type: 'welcome',
+      sessionId: 's1',
+      role: 'editor',
+      headSeq: 3,
+      fromSeq: 3,
+      epoch: 1,
+      readOnly: false,
+      backlog: [],
+      stream: { attemptId: 'a1', text: '前半', reasoning: '想' },
+    })
+    const cursor = client.cursor
+    socket.receive({ type: 'stream', delta: { sessionId: 's1', attemptId: 'a1', phase: 'delta', text: '后半' } })
+    // 其他会话的增量不进入本会话。
+    socket.receive({ type: 'stream', delta: { sessionId: 's2', attemptId: 'a9', phase: 'delta', text: '别的会话' } })
+
+    expect(streams).toEqual([{ sessionId: 's1', attemptId: 'a1', phase: 'delta', text: '后半' }])
+    expect(events).toHaveLength(0)
+    expect(client.cursor).toBe(cursor)
+    client.stop()
   })
 
   it('鉴权错误进入终结状态，不自动重连', () => {

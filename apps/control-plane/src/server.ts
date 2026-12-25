@@ -205,6 +205,7 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
   const attach = new AttachHub({
     plane,
     store,
+    live: plane.live,
     ...(options.backlogWindow === undefined ? {} : { backlogWindow: options.backlogWindow }),
     logger: log,
     readOnly: () => admin?.isReadOnly() === true,

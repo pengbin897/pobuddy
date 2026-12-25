@@ -1743,6 +1743,94 @@ select {
   }
 }
 
+/* ── 流式输出与思考内容 ─────────────────────────────────────────────── */
+
+.msg-live-tag {
+  font-size: var(--text-2xs);
+  color: var(--navy-500);
+}
+
+.msg-live-tag:empty {
+  display: none;
+}
+
+/* 思考过程：左侧竖线 + 低对比正文，与最终输出区分，不作为引用或结论展示。 */
+.reason-block {
+  border: 1px solid var(--slate-150);
+  border-left: 3px solid var(--navy-200);
+  border-radius: var(--radius-sm);
+  background: var(--slate-50);
+  overflow: hidden;
+}
+
+.reason-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 10px;
+  color: var(--slate-500);
+  font-size: var(--text-xs);
+  text-align: left;
+  transition: background 0.15s ease;
+}
+
+.reason-head:hover {
+  background: var(--slate-100);
+}
+
+.reason-title {
+  font-weight: 500;
+}
+
+.reason-count {
+  color: var(--slate-400);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.reason-chevron {
+  margin-left: auto;
+  display: inline-flex;
+  color: var(--slate-400);
+}
+
+.reason-body {
+  padding: 0 12px 10px;
+  color: var(--slate-500);
+  font-size: var(--text-sm);
+  line-height: 1.75;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.reason-block.is-collapsed .reason-body {
+  display: none;
+}
+
+.stream-caret {
+  display: inline-block;
+  width: 7px;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--navy-400);
+  animation: caret-blink 1s steps(2, start) infinite;
+}
+
+@keyframes caret-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stream-caret {
+    animation: none;
+    opacity: 0.6;
+  }
+}
+
 .steps {
   border: 1px solid var(--slate-200);
   border-radius: var(--radius);

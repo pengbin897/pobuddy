@@ -17,6 +17,7 @@ import {
 } from '@pobuddy/protocol'
 import type { ControlPlane } from './runtime.ts'
 import { buildBacklog } from './http.ts'
+import type { LiveStreams } from './live.ts'
 
 export interface AttachMember {
   readonly id: string
@@ -40,6 +41,8 @@ export interface AttachOptions {
   readonly readOnly?: () => boolean
   /** 当前写权，用于在 welcome 中下发 epoch（并发接管时端侧据此判断新旧）。 */
   readonly lease?: (sessionId: ReturnType<typeof asSessionId>) => { readonly epoch: number } | undefined
+  /** 未提交的输出实时流；缺省时端侧只看到已提交条目。 */
+  readonly live?: LiveStreams
 }
 
 interface Connection {
@@ -54,6 +57,7 @@ interface Connection {
   readonly pending: CommitEvent[]
   ready: boolean
   unsubscribe: () => void
+  unsubscribeLive: () => void
 }
 
 /**
@@ -94,7 +98,10 @@ export class AttachHub {
   }
 
   async close(): Promise<void> {
-    for (const connection of this.connections.values()) connection.unsubscribe()
+    for (const connection of this.connections.values()) {
+      connection.unsubscribe()
+      connection.unsubscribeLive()
+    }
     this.connections.clear()
     // 先终止残留客户端，否则 `wss.close()` 会一直等待它们断开。
     for (const client of this.wss.clients) client.terminate()
@@ -189,6 +196,7 @@ export class AttachHub {
       pending: [],
       ready: false,
       unsubscribe: () => undefined,
+      unsubscribeLive: () => undefined,
     }
     connection.unsubscribe = this.options.store.subscribe((event) => this.enqueue(connection, event))
 
@@ -215,6 +223,14 @@ export class AttachHub {
     connection.readOnly = readOnly
     connection.readOnlyReason = readOnlyReason
 
+    // 先订阅再取快照：两者在同一同步段内完成，快照与后续增量之间不留空窗。
+    connection.unsubscribeLive =
+      this.options.live?.subscribe(sessionId, (delta) => {
+        if (!connection.ready) return
+        this.send(connection.socket, { type: 'stream', delta })
+      }) ?? (() => undefined)
+    const liveSnapshot = this.options.live?.snapshot(sessionId) ?? null
+
     const epoch = this.options.lease?.(sessionId)?.epoch
     this.send(socket, {
       type: 'welcome',
@@ -228,6 +244,7 @@ export class AttachHub {
       epoch: Number(epoch ?? 0),
       readOnly,
       readOnlyReason,
+      ...(liveSnapshot === null ? {} : { stream: liveSnapshot }),
     })
 
     this.connections.set(socket, connection)
@@ -345,6 +362,7 @@ export class AttachHub {
     if (connection === undefined) return
     this.connections.delete(socket)
     connection.unsubscribe()
+    connection.unsubscribeLive()
     this.log(`attach.close session=${connection.sessionId}`)
   }
 }

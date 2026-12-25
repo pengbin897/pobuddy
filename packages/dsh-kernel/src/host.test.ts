@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { asSessionId, type SessionId } from '@pobuddy/protocol'
 import { StaticCatalogSource, TokenBucketRateLimiter, startModelGateway, type GatewayModelRoute, type RunningGateway } from '@pobuddy/model-gateway'
 import { ScriptedUpstream } from '@pobuddy/test-support'
-import { DshKernelHost, type KernelEntryEmission } from './host.ts'
+import { DshKernelHost, type KernelEntryEmission, type KernelStreamDelta } from './host.ts'
 
 describe('DshKernelHost（真实 DSH 内核 + 网关适配器）', () => {
   let dir: string
@@ -74,6 +74,28 @@ describe('DshKernelHost（真实 DSH 内核 + 网关适配器）', () => {
     expect(entries[0]?.data['text']).toBe('你好')
     expect(entries[1]?.data['text']).toBe('脚本回复：你好')
     expect(emissions.some((emission) => emission.status === 'idle')).toBe(true)
+  })
+
+  it('流式输出：先发未提交增量，落库条目携带思考内容', async () => {
+    await startHost(new ScriptedUpstream({ turns: [{ reasoning: '先想清楚再回答', text: '最终答案' }] }))
+    const streams: KernelStreamDelta[] = []
+    host.onStream((delta) => streams.push(delta))
+    const { sessionId } = spec('sess-stream')
+    await host.ensureSession(spec('sess-stream'))
+    await host.submit(sessionId, '你好')
+
+    expect(streams[0]?.phase).toBe('start')
+    expect(streams[streams.length - 1]?.phase).toBe('end')
+    expect(streams[streams.length - 1]?.outcome).toBe('committed')
+    const reasoning = streams.filter((delta) => delta.reasoning !== undefined).map((delta) => delta.reasoning)
+    expect(reasoning.join('')).toBe('先想清楚再回答')
+    expect(streams.filter((delta) => delta.text !== undefined).map((delta) => delta.text).join('')).toBe('最终答案')
+    // 同一 attempt 内增量连续，attemptId 不变。
+    expect(new Set(streams.map((delta) => delta.attemptId)).size).toBe(1)
+
+    const assistant = emissions.filter((emission) => emission.entry?.type === 'assistant.message').pop()
+    expect(assistant?.entry?.data['reasoning']).toBe('先想清楚再回答')
+    expect(assistant?.entry?.data['text']).toBe('最终答案')
   })
 
   it('超过活跃上限时按 LRU 逐出（逐出无损）', async () => {

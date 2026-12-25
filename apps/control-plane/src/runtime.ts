@@ -20,6 +20,7 @@ import {
 import { withWriter } from '@pobuddy/session-store'
 import type { DshKernelHost, KernelEntryEmission } from '@pobuddy/dsh-kernel'
 import type { ControlGuard } from '@pobuddy/governance'
+import { LiveStreams } from './live.ts'
 
 export interface ControlPlaneOptions {
   readonly store: SessionStore
@@ -32,6 +33,8 @@ export interface ControlPlaneOptions {
   readonly guard?: ControlGuard
   /** 全局只读状态（来自治理域），供端侧摘要与 attach 展示。 */
   readonly readOnly?: () => boolean
+  /** 实时流缓冲；省略时按默认参数新建（测试可注入自定义合批间隔）。 */
+  readonly live?: LiveStreams
 }
 
 interface SessionRuntimeState {
@@ -50,6 +53,8 @@ interface SessionRuntimeState {
  * - 写权租约自动续约，实例宕机后由其他实例按纪元接管。
  */
 export class ControlPlane {
+  /** 未提交的输出实时流：只服务端内存持有，不是事实源。 */
+  readonly live: LiveStreams
   private readonly store: SessionStore
   private readonly kernel: DshKernelHost
   private readonly leaseTtlMs: number
@@ -61,6 +66,7 @@ export class ControlPlane {
   private readonly phase = new Map<SessionId, 'running' | 'idle'>()
   private readonly writerId: WriterId = asWriterId(`cp-${process.pid}`)
   private readonly unsubscribe: () => void
+  private readonly unsubscribeStream: () => void
   private closed = false
 
   constructor(options: ControlPlaneOptions) {
@@ -71,9 +77,11 @@ export class ControlPlane {
     this.log = options.logger ?? (() => undefined)
     this.guard = options.guard
     this.readOnly = options.readOnly ?? (() => false)
+    this.live = options.live ?? new LiveStreams({ logger: this.log })
     this.unsubscribe = this.kernel.onEmission((emission) => {
       void this.persistEmission(emission)
     })
+    this.unsubscribeStream = this.kernel.onStream((delta) => this.live.receive(delta))
   }
 
   async createSession(input: {
@@ -235,6 +243,8 @@ export class ControlPlane {
   async close(): Promise<void> {
     this.closed = true
     this.unsubscribe()
+    this.unsubscribeStream()
+    this.live.close()
     for (const sessionId of [...this.runtimes.keys()]) await this.dropRuntime(sessionId)
     // 关闭不应被挂起的 turn 无限期拖住：有界等待后强制收尾。
     await Promise.race([
@@ -289,6 +299,8 @@ export class ControlPlane {
   private async dropRuntime(sessionId: SessionId): Promise<void> {
     const state = this.runtimes.get(sessionId)
     this.phase.delete(sessionId)
+    // 运行时消失后未提交的增量不可能再结算：让端侧撤掉流式气泡。
+    this.live.clear(sessionId)
     if (state === undefined) return
     this.runtimes.delete(sessionId)
     clearInterval(state.renewTimer)

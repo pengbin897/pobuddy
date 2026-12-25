@@ -48,6 +48,21 @@ export interface KernelEntryEmission {
   readonly error?: unknown
 }
 
+/**
+ * 未提交的模型输出增量（DSH `agent/assistant-stream` 的投影）。
+ *
+ * 只在进程内流转，不落库：`assistant.message` 条目提交后即被取代。
+ * 拆成 start/delta/end 三个阶段，便于上层按 attempt 聚合与清理。
+ */
+export interface KernelStreamDelta {
+  readonly sessionId: SessionId
+  readonly attemptId: string
+  readonly phase: 'start' | 'delta' | 'end'
+  readonly text?: string
+  readonly reasoning?: string
+  readonly outcome?: 'committed' | 'abandoned'
+}
+
 export interface KernelSessionSpec {
   readonly sessionId: SessionId
   readonly agent: AgentConfig
@@ -73,6 +88,7 @@ export class DshKernelHost {
   private readonly maxActive: number
   private readonly log: (line: string) => void
   private readonly listeners = new Set<(emission: KernelEntryEmission) => void>()
+  private readonly streamListeners = new Set<(delta: KernelStreamDelta) => void>()
   private readonly active = new Map<SessionId, ActiveKernel>()
   private kernel: KernelContext | undefined
   private booting: Promise<KernelContext> | undefined
@@ -88,6 +104,12 @@ export class DshKernelHost {
   onEmission(listener: (emission: KernelEntryEmission) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
+  }
+
+  /** 订阅未提交的输出增量（流式渲染）；返回取消订阅函数。 */
+  onStream(listener: (delta: KernelStreamDelta) => void): () => void {
+    this.streamListeners.add(listener)
+    return () => this.streamListeners.delete(listener)
   }
 
   /** 惰性启动内核组合；多次调用共享同一次启动。 */
@@ -223,6 +245,14 @@ export class DshKernelHost {
       if (typeof sessionId !== 'string') return
       this.emit({ sessionId: sessionId as SessionId, error: toEmissionError(typed?.error) })
     })
+    // 逐块输出：DSH 的 attempt 帧是进程内瞬态事件，这里只投影成增量，不落库。
+    on('agent/assistant-stream', (payload: unknown) => {
+      const typed = payload as { agent?: { session?: { id?: string } }; frame?: DshStreamFrame } | undefined
+      const sessionId = typed?.agent?.session?.id
+      if (typeof sessionId !== 'string' || typed?.frame === undefined) return
+      const projected = projectStreamFrame(sessionId as SessionId, typed.frame)
+      if (projected !== undefined) this.emitStream(projected)
+    })
   }
 
   private requireActive(sessionId: SessionId): ActiveKernel {
@@ -258,6 +288,16 @@ export class DshKernelHost {
       }
     }
   }
+
+  private emitStream(delta: KernelStreamDelta): void {
+    for (const listener of [...this.streamListeners]) {
+      try {
+        listener(delta)
+      } catch (error) {
+        this.log(`kernel.stream_failed ${describe(error)}`)
+      }
+    }
+  }
 }
 
 interface AnyAgents {
@@ -268,6 +308,37 @@ interface DshSessionEvent {
   readonly type?: string
   readonly seq?: number
   readonly data?: Record<string, unknown>
+}
+
+/** DSH `agent/assistant-stream` 的帧形状（只取投影需要的字段）。 */
+interface DshStreamFrame {
+  readonly type?: string
+  readonly attemptId?: unknown
+  readonly chunk?: { readonly type?: string; readonly text?: unknown }
+  readonly outcome?: { readonly kind?: string }
+}
+
+/** 把一次 attempt 的流式帧投影成控制面增量；工具调用等其余块不进入端侧展示。 */
+export function projectStreamFrame(sessionId: SessionId, frame: DshStreamFrame): KernelStreamDelta | undefined {
+  const attemptId = typeof frame.attemptId === 'string' ? frame.attemptId : ''
+  if (attemptId.length === 0) return undefined
+  if (frame.type === 'start') return { sessionId, attemptId, phase: 'start' }
+  if (frame.type === 'chunk') {
+    const chunk = frame.chunk
+    if (typeof chunk?.text !== 'string' || chunk.text.length === 0) return undefined
+    if (chunk.type === 'text-delta') return { sessionId, attemptId, phase: 'delta', text: chunk.text }
+    if (chunk.type === 'reasoning-delta') return { sessionId, attemptId, phase: 'delta', reasoning: chunk.text }
+    return undefined
+  }
+  if (frame.type === 'end') {
+    return {
+      sessionId,
+      attemptId,
+      phase: 'end',
+      outcome: frame.outcome?.kind === 'committed' ? 'committed' : 'abandoned',
+    }
+  }
+  return undefined
 }
 
 /** 把 DSH 会话事件投影成控制面的 Entry（模型可见的事实 → 不可变 transcript）。 */
@@ -286,9 +357,10 @@ export function projectKernelEvent(sessionId: SessionId, event: DshSessionEvent)
   if (type === 'assistant/message') {
     const message = (data['message'] ?? data) as { content?: unknown; source?: { model?: string } }
     const text = extractText(message.content)
+    const reasoning = extractText(message.content, 'reasoning')
     const usage = data['usage'] as { inputTokens?: number; outputTokens?: number } | undefined
     const calls = extractToolCalls(message.content)
-    if (text.length === 0 && calls.length === 0) return undefined
+    if (text.length === 0 && reasoning.length === 0 && calls.length === 0) return undefined
     return {
       sessionId,
       ...(usage === undefined
@@ -299,6 +371,7 @@ export function projectKernelEvent(sessionId: SessionId, event: DshSessionEvent)
         data: {
           role: 'assistant',
           text,
+          ...(reasoning.length === 0 ? {} : { reasoning }),
           ...(message.source?.model === undefined ? {} : { model: message.source.model }),
           ...(calls.length === 0 ? {} : { toolCalls: calls }),
         } as JsonObject,
@@ -334,12 +407,12 @@ function entryOf<T extends EntryType>(
   return { sessionId, entry: { type, data: data as unknown as JsonObject } }
 }
 
-function extractText(content: unknown): string {
-  if (typeof content === 'string') return content
+function extractText(content: unknown, kind: 'text' | 'reasoning' = 'text'): string {
+  if (typeof content === 'string') return kind === 'text' ? content : ''
   if (!Array.isArray(content)) return ''
   let text = ''
   for (const block of content) {
-    if (typeof block === 'object' && block !== null && (block as { type?: string }).type === 'text') {
+    if (typeof block === 'object' && block !== null && (block as { type?: string }).type === kind) {
       const value = (block as { text?: unknown }).text
       if (typeof value === 'string') text += value
     }

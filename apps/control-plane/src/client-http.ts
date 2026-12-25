@@ -388,7 +388,7 @@ function projectData(entry: Entry): Record<string, unknown> {
     case 'user.message':
       return pick(data, ['role', 'text', 'source'])
     case 'assistant.message':
-      return pick(data, ['role', 'text', 'model', 'toolCalls'])
+      return pick(data, ['role', 'text', 'reasoning', 'model', 'toolCalls'])
     case 'tool.result':
       return pick(data, ['callId', 'tool', 'ok', 'summary', 'errorCode', 'artifactRefs'])
     case 'system.notice':

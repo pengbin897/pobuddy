@@ -104,7 +104,10 @@ export function buildItems(entries) {
     }
     if (entry.type === 'assistant.message') {
       const text = String(data.text ?? '')
-      if (text.trim().length > 0) items.push({ kind: 'assistant', entry, text })
+      const reasoning = String(data.reasoning ?? '')
+      if (text.trim().length > 0 || reasoning.trim().length > 0) {
+        items.push({ kind: 'assistant', entry, text, reasoning })
+      }
       const calls = Array.isArray(data.toolCalls) ? data.toolCalls : []
       for (const call of calls) {
         const callId = String(call?.callId ?? '')
@@ -147,6 +150,52 @@ export function buildItems(entries) {
     items.push({ kind: 'unknown', entry, type: String(entry.type ?? 'unknown') })
   }
   return items
+}
+
+/**
+ * 实时流增量投影（未提交内容，纯函数便于单测）。
+ *
+ * - `start` 换 attempt：重置缓冲；相同 attempt 的重复 start 幂等；
+ * - `delta` 追加正文与思考内容；attempt 不匹配的迟到增量直接丢弃；
+ * - `end` + `committed`：保留内容并标记 settled，等提交条目到达后由调用方清除；
+ * - `end` + `abandoned`（取消/失败）：立即丢弃，不伪造输出。
+ */
+export function applyStreamDelta(live, delta) {
+  if (delta === null || typeof delta !== 'object') return live
+  const attemptId = String(delta.attemptId ?? '')
+  if (attemptId.length === 0) return live
+  const sameAttempt = live !== null && live !== undefined && live.attemptId === attemptId
+  if (delta.phase === 'start') {
+    return sameAttempt ? live : { attemptId, text: '', reasoning: '', status: 'streaming' }
+  }
+  // 已有输出时拒绝其他 attempt 的增量：同一连接内 start 必先于 delta，
+  // 这类帧只可能是上一段输出的迟到数据，混进来会污染当前气泡。
+  if (live !== null && live !== undefined && !sameAttempt) return live
+  const base = sameAttempt ? live : { attemptId, text: '', reasoning: '', status: 'streaming' }
+  if (delta.phase === 'delta') {
+    const text = typeof delta.text === 'string' ? delta.text : ''
+    const reasoning = typeof delta.reasoning === 'string' ? delta.reasoning : ''
+    if (text.length === 0 && reasoning.length === 0) return base
+    return { ...base, status: 'streaming', text: base.text + text, reasoning: base.reasoning + reasoning }
+  }
+  if (delta.phase === 'end') {
+    if (delta.outcome === 'abandoned') return null
+    return base.text.length === 0 && base.reasoning.length === 0 ? null : { ...base, status: 'settled' }
+  }
+  return base
+}
+
+/** welcome 下发的流式快照 → 本地实时态；无快照表示当前没有进行中的输出。 */
+export function streamFromSnapshot(snapshot) {
+  if (snapshot === null || typeof snapshot !== 'object') return null
+  const attemptId = String(snapshot.attemptId ?? '')
+  if (attemptId.length === 0) return null
+  return {
+    attemptId,
+    text: String(snapshot.text ?? ''),
+    reasoning: String(snapshot.reasoning ?? ''),
+    status: 'streaming',
+  }
 }
 
 /** 工具卡片状态：没有结果时如实标注“本版本不执行工具”，不伪造成功。 */

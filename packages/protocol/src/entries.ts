@@ -24,6 +24,8 @@ export interface EntryPayloadMap {
   'assistant.message': {
     readonly role: 'assistant'
     readonly text: string
+    /** 模型的中间思考内容（reasoning），与最终输出分开展示。 */
+    readonly reasoning?: string
     readonly model?: string
     readonly toolCalls?: readonly { readonly callId: CallId; readonly tool: string }[]
   }

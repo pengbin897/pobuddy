@@ -2,7 +2,7 @@ import { AttachClient } from '../core/attach.js'
 import { LAST_SESSION_KEY, writeStored } from '../core/config.js'
 import { describeError, isAuthError, isModelError } from '../core/errors.js'
 import { formatTime, formatTokens, relativeTime } from '../core/format.js'
-import { applyCommitEvent, buildItems, endsTurn, thinkingLabel, toolStatus } from '../core/projection.js'
+import { applyCommitEvent, applyStreamDelta, buildItems, endsTurn, streamFromSnapshot, thinkingLabel, toolStatus } from '../core/projection.js'
 import { createComposer } from '../ui/composer.js'
 import { button, el, spinner, statusDot } from '../ui/dom.js'
 import { brandMark, icon } from '../ui/icons.js'
@@ -53,12 +53,19 @@ export function createSessionDetailView(ctx, sessionId) {
     atBottom: true,
     unread: 0,
     loadingEarlier: false,
+    /** 未提交的实时输出：{ attemptId, text, reasoning, status: 'streaming' | 'settled' }。 */
+    live: null,
+    /** 实时输出开始时已提交的最大 seq；超过它的条目才是本次输出的结算。 */
+    liveAfterSeq: 0,
   }
   let attach = null
   let destroyed = false
   let summaryTimer = null
   let turnTimer = null
   let copiedTimer = null
+  let liveTimer = null
+  let liveCancel = null
+  let liveEls = null
 
   const bannersEl = el('div', { class: 'detail-banners' })
   const earlierWrap = el('div', { class: 'thread-earlier' })
@@ -173,6 +180,25 @@ export function createSessionDetailView(ctx, sessionId) {
         state.attachReadOnly = frame.readOnly === true
         state.attachReadOnlyReason = typeof frame.readOnlyReason === 'string' ? frame.readOnlyReason : null
         state.role = frame.role ?? null
+        // 首屏/重连都以服务端快照为准：没有快照表示此刻没有未提交的输出。
+        const snapshot = streamFromSnapshot(frame.stream)
+        if (snapshot === null) {
+          if (state.live !== null) {
+            state.live = null
+            liveEls = null
+            renderEntries()
+          }
+        } else {
+          // welcome 之后紧跟 backlog 重放：先让已提交条目落位再接入快照，
+          // 否则历史 assistant 条目会被误判成这段输出的结算。
+          queueMicrotask(() => {
+            if (destroyed) return
+            state.live = snapshot
+            state.liveAfterSeq = maxEntrySeq()
+            liveEls = null
+            renderEntries()
+          })
+        }
         renderChrome()
         updateComposer()
       },
@@ -200,6 +226,16 @@ export function createSessionDetailView(ctx, sessionId) {
           for (const entry of event.entries) {
             if (entry.type === 'assistant.message' || entry.type === 'system.notice') {
               if (state.pending?.phase === 'submitted') state.pending = null
+              // 只按 seq 判断会把多步回合里迟到的上一步条目误当成结算：
+              // assistant 条目要求对应 attempt 已结算，系统提示则直接终止本轮流式输出。
+              const settlesLive =
+                state.live !== null &&
+                Number(entry.seq ?? 0) > state.liveAfterSeq &&
+                (entry.type === 'system.notice' || state.live.status === 'settled')
+              if (settlesLive) {
+                state.live = null
+                liveEls = null
+              }
             }
             if (!endsTurn(entry)) continue
             const wasRunning = state.turnRunning
@@ -215,6 +251,7 @@ export function createSessionDetailView(ctx, sessionId) {
         updateComposer()
         scheduleSummaryRefresh()
       },
+      onStream: (delta) => handleStream(delta),
       onError: (error) => handleAttachError(error),
       onResync: () => {
         state.resyncNotice = '连接窗口已重置，正在重新拉取历史…'
@@ -350,6 +387,8 @@ export function createSessionDetailView(ctx, sessionId) {
       return false
     }
     if (attach === null) return false
+    state.live = null
+    liveEls = null
     state.pending = { phase: 'submitting', text }
     state.composerError = null
     renderBanners()
@@ -413,6 +452,9 @@ export function createSessionDetailView(ctx, sessionId) {
         turnTimer = setTimeout(() => {
           turnTimer = null
           state.turnRunning = false
+          // 取消后未提交的输出不再展示：服务端已放弃该 attempt。
+          state.live = null
+          liveEls = null
           void refreshSummary()
           renderChrome()
           renderEntries()
@@ -483,6 +525,88 @@ export function createSessionDetailView(ctx, sessionId) {
       attach = null
     }
     connect(state.summary?.headSeq ?? state.cursor)
+  }
+
+  function maxEntrySeq() {
+    let max = 0
+    for (const entry of state.entries) max = Math.max(max, Number(entry.seq ?? 0))
+    return max
+  }
+
+  // ── 实时流（未提交输出） ──────────────────────────────────────────────
+
+  /** 增量只改本地缓冲与当前气泡的文本节点，不重建整条消息流。 */
+  function handleStream(delta) {
+    const previous = state.live
+    const next = applyStreamDelta(previous, delta)
+    state.live = next ?? null
+    if (state.live === null) {
+      if (previous !== null) {
+        liveEls = null
+        renderEntries()
+      }
+      return
+    }
+    if (previous === null || previous.attemptId !== state.live.attemptId) {
+      if (liveTimer !== null) {
+        clearTimeout(liveTimer)
+        liveTimer = null
+      }
+      state.liveAfterSeq = maxEntrySeq()
+      liveEls = null
+      renderEntries()
+      return
+    }
+    if (state.live.status === 'settled') scheduleLiveSettleClear()
+    scheduleLiveUpdate()
+  }
+
+  /** 结算后等提交条目接管；条目迟迟不到（重同步丢窗）时兜底撤掉气泡。 */
+  function scheduleLiveSettleClear() {
+    if (liveTimer !== null) return
+    liveTimer = setTimeout(() => {
+      liveTimer = null
+      if (state.live !== null && state.live.status === 'settled') {
+        state.live = null
+        liveEls = null
+        renderEntries()
+      }
+    }, 8000)
+  }
+
+  function scheduleLiveUpdate() {
+    if (liveCancel !== null) return
+    const raf = globalThis.requestAnimationFrame
+    if (typeof raf === 'function') {
+      const id = raf(() => {
+        liveCancel = null
+        updateLiveDom()
+      })
+      liveCancel = () => globalThis.cancelAnimationFrame?.(id)
+      return
+    }
+    const id = setTimeout(() => {
+      liveCancel = null
+      updateLiveDom()
+    }, 60)
+    liveCancel = () => clearTimeout(id)
+  }
+
+  function updateLiveDom() {
+    const live = state.live
+    if (live === null) return
+    const els = liveEls
+    // 思考内容后到时需要补节点；节点已被重建则走整表渲染。
+    if (els === null || els.text.isConnected !== true || (live.reasoning.length > 0 && els.reasoning === null)) {
+      renderEntries()
+      return
+    }
+    const stick = isAtBottom()
+    if (els.text.textContent !== live.text) els.text.textContent = live.text
+    if (els.reasoning !== null && els.reasoning.textContent !== live.reasoning) els.reasoning.textContent = live.reasoning
+    if (els.reasoningCount !== null) els.reasoningCount.textContent = charCount(live.reasoning)
+    if (els.tag !== null) els.tag.textContent = live.status === 'streaming' ? '正在输出…' : ''
+    if (stick) entriesScroll.scrollTop = entriesScroll.scrollHeight
   }
 
   // ── 渲染 ────────────────────────────────────────────────────────────
@@ -626,7 +750,7 @@ export function createSessionDetailView(ctx, sessionId) {
       entryList.append(el('div', { class: 'thread-loading' }, [spinner('加载会话…')]))
       return
     }
-    if (state.entries.length === 0 && !state.turnRunning) {
+    if (state.entries.length === 0 && !state.turnRunning && state.live === null) {
       entryList.append(
         el('div', { class: 'thread-empty' }, [
           brandMark(44),
@@ -695,7 +819,8 @@ export function createSessionDetailView(ctx, sessionId) {
       }
       nodes.push(divider(`未识别条目：${item.type}`))
     }
-    if (state.turnRunning) nodes.push(renderThinking(items))
+    if (state.live !== null) nodes.push(renderLive())
+    else if (state.turnRunning) nodes.push(renderThinking(items))
     entryList.append(...nodes)
 
     if (atBottom) entriesScroll.scrollTop = entriesScroll.scrollHeight
@@ -716,6 +841,33 @@ export function createSessionDetailView(ctx, sessionId) {
           el('span', { class: 'thinking-label' }, thinkingLabel(items)),
         ]),
       ]),
+    ])
+  }
+
+  /** 流式输出气泡：思考内容在上、最终正文在下，与已提交条目同构。 */
+  function renderLive() {
+    const live = state.live
+    if (live === null) return null
+    const tag = el('span', { class: 'msg-live-tag' }, live.status === 'streaming' ? '正在输出…' : '')
+    const body = [el('div', { class: 'msg-name' }, [el('span', {}, '警伴'), tag])]
+    const els = { reasoning: null, reasoningCount: null, text: null, tag }
+    if (live.reasoning.length > 0) {
+      const block = reasoningBlock({
+        key: `live:${live.attemptId}`,
+        text: live.reasoning,
+        active: live.status === 'streaming',
+      })
+      els.reasoning = block.body
+      els.reasoningCount = block.count
+      body.push(block.node)
+    }
+    els.text = el('div', { class: 'msg-text' }, live.text)
+    if (live.text.length === 0) els.text.append(el('span', { class: 'stream-caret', attrs: { 'aria-hidden': 'true' } }))
+    body.push(els.text)
+    liveEls = els
+    return el('article', { class: 'msg msg-assist msg-live' }, [
+      el('div', { class: 'msg-avatar' }, brandMark(26)),
+      el('div', { class: 'msg-body' }, body),
     ])
   }
 
@@ -753,19 +905,58 @@ export function createSessionDetailView(ctx, sessionId) {
       item?.entry?.at === undefined ? null : el('time', { class: 'msg-time' }, formatTime(item.entry.at)),
     ])
     body.push(nameRow)
+    if (item !== null) {
+      const reasoning = String(item.reasoning ?? '')
+      // 思考内容先于工具步骤与正文：与流式阶段的呈现顺序一致。
+      if (reasoning.length > 0) {
+        body.push(reasoningBlock({ key: String(item.entry.id), text: reasoning, active: false }).node)
+      }
+    }
     if (tools.length > 0) body.push(renderSteps(tools))
     if (item !== null) {
-      body.push(el('div', { class: 'msg-text' }, item.text))
-      body.push(
-        el('div', { class: 'msg-actions' }, [
-          copyButton(item.text),
-        ]),
-      )
+      if (item.text.length > 0) {
+        body.push(el('div', { class: 'msg-text' }, item.text))
+        body.push(el('div', { class: 'msg-actions' }, [copyButton(item.text)]))
+      }
     }
     return el('article', { class: 'msg msg-assist' }, [
       el('div', { class: 'msg-avatar' }, brandMark(26)),
       el('div', { class: 'msg-body' }, body),
     ])
+  }
+
+  /** 思考过程：默认展开、可折叠；折叠状态按条目标识记忆，重渲染不回弹。 */
+  function reasoningBlock(options) {
+    const { key, text, active } = options
+    const collapsedKey = `reason:${key}`
+    const collapsed = state.collapsed.has(collapsedKey)
+    const count = el('span', { class: 'reason-count' }, charCount(text))
+    const body = el('div', { class: 'reason-body' }, text)
+    const chevron = el('span', { class: 'reason-chevron' }, icon(collapsed ? 'chevronRight' : 'chevronDown', 13))
+    const head = el(
+      'button',
+      {
+        type: 'button',
+        class: 'reason-head',
+        attrs: { 'aria-expanded': String(!collapsed) },
+        onClick: () => {
+          const next = !state.collapsed.has(collapsedKey)
+          if (next) state.collapsed.add(collapsedKey)
+          else state.collapsed.delete(collapsedKey)
+          node.classList.toggle('is-collapsed', next)
+          head.setAttribute('aria-expanded', String(!next))
+          chevron.replaceChildren(icon(next ? 'chevronRight' : 'chevronDown', 13))
+        },
+      },
+      [
+        icon('sparkles', 13),
+        el('span', { class: 'reason-title' }, active ? '思考过程 · 输出中' : '思考过程'),
+        count,
+        chevron,
+      ],
+    )
+    const node = el('div', { class: `reason-block${collapsed ? ' is-collapsed' : ''}` }, [head, body])
+    return { node, body, count }
   }
 
   function renderSteps(tools) {
@@ -940,10 +1131,17 @@ export function createSessionDetailView(ctx, sessionId) {
       if (summaryTimer !== null) clearTimeout(summaryTimer)
       if (turnTimer !== null) clearTimeout(turnTimer)
       if (copiedTimer !== null) clearTimeout(copiedTimer)
+      if (liveTimer !== null) clearTimeout(liveTimer)
+      if (liveCancel !== null) liveCancel()
       if (attach !== null) attach.stop()
       attach = null
       ctx.currentAttach = null
       ctx.setHeader({ connection: 'closed', readOnlyReason: null })
     },
   }
+}
+
+/** 思考块的字数标注：只统计字符，不估算 token。 */
+function charCount(text) {
+  return text.length >= 10_000 ? `${Math.round(text.length / 1000)}k 字` : `${text.length} 字`
 }
