@@ -53,6 +53,8 @@ services:
       POBUDDY_SECRET_KEY: ${POBUDDY_SECRET_KEY:?set POBUDDY_SECRET_KEY in .env}
       POBUDDY_APP_UI_ENABLED: ${POBUDDY_APP_UI_ENABLED:-0}
       POBUDDY_APP_ENV_LABEL: ${POBUDDY_APP_ENV_LABEL:-生产环境}
+      # 端侧工作台的开发身份开关；默认关闭，仅受信环境开启。
+      POBUDDY_ADMIN_DEV_TOKENS: ${POBUDDY_ADMIN_DEV_TOKENS:-0}
       POBUDDY_DSH_VERSION: ${POBUDDY_DSH_VERSION:-0.3.0-rc.4}
     depends_on:
       mysql:

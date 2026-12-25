@@ -27,6 +27,7 @@ describe('DshKernelHost（真实 DSH 内核 + 网关适配器）', () => {
   async function startHost(script: ScriptedUpstream, maxActiveSessions = 4): Promise<void> {
     const route = (modelId: string): GatewayModelRoute => ({
       modelId,
+      upstreamModel: modelId,
       displayName: modelId,
       providerId: 'test-upstream',
       providerName: 'test-upstream',

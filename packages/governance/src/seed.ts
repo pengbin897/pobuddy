@@ -599,6 +599,7 @@ function buildModels(now: string): ModelEntry[] {
   return [
     {
       id: 'deepseek-chat',
+      modelId: 'deepseek-chat',
       providerId: 'prov-deepseek',
       displayName: 'DeepSeek Chat',
       contextWindow: 65_536,
@@ -614,6 +615,7 @@ function buildModels(now: string): ModelEntry[] {
     },
     {
       id: 'deepseek-reasoner',
+      modelId: 'deepseek-reasoner',
       providerId: 'prov-deepseek',
       displayName: 'DeepSeek Reasoner',
       contextWindow: 65_536,
@@ -629,6 +631,7 @@ function buildModels(now: string): ModelEntry[] {
     },
     {
       id: 'qwen2.5-32b-instruct',
+      modelId: 'qwen2.5-32b-instruct',
       providerId: 'prov-internal',
       displayName: 'Qwen2.5 32B Instruct',
       contextWindow: 32_768,

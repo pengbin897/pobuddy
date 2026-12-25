@@ -9,7 +9,10 @@ import { PobuddyError } from '@pobuddy/protocol'
 export type GatewayModelStatus = 'enabled' | 'deprecated' | 'disabled'
 
 export interface GatewayModelRoute {
+  /** 目录模型 ID：调用方（内核/端侧）提交时使用。 */
   readonly modelId: string
+  /** 上游模型 ID：转发给 LLM API 的 `model` 参数。 */
+  readonly upstreamModel: string
   readonly displayName: string
   readonly providerId: string
   readonly providerName: string

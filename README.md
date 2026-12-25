@@ -43,7 +43,7 @@ POBUDDY_CONTROL_PLANE_URL=http://127.0.0.1:8787 \
 pnpm dev:gateway                              # 默认 127.0.0.1:8788
 ```
 
-打开 `http://127.0.0.1:8787/admin` → 「模型网关与配额」：新建 Provider（接入地址 + API Key）→ 测试连接 → 新建模型（上下文 / 最大输出）→ 设置可见性。完成后再建会话：
+打开 `http://127.0.0.1:8787/admin` → 「模型网关与配额」：在「模型配置」Tab 新建模型，同一表单里填写模型 ID（LLM API 的 `model` 传参）、上下文 / 最大输出，并选择或就地新建 Provider 接入（接入地址 + API Key）→ 测试连接 → 设置可见性。配额、用量对账与留档分别在其余 Tab。完成后再建会话：
 
 ```bash
 # 建会话（模型必须是目录里已授权且就绪的模型）
@@ -113,11 +113,12 @@ POBUDDY_ADMIN_TOKEN=$(openssl rand -hex 24) pnpm dev:control    # 生产形态�
 
 模型接入（「模型网关与配额」板块，契约见 [`design/管理端WEB功能详细设计.md`](design/管理端WEB功能详细设计.md) 第 6 章）：
 
-- **Provider**：录入接入地址（https，回环允许 http）与 API Key；密钥只写不读，界面与审计只显示末 4 位。未配密钥或已停用的 Provider 视为未就绪。
-- **模型目录**：模型 ID 全局唯一、创建后不可改；上下文窗口与最大输出是硬约束，网关按此判断超限并截断 `max_tokens`。
+- **模型配置（目录 + Provider 合并）**：管理台把模型与所属 Provider 当作一个对象编辑；目录 ID 全局唯一、创建后不可改，另设「模型 ID」字段，网关调用 LLM API 时用它作为 `model` 传参（与目录 ID 解耦，便于同一上游模型登记多个别名）。上下文窗口与最大输出是硬约束，网关按此判断超限并截断 `max_tokens`。
+- **Provider**：录入接入地址（https，回环允许 http）与 API Key；密钥只写不读，界面与审计只显示末 4 位。未配密钥或已停用的 Provider 视为未就绪。可在模型编辑表单里随模型一起修改。
 - **可见性**：新建模型默认不授权；可设「全员可见」或勾选成员。撤销后该成员下一次提交被拒，不自动切换模型。
 - **门禁**：`POST /sessions` 与 `submit` 会校验「模型存在 + 已启用 + Provider 就绪 + 成员已授权」，拒绝写 `model.select.denied` 审计。
-- **网关**：只认模型 ID，Provider/地址/密钥全部来自控制面快照（etag + 最大陈旧期，超期返回 `GATEWAY_CONFIG_STALE` 503）。
+- **网关**：只认目录模型 ID，Provider/地址/密钥全部来自控制面快照（etag + 最大陈旧期，超期返回 `GATEWAY_CONFIG_STALE` 503）；快照里的 `upstreamModel` 才是发给上游的 `model`。
+- **分 Tab 呈现**：模型配置、配额、用量与对账、留档与凭证各自独立 Tab，不再堆在同一屏。
 - **对账与留档**：会话侧与网关侧计数并列展示，超阈值告警；留档模式与位置可配。
 
 验收：`packages/governance/src/service.test.ts`（25 项治理域断言）+ `packages/governance/src/store.test.ts`（3 项台账迁移与持久化）+ `packages/governance/src/store.contract.test.ts` / `store.mysql.test.ts`（内存/文件/MySQL 契约、双实例共享与引导竞争）+ `tests/e2e/admin-console.test.ts`（9 项 HTTP 断言）+ `tests/e2e/model-gateway-provider.test.ts`（5 项 Provider/目录/可见性与网关路由断言）。10 万条审计的分页/导出基准见 `scripts/bench-audit.ts`（P95 140ms / 导出 436ms，本机 MySQL 8.3）。

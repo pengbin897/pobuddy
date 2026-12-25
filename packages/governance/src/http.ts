@@ -403,6 +403,7 @@ async function handleApi(
     const data = await body()
     return json(res, 201, await service.createModel(ctx, {
       id: str(data['id']),
+      ...(typeof data['modelId'] === 'string' ? { modelId: data['modelId'] } : {}),
       providerId: str(data['providerId']),
       displayName: str(data['displayName']),
       contextWindow: Number(data['contextWindow'] ?? 0),
@@ -429,6 +430,7 @@ async function handleApi(
     const data = await body()
     return json(res, 200, await service.updateModel(ctx, decodeURIComponent(modelMatch[1] as string), pick(data, [
       'displayName',
+      'modelId',
       'providerId',
       'contextWindow',
       'maxOutputTokens',

@@ -21,6 +21,7 @@ export interface TestPlatform {
 function testCatalog(): GatewayModelRoute[] {
   const route = (modelId: string): GatewayModelRoute => ({
     modelId,
+    upstreamModel: modelId,
     displayName: modelId,
     providerId: 'prov-deepseek',
     providerName: 'DeepSeek',

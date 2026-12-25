@@ -1239,6 +1239,21 @@ input[type="checkbox"] {
   grid-column: span 2;
 }
 
+.form-grid .field.section {
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.02em;
+}
+
+.field input[disabled],
+.field select[disabled] {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
 /* ── 提示消息 ─────────────────────────────────────────────────────────── */
 .toast-root {
   position: fixed;

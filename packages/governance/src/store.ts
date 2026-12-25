@@ -923,7 +923,7 @@ function readSnapshot(
   if (!isRecord(value)) return undefined
   const version = value['schemaVersion']
   if (version === 2) {
-    return isSnapshotV2(value) ? { state: value as unknown as GovernanceSnapshot, migrated: false } : undefined
+    return isSnapshotV2(value) ? { state: normalizeV2Models(value), migrated: false } : undefined
   }
   if (version === 1) {
     return isSnapshotV1(value) ? { state: migrateV1(value, now), migrated: true } : undefined
@@ -951,6 +951,19 @@ function isSnapshotV1(record: Record<string, unknown>): boolean {
     typeof record['policies'] === 'object' &&
     record['policies'] !== null
   )
+}
+
+/**
+ * 兼容 v2 早期快照：`modelId`（上游模型 ID）字段是后加的，旧数据缺省时回退为目录 ID，
+ * 保证网关快照与编辑表单始终有值；下一次写入会自然补齐。
+ */
+function normalizeV2Models(record: Record<string, unknown>): GovernanceSnapshot {
+  const models = (record['models'] as Record<string, unknown>[]).map((model) => {
+    const modelId = model['modelId']
+    if (typeof modelId === 'string' && modelId.length > 0) return model
+    return { ...model, modelId: typeof model['id'] === 'string' ? model['id'] : '' }
+  })
+  return { ...(record as unknown as GovernanceSnapshot), models: models as unknown as ModelEntry[] }
 }
 
 /**
@@ -999,6 +1012,7 @@ function migrateV1(record: Record<string, unknown>, now: string): GovernanceSnap
       const allMembers = allowlistEnabled ? allowlistModels.includes(modelId) : true
       models.push({
         id: modelId,
+        modelId,
         providerId,
         displayName: modelId,
         contextWindow: 65_536,

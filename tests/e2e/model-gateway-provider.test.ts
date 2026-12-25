@@ -259,12 +259,13 @@ describe('Provider 与模型目录（管理端 §6）', () => {
 describe('模型网关按目录路由（管理端 §6.5 / §6.11）', () => {
   it('目录来自控制面；未知模型、上下文超限、停用都按约定拒绝', async () => {
     const test = await startTestPlatform({ turns: [{ text: 'ok' }] })
-    const calls: { model: string; apiKey: string; baseUrl: string; maxTokens: number | undefined }[] = []
+    const calls: { model: string; upstreamModel: string; apiKey: string; baseUrl: string; maxTokens: number | undefined }[] = []
     const upstream = {
       id: 'capture',
       async *stream(request: UpstreamRequest): AsyncIterable<GatewayChunk> {
         calls.push({
           model: request.request.model,
+          upstreamModel: request.route?.upstreamModel ?? '',
           apiKey: request.apiKey,
           baseUrl: request.route?.baseUrl ?? '',
           maxTokens: request.maxTokens,
@@ -299,8 +300,50 @@ describe('模型网关按目录路由（管理端 §6.5 / §6.11）', () => {
       expect(calls).toHaveLength(1)
       expect(calls[0]?.apiKey).toBe('sk-e2e-catalog')
       expect(calls[0]?.baseUrl).toBe('https://api.deepseek.com/v1')
+      // 目录模型 ID 与上游模型 ID 一致时按目录值转发。
+      expect(calls[0]?.upstreamModel).toBe('deepseek-chat')
       // 输出上限被模型目录截断，不原样透传。
       expect(calls[0]?.maxTokens).toBe(8_192)
+
+      // 新增模型 ID 字段：目录模型 ID 只做别名，上游只认登记的模型 ID。
+      const aliased = await adminFetch(test.platform, '/admin/api/models', {
+        method: 'POST',
+        body: {
+          id: 'team-chat',
+          modelId: 'deepseek-chat-0715',
+          providerId: 'prov-deepseek',
+          displayName: 'Team Chat',
+          contextWindow: 8_192,
+          maxOutputTokens: 1_024,
+        },
+      })
+      expect(aliased.status).toBe(201)
+      expect(aliased.json.modelId).toBe('deepseek-chat-0715')
+      const aliasedCall = await post({ model: 'team-chat', messages: [{ role: 'user', content: 'hi' }] })
+      expect(aliasedCall.status).toBe(200)
+      await aliasedCall.text()
+      expect(calls[1]?.model).toBe('team-chat')
+      expect(calls[1]?.upstreamModel).toBe('deepseek-chat-0715')
+
+      const renamed = await adminFetch(test.platform, '/admin/api/models/team-chat', {
+        method: 'PATCH',
+        body: { modelId: 'deepseek-chat-0801' },
+      })
+      expect(renamed.status).toBe(200)
+      expect(renamed.json.modelId).toBe('deepseek-chat-0801')
+
+      const invalidModelId = await adminFetch(test.platform, '/admin/api/models', {
+        method: 'POST',
+        body: {
+          id: 'bad-model-id',
+          modelId: 'bad model',
+          providerId: 'prov-deepseek',
+          displayName: 'Bad',
+          contextWindow: 8_192,
+          maxOutputTokens: 1_024,
+        },
+      })
+      expect(invalidModelId.status).toBe(400)
 
       const unknown = await post({ model: 'nope', messages: [{ role: 'user', content: 'hi' }] })
       expect(unknown.status).toBe(404)

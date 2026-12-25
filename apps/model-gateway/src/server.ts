@@ -236,7 +236,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: Gatewa
     req.off('close', onClose)
     res.end()
     log(
-      `gateway.request model=${request.model} provider=${route.providerId} maxTokens=${maxTokens} ` +
+      `gateway.request model=${request.model} upstream=${route.upstreamModel} provider=${route.providerId} maxTokens=${maxTokens} ` +
         `stale=${loaded.stale} ms=${Date.now() - started}`,
     )
   }

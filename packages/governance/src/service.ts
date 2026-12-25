@@ -1967,6 +1967,7 @@ export class GovernanceService {
     ctx: RequestContext,
     input: {
       id: string
+      modelId?: string
       providerId: string
       displayName: string
       contextWindow: number
@@ -1984,6 +1985,7 @@ export class GovernanceService {
     if (this.store.state.models.some((model) => model.id === id)) {
       throw new PobuddyError('ADMIN_CONFLICT', `model id ${id} already exists`)
     }
+    const modelId = normalizeUpstreamModelId(input.modelId === undefined ? id : input.modelId)
     const provider = this.requireProvider(input.providerId)
     if (provider.status !== 'enabled') {
       throw new PobuddyError('ADMIN_CONFLICT', `provider ${provider.name} is disabled`)
@@ -1998,6 +2000,7 @@ export class GovernanceService {
     const now = nowIso(this.clock)
     const model: ModelEntry = {
       id,
+      modelId,
       providerId: provider.id,
       displayName,
       contextWindow,
@@ -2023,8 +2026,9 @@ export class GovernanceService {
       sessionId: null,
       result: 'success',
       evidence: 'strong',
-      summary: `新建模型 ${model.id}（provider=${provider.name}，context=${contextWindow}）`,
+      summary: `新建模型 ${model.id}（provider=${provider.name}，model=${model.modelId}，context=${contextWindow}）`,
       detail: {
+        modelId: model.modelId,
         providerId: provider.id,
         contextWindow,
         maxOutputTokens,
@@ -2043,6 +2047,7 @@ export class GovernanceService {
       Pick<
         ModelEntry,
         | 'displayName'
+        | 'modelId'
         | 'providerId'
         | 'contextWindow'
         | 'maxOutputTokens'
@@ -2058,6 +2063,9 @@ export class GovernanceService {
       const index = state.models.findIndex((item) => item.id === modelId)
       const model = state.models[index]
       if (model === undefined) throw new PobuddyError('ADMIN_NOT_FOUND', `model ${modelId} not found`)
+      const upstreamModelId =
+        patch.modelId === undefined ? model.modelId : normalizeUpstreamModelId(patch.modelId)
+      if (upstreamModelId !== model.modelId) changed.push('modelId')
       const providerId = patch.providerId ?? model.providerId
       if (patch.providerId !== undefined && patch.providerId !== model.providerId) {
         const provider = state.providers.find((item) => item.id === patch.providerId)
@@ -2093,6 +2101,7 @@ export class GovernanceService {
       const next: ModelEntry = {
         ...model,
         ...(patch.displayName === undefined ? {} : { displayName: patch.displayName.trim() || model.id }),
+        modelId: upstreamModelId,
         providerId,
         contextWindow,
         maxOutputTokens,
@@ -2114,7 +2123,12 @@ export class GovernanceService {
       result: 'success',
       evidence: 'strong',
       summary: `更新模型 ${modelId}（${changed.length === 0 ? '无字段变化' : changed.join(', ')}）`,
-      detail: { fields: changed, contextWindow: updated.contextWindow, maxOutputTokens: updated.maxOutputTokens },
+      detail: {
+        fields: changed,
+        modelId: updated.modelId,
+        contextWindow: updated.contextWindow,
+        maxOutputTokens: updated.maxOutputTokens,
+      },
     })
     return this.modelView(updated)
   }
@@ -2288,6 +2302,7 @@ export class GovernanceService {
       }
       models.push({
         modelId: model.id,
+        upstreamModel: model.modelId ?? model.id,
         displayName: model.displayName,
         providerId: provider.id,
         providerName: provider.name,
@@ -4239,6 +4254,19 @@ function hostOf(baseUrl: string): string {
   } catch {
     return ''
   }
+}
+
+/**
+ * 上游模型 ID 规范化：允许常见厂商写法（字母数字与 `._:@/+-`），不允许空白与控制字符。
+ * 缺省时由调用方回退为目录 ID；显式传空值或非法字符直接拒绝。
+ */
+function normalizeUpstreamModelId(raw: string): string {
+  const value = raw.trim()
+  if (value.length === 0) throw new PobuddyError('BAD_REQUEST', 'modelId is required')
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$/.test(value)) {
+    throw new PobuddyError('BAD_REQUEST', 'modelId may only contain letters, digits and ._:@/+- (max 128)')
+  }
+  return value
 }
 
 function assertRegex(pattern: string): void {

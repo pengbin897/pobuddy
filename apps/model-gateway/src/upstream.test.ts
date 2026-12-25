@@ -1,0 +1,108 @@
+import { describe, expect, it } from 'vitest'
+import type { GatewayChunk, GatewayRequest } from '@pobuddy/protocol'
+import type { GatewayModelRoute } from './catalog.ts'
+import { OpenAiCompatibleUpstream, type UpstreamRequest } from './upstream.ts'
+
+const route: GatewayModelRoute = {
+  modelId: 'qwen2.5-32b-instruct',
+  upstreamModel: 'deepseek-v4.1-flash',
+  displayName: 'Qwen 32B',
+  providerId: 'prov-internal',
+  providerName: 'opendesign',
+  baseUrl: 'https://amr.example.com/v1/',
+  apiKey: 'sk-test',
+  timeoutMs: 60_000,
+  maxRetries: 0,
+  contextWindow: 32_768,
+  maxOutputTokens: 4_096,
+  defaultMaxTokens: 2_048,
+  supportsTools: true,
+  status: 'enabled',
+  providerStatus: 'enabled',
+}
+
+const request: GatewayRequest = {
+  provider: 'opendesign',
+  model: 'qwen2.5-32b-instruct',
+  messages: [{ role: 'user', content: 'ping' }],
+}
+
+function upstreamRequest(signal: AbortSignal = new AbortController().signal): UpstreamRequest {
+  return {
+    request,
+    messages: request.messages,
+    tools: undefined,
+    apiKey: 'sk-test',
+    signal,
+    route,
+    maxTokens: 64,
+  }
+}
+
+/** 把帧序列拼成 SSE 响应，结尾补 `[DONE]`。 */
+function sseResponse(frames: readonly unknown[]): Response {
+  const body = `${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')}data: [DONE]\n\n`
+  const bytes = new TextEncoder().encode(body)
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes)
+        controller.close()
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  )
+}
+
+async function collect(chunks: AsyncIterable<GatewayChunk>): Promise<GatewayChunk[]> {
+  const out: GatewayChunk[] = []
+  for await (const chunk of chunks) out.push(chunk)
+  return out
+}
+
+describe('OpenAiCompatibleUpstream', () => {
+  it('增量帧带 "usage": null 时照常下发，不误报 GATEWAY_UPSTREAM_FAILED', async () => {
+    const frames = [
+      { choices: [{ index: 0, delta: { reasoning: '想' } }], usage: null },
+      { choices: [{ index: 0, delta: { content: '你好' }, finish_reason: null }], usage: null },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: null },
+      { choices: [], usage: { prompt_tokens: 11, completion_tokens: 5 } },
+    ]
+    const calls: { url: string; body: { model: string }; authorization: string }[] = []
+    const upstream = new OpenAiCompatibleUpstream({
+      fetchImpl: async (input, init) => {
+        calls.push({
+          url: String(input),
+          body: JSON.parse(String(init?.body)) as { model: string },
+          authorization: new Headers(init?.headers).get('authorization') ?? '',
+        })
+        return sseResponse(frames)
+      },
+    })
+
+    const chunks = await collect(upstream.stream(upstreamRequest()))
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.url).toBe('https://amr.example.com/v1/chat/completions')
+    // 上游只认 Provider 登记的上游模型 ID，而不是目录别名。
+    expect(calls[0]?.body.model).toBe('deepseek-v4.1-flash')
+    expect(calls[0]?.authorization).toBe('Bearer sk-test')
+    expect(chunks).toEqual([
+      { type: 'reasoning-delta', text: '想' },
+      { type: 'text-delta', text: '你好' },
+      { type: 'usage', inputTokens: 11, outputTokens: 5 },
+      { type: 'finish', reason: 'stop', model: 'qwen2.5-32b-instruct' },
+    ])
+  })
+
+  it('上游非 2xx 映射为可重试的错误帧', async () => {
+    const upstream = new OpenAiCompatibleUpstream({
+      fetchImpl: async () => new Response('{"error":"upstream boom"}', { status: 502 }),
+    })
+
+    const chunks = await collect(upstream.stream(upstreamRequest()))
+
+    expect(chunks).toHaveLength(1)
+    expect(chunks[0]).toMatchObject({ type: 'error', code: 'GATEWAY_UPSTREAM_FAILED', retryable: true })
+  })
+})

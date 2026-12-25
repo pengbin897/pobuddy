@@ -10,7 +10,7 @@
     { id: 'workers', label: '执行端与 Worker', short: 'WK', group: '执行面', title: '执行端与 Worker 池', sub: '注册表、池容量与排队、drain 与契约闸门' },
     { id: 'capabilities', label: '能力与路由', short: 'RT', group: '执行面', title: '能力注册表与路由', sub: 'trustLevel × 放置标签，未注册能力 fail-closed' },
     { id: 'policies', label: '策略与 PEP', short: 'PL', group: '治理', title: '策略与 PEP', sub: 'DLP、工具审批、路由、出网、个人模式与版本回滚' },
-    { id: 'gateway', label: '模型网关与配额', short: 'GW', group: '治理', title: '模型网关与配额', sub: 'Provider Vault 状态、模型白名单、配额与用量对账' },
+    { id: 'gateway', label: '模型网关与配额', short: 'GW', group: '治理', title: '模型网关与配额', sub: '模型配置（含 Provider 接入）、配额、用量对账与留档分 Tab 呈现' },
     { id: 'sessions', label: '会话监管', short: 'SS', group: '治理', title: '会话监管', sub: 'managed 强审计与 local 弱投影，租约、强制停止、归档' },
     { id: 'audit', label: '审计与合规', short: 'AU', group: '证据', title: '审计与合规', sub: '强/弱证据查询、审批链还原、SIEM 导出' },
     { id: 'resources', label: '共享资源', short: 'RS', group: '证据', title: '共享资源治理', sub: '技能包/知识库/提示词资产、挂载策略与升级影响' },
@@ -25,6 +25,7 @@
     me: null,
     route: 'overview',
     cache: {},
+    gatewayTab: 'models',
     sessionFilters: {},
     auditFilters: {},
     deviceVersion: '',
@@ -1036,39 +1037,81 @@
 
   // ── 网关与配额 ──────────────────────────────────────────────────────────
 
+  var GATEWAY_TABS = [
+    { id: 'models', label: '模型配置' },
+    { id: 'quotas', label: '配额' },
+    { id: 'usage', label: '用量与对账' },
+    { id: 'settings', label: '留档与凭证' }
+  ]
+
+  function activeGatewayTab() {
+    for (var i = 0; i < GATEWAY_TABS.length; i += 1) {
+      if (GATEWAY_TABS[i].id === state.gatewayTab) return state.gatewayTab
+    }
+    return 'models'
+  }
+
+  function tabBar(items, active, action) {
+    return (
+      '<div class="tabs">' +
+      items
+        .map(function (item) {
+          return (
+            '<button type="button"' +
+            (item.id === active ? ' class="active"' : '') +
+            ' data-action="' +
+            esc(action) +
+            '" data-id="' +
+            esc(item.id) +
+            '">' +
+            esc(item.label) +
+            '</button>'
+          )
+        })
+        .join('') +
+      '</div>'
+    )
+  }
+
   function viewGateway(d) {
     var gateway = d.gateway || {}
-    var reconciliation = d.reconciliation || { rows: [] }
+    var active = activeGatewayTab()
+    var headActions =
+      active === 'models'
+        ? '<button class="btn" data-action="model-preview">按成员预览</button><button class="btn primary" data-action="create-model">新建模型配置</button>'
+        : active === 'quotas'
+          ? '<button class="btn" data-action="check-quota">配额预演</button><button class="btn primary" data-action="edit-quota">新增配额</button>'
+          : active === 'usage'
+            ? '<button class="btn" data-action="report-usage">上报网关计数</button>'
+            : '<button class="btn" data-action="edit-archive">留档设置</button>'
+
+    return (
+      pageHead('模型网关与配额', '模型字段与 Provider 接入合并为一个对象维护；配额、用量与留档分 Tab 呈现。密钥只写不读。', headActions) +
+      tabBar(GATEWAY_TABS, active, 'gateway-tab') +
+      '<div class="stack">' +
+      (active === 'models'
+        ? gatewayModelsTab(gateway)
+        : active === 'quotas'
+          ? gatewayQuotasTab(gateway)
+          : active === 'usage'
+            ? gatewayUsageTab(d)
+            : gatewaySettingsTab(gateway)) +
+      '</div>'
+    )
+  }
+
+  /** 模型配置 Tab：模型目录与 Provider 合并成一张表，一行一个可编辑对象。 */
+  function gatewayModelsTab(gateway) {
     var providers = gateway.providers || []
     var models = gateway.models || []
-    var quotas = gateway.quotas || []
-    var archive = gateway.archivePolicy || {}
     var readyCount = providers.filter(function (provider) { return provider.ready }).length
     var enabledModels = models.filter(function (model) { return model.status === 'enabled' })
-    var alerts = (reconciliation.rows || []).filter(function (row) { return row.alert })
+    var unauthorized = models.filter(function (model) {
+      return !(model.visibility && model.visibility.allMembers) && !((model.visibility && model.visibility.memberIds) || []).length
+    }).length
 
-    var providerRows = providers.map(function (provider) {
-      return {
-        cells: [
-          '<div class="cell-main">' + esc(provider.name) + '</div><div class="cell-sub mono">' + esc(provider.vendor) + '</div>',
-          '<span class="mono small" title="' + esc(provider.baseUrl) + '">' + esc(mid(provider.baseUrl || '—', 44)) + '</span>',
-          '<span class="num">' + n(provider.modelCount) + '</span>',
-          provider.status === 'enabled' ? badge('启用', 'ok') : badge('停用', 'neutral'),
-          provider.ready ? badge('就绪', 'ok') : '<span title="' + esc(provider.readyNote) + '">' + badge(provider.readyNote || '未就绪', 'warn') + '</span>',
-          provider.health === 'ok' ? badge('ok', 'ok') : provider.health === 'degraded' ? badge('异常', 'danger') : badge('未检查', 'neutral'),
-          provider.apiKeyHint ? '<span class="mono small">' + esc(provider.apiKeyHint) + '</span>' : badge('未配置', 'warn'),
-          provider.lastCheckedAt ? esc(ago(provider.lastCheckedAt)) : '—',
-          '<div class="btn-group">' +
-            '<button class="btn sm" data-action="test-provider" data-id="' + esc(provider.id) + '">测试连接</button>' +
-            '<button class="btn sm" data-action="edit-provider" data-id="' + esc(provider.id) + '">编辑</button>' +
-            '<button class="btn sm" data-action="rotate-secret" data-id="' + esc(provider.id) + '">密钥</button>' +
-            '<button class="btn sm" data-action="toggle-provider" data-id="' + esc(provider.id) + '" data-status="' + esc(provider.status) + '">' + (provider.status === 'enabled' ? '停用' : '恢复') + '</button>' +
-          '</div>'
-        ]
-      }
-    })
-
-    var modelRows = models.map(function (model) {
+    var rows = models.map(function (model) {
+      var provider = findById(providers, model.providerId)
       var visibility = model.visibility || { allMembers: false, memberIds: [] }
       var visibilityText = visibility.allMembers
         ? '全员可见'
@@ -1077,27 +1120,62 @@
           : '未授权'
       var visibilityBadge = visibility.allMembers ? badge(visibilityText, 'ok') : visibilityText === '未授权' ? badge(visibilityText, 'warn') : badge(visibilityText, 'neutral')
       var capability = [model.supportsTools ? '工具' : null, model.supportsReasoning ? '推理' : null].filter(Boolean)
+      var providerCell = provider
+        ? '<div class="cell-main">' + esc(provider.name) + '</div>' +
+          '<div class="cell-sub mono" title="' + esc(provider.baseUrl) + '">' + esc(mid(provider.baseUrl || '—', 32)) + '</div>' +
+          '<div class="cell-sub">' + (provider.apiKeyHint ? '<span class="mono small">' + esc(provider.apiKeyHint) + '</span>' : badge('未配置密钥', 'warn')) + '</div>'
+        : badge('接入缺失', 'danger')
+      var statusCell =
+        (model.status === 'enabled' ? badge('启用', 'ok') : model.status === 'deprecated' ? badge('弃用', 'warn') : badge('停用', 'neutral')) +
+        (provider ? ' ' + (provider.status === 'enabled' ? badge('接入启用', 'ok') : badge('接入停用', 'neutral')) : '')
+      var readyCell = model.ready
+        ? badge('就绪', 'ok')
+        : '<span title="' + esc(model.readyNote) + '">' + badge(model.readyNote || '未就绪', 'warn') + '</span>'
+      var healthCell = provider
+        ? (provider.health === 'ok' ? badge('ok', 'ok') : provider.health === 'degraded' ? badge('异常', 'danger') : badge('未检查', 'neutral')) +
+          '<div class="cell-sub">' + (provider.lastCheckedAt ? esc(ago(provider.lastCheckedAt)) : '—') + '</div>'
+        : '<span class="muted">—</span>'
+      var modelButtons =
+        '<button class="btn sm" data-action="edit-model" data-id="' + esc(model.id) + '">编辑</button>' +
+        '<button class="btn sm" data-action="model-visibility" data-id="' + esc(model.id) + '">可见性</button>' +
+        '<button class="btn sm" data-action="model-status" data-id="' + esc(model.id) + '">状态</button>'
+      var providerButtons = provider
+        ? '<button class="btn sm" data-action="test-provider" data-id="' + esc(provider.id) + '">测试</button>' +
+          '<button class="btn sm" data-action="rotate-secret" data-id="' + esc(provider.id) + '">密钥</button>' +
+          '<button class="btn sm" data-action="toggle-provider" data-id="' + esc(provider.id) + '" data-status="' + esc(provider.status) + '">' + (provider.status === 'enabled' ? '停用接入' : '恢复接入') + '</button>'
+        : ''
       return {
         cells: [
           '<div class="cell-main mono">' + esc(model.id) + '</div><div class="cell-sub">' + esc(model.displayName) + '</div>',
-          esc(model.providerName),
-          '<span class="num">' + n(model.contextWindow) + '</span>',
-          '<span class="num">' + n(model.maxOutputTokens) + '</span><div class="cell-sub">默认 ' + n(model.defaultMaxTokens) + '</div>',
+          '<span class="mono small">' + esc(model.modelId || model.id) + '</span>',
+          providerCell,
+          '<span class="num">' + n(model.contextWindow) + '</span><div class="cell-sub">最大 ' + n(model.maxOutputTokens) + ' · 默认 ' + n(model.defaultMaxTokens) + '</div>',
           capability.length ? '<div class="chips">' + capability.map(function (item) { return '<span class="chip">' + esc(item) + '</span>' }).join('') + '</div>' : '<span class="muted">—</span>',
           visibilityBadge,
-          model.status === 'enabled' ? badge('启用', 'ok') : model.status === 'deprecated' ? badge('弃用', 'warn') : badge('停用', 'neutral'),
-          model.ready ? badge('就绪', 'ok') : '<span title="' + esc(model.readyNote) + '">' + badge(model.readyNote || '未就绪', 'warn') + '</span>',
-          '<div class="btn-group">' +
-            '<button class="btn sm" data-action="edit-model" data-id="' + esc(model.id) + '">编辑</button>' +
-            '<button class="btn sm" data-action="model-visibility" data-id="' + esc(model.id) + '">可见性</button>' +
-            '<button class="btn sm" data-action="model-status" data-id="' + esc(model.id) + '">状态</button>' +
-          '</div>'
+          statusCell,
+          readyCell + '<div class="cell-sub">' + healthCell + '</div>',
+          '<div class="btn-group">' + modelButtons + providerButtons + '</div>'
         ]
       }
     })
 
-    var quotaRows = quotas.map(function (quota) {
-      var usage = quota.usage || {}
+    return (
+      '<div class="grid grid-2">' +
+      stat('Provider 接入', n(providers.length), '就绪 ' + n(readyCount) + ' / ' + n(providers.length)) +
+      stat('模型配置', n(models.length), '启用 ' + n(enabledModels.length) + ' · 未授权 ' + n(unauthorized)) +
+      '</div>' +
+      cardPlain('模型配置', '一行即一个对象：模型字段与 Provider 接入在同一表单编辑；接入未就绪时其模型不可用', table(['模型', 'API 模型 ID', 'Provider', '上下文 / 输出', '能力', '可见性', '状态', '就绪 / 健康', ''], rows, {
+        emptyTitle: '暂无模型配置',
+        emptyText: '新建模型配置时可直接填写 Provider 接入地址与密钥。',
+        emptyAction: '<div style="margin-top:12px"><button class="btn sm primary" data-action="create-model">新建模型配置</button></div>'
+      }), '<button class="btn sm" data-action="create-model">新建</button>')
+    )
+  }
+
+  /** 配额 Tab：只放策略本身，用量在「用量与对账」Tab。 */
+  function gatewayQuotasTab(gateway) {
+    var quotas = gateway.quotas || []
+    var rows = quotas.map(function (quota) {
       return {
         cells: [
           badge(quota.scope, 'neutral') + ' <span class="mono">' + esc(quota.subject) + '</span>' + (quota.orphan ? ' ' + badge(quota.orphanNote || '孤儿配额', 'warn') : ''),
@@ -1105,8 +1183,34 @@
           '<span class="num">' + n(quota.tokensPerDay) + '</span>',
           '<span class="num">' + n(quota.concurrency) + ' / ' + n(quota.requestsPerSecond) + ' rps</span>',
           quota.onExceed === 'reject-429' ? badge('429 拒绝', 'danger') : badge('排队', 'warn'),
-          '<div style="min-width:110px">' + bar(usage.utilization, 1, usage.utilization > 0.8 ? 'danger' : '') + '<div class="cell-sub">' + pct(usage.utilization) + ' / 日</div></div>',
           '<button class="btn sm" data-action="edit-quota" data-id="' + esc(quota.id) + '">编辑</button>'
+        ]
+      }
+    })
+
+    return cardPlain('配额策略', 'org / member / session / model 维度；未配置时默认放行，超限返回 429，不伪装上下文溢出', table(['范围', 'Tokens/分', 'Tokens/日', '并发 / 速率', '超限行为', ''], rows, {
+      emptyTitle: '暂无配额策略',
+      emptyText: '未配置配额时默认放行。',
+      emptyAction: '<div style="margin-top:12px"><button class="btn sm primary" data-action="edit-quota">新增配额</button></div>'
+    }), '<button class="btn sm" data-action="edit-quota">新增</button>')
+  }
+
+  /** 用量 Tab：配额窗口用量与运行时/网关对账。 */
+  function gatewayUsageTab(d) {
+    var gateway = d.gateway || {}
+    var quotas = gateway.quotas || []
+    var reconciliation = d.reconciliation || { rows: [] }
+    var alerts = (reconciliation.rows || []).filter(function (row) { return row.alert })
+
+    var usageRows = quotas.map(function (quota) {
+      var usage = quota.usage || {}
+      return {
+        cells: [
+          badge(quota.scope, 'neutral') + ' <span class="mono">' + esc(quota.subject) + '</span>',
+          '<span class="num">' + n(usage.tokensToday) + '</span><div class="cell-sub">日上限 ' + n(quota.tokensPerDay) + '</div>',
+          '<span class="num">' + n(usage.tokensInWindow) + '</span><div class="cell-sub">分上限 ' + n(quota.tokensPerMinute) + '</div>',
+          '<span class="num">' + n(usage.requests) + '</span>',
+          '<div style="min-width:110px">' + bar(usage.utilization, 1, usage.utilization > 0.8 ? 'danger' : '') + '<div class="cell-sub">' + pct(usage.utilization) + ' / 日</div></div>'
         ]
       }
     })
@@ -1125,37 +1229,26 @@
     })
 
     return (
-      pageHead('模型网关与配额', '管理员接入 Provider、登记模型并授权；成员只能从已授权模型中选择。密钥只写不读。', '<button class="btn" data-action="check-quota">配额预演</button><button class="btn primary" data-action="create-provider">新建 Provider</button>') +
-      '<div class="grid grid-4" style="margin-bottom:14px">' +
-      stat('Provider', n(providers.length), '就绪 ' + n(readyCount) + ' / ' + n(providers.length)) +
-      stat('模型目录', n(models.length), '启用 ' + n(enabledModels.length) + ' · 未授权 ' + n(models.filter(function (model) { return !(model.visibility && model.visibility.allMembers) && !((model.visibility && model.visibility.memberIds) || []).length }).length)) +
-      stat('配额策略', n(quotas.length), '会话 > 成员 > 模型 > 组织') +
+      '<div class="grid grid-2">' +
       stat('对账告警', n(alerts.length), '网关计数 vs 运行时上报', alerts.length > 0 ? 'warn' : '') +
+      stat('配额窗口', n(quotas.length), '按日 / 按分滚动，不持久化') +
       '</div>' +
-      '<div class="stack">' +
-      cardPlain('Provider', '接入地址、密钥与连接状态；未就绪的 Provider 其模型不可用', table(['名称', '接入地址', '模型', '状态', '就绪', '健康', '密钥', '最近检查', ''], providerRows, {
-        emptyTitle: '暂无 Provider',
-        emptyText: '先新建 Provider，再登记模型。',
-        emptyAction: '<div style="margin-top:12px"><button class="btn sm primary" data-action="create-provider">新建 Provider</button></div>'
-      }), '<button class="btn sm" data-action="create-provider">新建</button>') +
-      cardPlain('模型目录', '模型 ID 全局唯一；上下文与输出上限由目录决定', table(['模型', 'Provider', '上下文', '最大输出', '能力', '可见性', '状态', '就绪', ''], modelRows, {
-        emptyTitle: '暂无模型',
-        emptyText: '登记模型后才能授权与使用。',
-        emptyAction: '<div style="margin-top:12px"><button class="btn sm primary" data-action="create-model">新建模型</button></div>'
-      }), '<button class="btn sm" data-action="create-model">新建</button><button class="btn sm" data-action="model-preview">按成员预览</button>') +
-      '<div class="grid grid-main">' +
-      '<div class="stack">' +
-      cardPlain('配额策略', 'org / member / session / model 维度；超限 429', table(['范围', 'Tokens/分', 'Tokens/日', '并发 / 速率', '超限行为', '用量', ''], quotaRows, {
-        emptyTitle: '暂无配额策略',
-        emptyText: '未配置配额时默认放行。',
-        emptyAction: '<div style="margin-top:12px"><button class="btn sm primary" data-action="edit-quota">新增配额</button></div>'
-      }), '<button class="btn sm" data-action="edit-quota">新增</button>') +
+      cardPlain('配额用量', '只读投影：完成一次 turn 后累计，不在此扣减', table(['范围', '今日 Tokens', '窗口 Tokens', '请求', '利用率'], usageRows, {
+        emptyTitle: '暂无用量',
+        emptyText: '配置配额并完成一次 turn 后出现累计用量。'
+      })) +
       cardPlain('用量对账', '差异超阈值告警，不静默吞掉', table(['模型', 'Runtime', 'Gateway', '差值', '判定', '上报时间'], reconRows, {
         emptyTitle: '暂无对账数据',
         emptyText: '网关计数通过「上报网关计数」写入；差异超过阈值会告警。'
-      }), '<button class="btn sm" data-action="report-usage">上报网关计数</button>') +
-      '</div>' +
-      '<div class="stack">' +
+      }), '<button class="btn sm" data-action="report-usage">上报网关计数</button>')
+    )
+  }
+
+  /** 留档与凭证 Tab：与模型清单无关的治理设置。 */
+  function gatewaySettingsTab(gateway) {
+    var archive = gateway.archivePolicy || {}
+    return (
+      '<div class="grid grid-main">' +
       card('内容留档', '仅元数据 / 内容留档；加密位置', kv([
         ['模式', archive.mode === 'content' ? badge('内容留档', 'warn') : badge('仅元数据', 'ok')],
         ['存储', '<span class="mono small">' + esc(archive.storage) + '</span>'],
@@ -1166,7 +1259,7 @@
         ['网关地址', '<span class="mono small">' + esc(gateway.gatewayUrl || '未配置') + '</span>'],
         ['展示规则', '<span class="small">只显示末 4 位</span>']
       ]) + '<div class="banner weak" style="margin-top:10px">管理台不读取、不回显密钥明文；轮换后旧密钥立即失效。</div>') +
-      '</div></div></div>'
+      '</div>'
     )
   }
 
@@ -1673,26 +1766,34 @@
     return handle
   }
 
+  /** 条件字段：值不匹配时整组隐藏，也不参与提交值收集。 */
+  function whenAttr(field) {
+    return field.when ? ' data-when="' + esc(field.when.field) + '=' + esc(field.when.equals) + '"' : ''
+  }
+
   function fieldHtml(field) {
     var id = 'f-' + field.name
     var value = field.value === undefined || field.value === null ? '' : String(field.value)
     var label = '<label for="' + id + '">' + esc(field.label || field.name) + '</label>'
     var help = field.help ? '<div class="help">' + esc(field.help) + '</div>' : ''
+    if (field.type === 'section') {
+      return '<div class="field section span-2"><span>' + esc(field.label) + '</span>' + help + '</div>'
+    }
     if (field.type === 'textarea' || field.type === 'json') {
-      return '<div class="field ' + (field.span ? 'span-2' : '') + '">' + label + '<textarea id="' + id + '" name="' + esc(field.name) + '" rows="' + (field.rows || 4) + '" placeholder="' + esc(field.placeholder || '') + '">' + esc(value) + '</textarea>' + help + '</div>'
+      return '<div class="field ' + (field.span ? 'span-2' : '') + '"' + whenAttr(field) + '>' + label + '<textarea id="' + id + '" name="' + esc(field.name) + '" rows="' + (field.rows || 4) + '" placeholder="' + esc(field.placeholder || '') + '">' + esc(value) + '</textarea>' + help + '</div>'
     }
     if (field.type === 'select') {
-      return '<div class="field ' + (field.span ? 'span-2' : '') + '">' + label + '<select id="' + id + '" name="' + esc(field.name) + '">' + (field.options || []).map(function (option) {
+      return '<div class="field ' + (field.span ? 'span-2' : '') + '"' + whenAttr(field) + '>' + label + '<select id="' + id + '" name="' + esc(field.name) + '"' + (field.disabled ? ' disabled' : '') + '>' + (field.options || []).map(function (option) {
         var optionValue = typeof option === 'string' ? option : option.value
         var optionLabel = typeof option === 'string' ? option : option.label
         return '<option value="' + esc(optionValue) + '"' + (String(optionValue) === value ? ' selected' : '') + '>' + esc(optionLabel) + '</option>'
       }).join('') + '</select>' + help + '</div>'
     }
     if (field.type === 'checkbox') {
-      return '<label class="check ' + (field.span ? 'span-2' : '') + '"><input type="checkbox" name="' + esc(field.name) + '"' + (field.value ? ' checked' : '') + '/><span>' + esc(field.label) + '</span></label>'
+      return '<label class="check ' + (field.span ? 'span-2' : '') + '"' + whenAttr(field) + '><input type="checkbox" name="' + esc(field.name) + '"' + (field.value ? ' checked' : '') + '/><span>' + esc(field.label) + '</span></label>'
     }
     if (field.type === 'checks') {
-      return '<div class="field span-2"><label>' + esc(field.label) + '</label><div class="check-grid">' + (field.options || []).map(function (option) {
+      return '<div class="field span-2"' + whenAttr(field) + '><label>' + esc(field.label) + '</label><div class="check-grid">' + (field.options || []).map(function (option) {
         var optionValue = typeof option === 'string' ? option : option.value
         var optionLabel = typeof option === 'string' ? option : option.label
         var checked = Array.isArray(field.value) && field.value.indexOf(optionValue) !== -1
@@ -1700,7 +1801,7 @@
       }).join('') + '</div>' + help + '</div>'
     }
     var type = field.type === 'number' ? 'number' : field.type === 'password' ? 'password' : field.type === 'email' ? 'email' : 'text'
-    return '<div class="field ' + (field.span ? 'span-2' : '') + '">' + label + '<input id="' + id + '" name="' + esc(field.name) + '" type="' + type + '" value="' + esc(value) + '" placeholder="' + esc(field.placeholder || '') + '"' + (field.min !== undefined ? ' min="' + field.min + '"' : '') + (field.max !== undefined ? ' max="' + field.max + '"' : '') + (field.step !== undefined ? ' step="' + field.step + '"' : '') + ' />' + help + '</div>'
+    return '<div class="field ' + (field.span ? 'span-2' : '') + '"' + whenAttr(field) + '>' + label + '<input id="' + id + '" name="' + esc(field.name) + '" type="' + type + '" value="' + esc(value) + '" placeholder="' + esc(field.placeholder || '') + '"' + (field.min !== undefined ? ' min="' + field.min + '"' : '') + (field.max !== undefined ? ' max="' + field.max + '"' : '') + (field.step !== undefined ? ' step="' + field.step + '"' : '') + (field.disabled ? ' disabled' : '') + ' />' + help + '</div>'
   }
 
   function openForm(spec) {
@@ -1720,6 +1821,19 @@
         handle.close()
         resolve(null)
       })
+      var conditionalNodes = Array.prototype.slice.call(form.querySelectorAll('[data-when]'))
+      var syncConditional = function () {
+        conditionalNodes.forEach(function (node) {
+          var parts = String(node.getAttribute('data-when')).split('=')
+          var source = form.querySelector('[name="' + parts[0] + '"]')
+          var visible = !source || String(source.value) === parts[1]
+          node.style.display = visible ? '' : 'none'
+        })
+      }
+      if (conditionalNodes.length > 0) {
+        form.addEventListener('change', syncConditional)
+        syncConditional()
+      }
       form.addEventListener('submit', function (event) {
         event.preventDefault()
         var values = {}
@@ -1735,6 +1849,8 @@
             }
             var input = form.querySelector('[name="' + field.name + '"]')
             if (!input) return
+            var conditional = input.closest ? input.closest('[data-when]') : null
+            if (conditional && conditional.style.display === 'none') return
             if (field.type === 'checkbox') {
               values[field.name] = input.checked
               return
@@ -2325,7 +2441,7 @@
     ]), 'lg')
   }
 
-  // 网关：Provider 与模型目录（管理端 §6）
+  // 网关：模型配置（模型目录 + Provider 合并编辑）与管理端 §6
   function gatewayData() {
     return state.cache[state.route] || {}
   }
@@ -2338,49 +2454,167 @@
     return (gatewayData().gateway && gatewayData().gateway.models) || []
   }
 
+  function providerById(providerId) {
+    return findById(providerList(), providerId)
+  }
+
   function memberOptions() {
     var members = (gatewayData().gateway && gatewayData().gateway.members) || []
     return members.map(function (member) { return { value: member.id, label: member.name + ' · ' + member.id } })
   }
 
-  function providerFormFields(provider) {
-    return [
-      { name: 'name', label: '名称', required: true, value: provider ? provider.name : '' },
-      { name: 'baseUrl', label: '接入地址', required: true, value: provider ? provider.baseUrl : 'https://api.deepseek.com/v1', span: true, help: '只填到版本前缀；仅 https，回环地址可用 http' },
-      { name: 'timeoutMs', label: '超时（毫秒）', type: 'number', value: provider ? provider.timeoutMs : 120000, min: 30000, max: 600000 },
-      { name: 'maxRetries', label: '重试次数', type: 'number', value: provider ? provider.maxRetries : 1, min: 0, max: 3 }
-    ]
-  }
-
-  ACTIONS['create-provider'] = async function () {
-    var values = await openForm({
-      title: '新建 Provider',
-      description: '保存后无需重启即可被网关使用；密钥只写不读。',
-      two: true,
-      fields: providerFormFields(null).concat([
-        { name: 'apiKey', label: 'API Key（可稍后补录）', type: 'password', span: true, help: '保存后只显示末 4 位' }
-      ])
-    })
-    if (!values) return
-    var body = { name: values.name, baseUrl: values.baseUrl, timeoutMs: values.timeoutMs, maxRetries: values.maxRetries }
-    if (values.apiKey) body.apiKey = values.apiKey
-    await api('/providers', { method: 'POST', body: body })
-    toast('Provider 已创建')
+  ACTIONS['gateway-tab'] = function (element) {
+    state.gatewayTab = element.dataset.id
+    var data = state.cache[state.route]
+    var content = $('#content')
+    if (data && content && state.route === 'gateway') {
+      content.innerHTML = viewFor('gateway', data)
+      return
+    }
     return renderRoute()
   }
 
-  ACTIONS['edit-provider'] = async function (element) {
-    var provider = findById(providerList(), element.dataset.id)
-    if (!provider) return
+  /**
+   * 模型配置 = 模型目录条目 + 其 Provider 接入，一个表单维护。
+   * 创建时可选已有 Provider 或就地新建；编辑时直接改所属 Provider 的名称、地址与密钥。
+   */
+  function modelFormFields(model) {
+    var provider = model ? providerById(model.providerId) : null
+    var providers = providerList()
+    var options = providers
+      .filter(function (item) { return item.status === 'enabled' })
+      .map(function (item) {
+        return { value: item.id, label: item.name + ' · ' + mid(item.baseUrl || '未录入地址', 32) }
+      })
+    if (!model) options.push({ value: '__new__', label: '新建 Provider…' })
+
+    var fields = [
+      { type: 'section', label: '模型' },
+      { name: 'id', label: '目录 ID（会话与审计以此为准，创建后不可改）', required: !model, disabled: !!model, value: model ? model.id : '', help: '字母、数字与 ._:-，全局唯一' },
+      { name: 'modelId', label: '模型 ID（调用 LLM API 时作为 model 传参）', required: true, value: model ? model.modelId || model.id : '', help: '由 Provider 侧定义，例如 deepseek-chat' },
+      { name: 'displayName', label: '展示名', value: model ? model.displayName : '', placeholder: '例如 DeepSeek Chat' },
+      { name: 'contextWindow', label: '上下文窗口（tokens）', type: 'number', required: true, value: model ? model.contextWindow : 65536, min: 1024, max: 10000000 },
+      { name: 'maxOutputTokens', label: '最大输出（tokens）', type: 'number', required: true, value: model ? model.maxOutputTokens : 8192, min: 1 },
+      { name: 'defaultMaxTokens', label: '默认输出（tokens）', type: 'number', value: model ? model.defaultMaxTokens : 4096, min: 1 },
+      { name: 'supportsTools', label: '支持工具调用', type: 'checkbox', value: model ? model.supportsTools : true },
+      { name: 'supportsReasoning', label: '支持推理', type: 'checkbox', value: model ? model.supportsReasoning : false },
+      { type: 'section', label: 'Provider 接入' }
+    ]
+
+    if (model) {
+      fields.push(
+        { name: 'providerName', label: 'Provider 名称', required: !!provider, value: provider ? provider.name : '', disabled: !provider },
+        { name: 'baseUrl', label: '接入地址', required: !!provider, value: provider ? provider.baseUrl : '', placeholder: 'https://api.deepseek.com/v1', help: '只填到版本前缀；仅 https，回环地址可用 http' },
+        { name: 'apiKey', label: 'API Key（留空保持不变）', type: 'password', value: '', span: true, placeholder: provider && provider.apiKeyHint ? provider.apiKeyHint : '未配置，留空则不改', help: '只写不读；保存后仅显示末 4 位' },
+        { name: 'timeoutMs', label: '超时（毫秒）', type: 'number', value: provider ? provider.timeoutMs : 120000, min: 30000, max: 600000 },
+        { name: 'maxRetries', label: '重试次数', type: 'number', value: provider ? provider.maxRetries : 1, min: 0, max: 3 }
+      )
+      return fields
+    }
+
+    fields.push(
+      { name: 'providerId', label: '接入 Provider', type: 'select', options: options, value: options.length > 1 ? options[0].value : '__new__', span: true, help: '选择已有接入直接复用；选「新建 Provider」后填写下面的接入信息' },
+      { name: 'providerName', label: 'Provider 名称', required: true, value: '', when: { field: 'providerId', equals: '__new__' } },
+      { name: 'baseUrl', label: '接入地址', required: true, value: 'https://api.deepseek.com/v1', when: { field: 'providerId', equals: '__new__' }, help: '仅 https，回环地址可用 http' },
+      { name: 'apiKey', label: 'API Key', type: 'password', value: '', span: true, when: { field: 'providerId', equals: '__new__' }, help: '只写不读；可稍后补录' },
+      { name: 'timeoutMs', label: '超时（毫秒）', type: 'number', value: 120000, min: 30000, max: 600000, when: { field: 'providerId', equals: '__new__' } },
+      { name: 'maxRetries', label: '重试次数', type: 'number', value: 1, min: 0, max: 3, when: { field: 'providerId', equals: '__new__' } }
+    )
+    return fields
+  }
+
+  ACTIONS['create-model'] = async function () {
     var values = await openForm({
-      title: '编辑 Provider ' + provider.name,
-      description: '修改接入地址后，新请求立即生效；进行中的请求按原地址完成。',
+      title: '新建模型配置',
+      description: '模型字段与 Provider 接入一起保存；新建模型默认不授权任何成员。',
       two: true,
-      fields: providerFormFields(provider)
+      size: 'lg',
+      fields: modelFormFields(null)
     })
     if (!values) return
-    await api('/providers/' + encodeURIComponent(provider.id), { method: 'PATCH', body: values })
-    toast('Provider 已更新')
+    var providerId = values.providerId
+    var maxOutputTokens = Math.min(values.maxOutputTokens, values.contextWindow)
+    var defaultMaxTokens = values.defaultMaxTokens
+    if (defaultMaxTokens === undefined || defaultMaxTokens > maxOutputTokens) defaultMaxTokens = maxOutputTokens
+    if (providerId === '__new__') {
+      var providerBody = {
+        name: String(values.providerName || '').trim(),
+        baseUrl: String(values.baseUrl || '').trim(),
+        timeoutMs: values.timeoutMs,
+        maxRetries: values.maxRetries
+      }
+      if (values.apiKey) providerBody.apiKey = values.apiKey
+      var created = await api('/providers', { method: 'POST', body: providerBody })
+      providerId = created.id
+    }
+    await api('/models', {
+      method: 'POST',
+      body: {
+        id: String(values.id || '').trim(),
+        modelId: String(values.modelId || '').trim(),
+        providerId: providerId,
+        displayName: String(values.displayName || '').trim(),
+        contextWindow: values.contextWindow,
+        maxOutputTokens: maxOutputTokens,
+        defaultMaxTokens: defaultMaxTokens,
+        supportsTools: values.supportsTools,
+        supportsReasoning: values.supportsReasoning
+      }
+    })
+    state.gatewayTab = 'models'
+    toast('模型配置已创建（默认未授权）')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-model'] = async function (element) {
+    var model = findById(modelList(), element.dataset.id)
+    if (!model) return
+    var provider = providerById(model.providerId)
+    var values = await openForm({
+      title: '编辑模型配置 ' + model.id,
+      description: '模型字段与 Provider 接入一起保存；接入被多个模型共用时，地址与密钥改动会一并生效。密钥留空表示不修改。',
+      two: true,
+      size: 'lg',
+      fields: modelFormFields(model)
+    })
+    if (!values) return
+    var maxOutputTokens = Math.min(values.maxOutputTokens, values.contextWindow)
+    var defaultMaxTokens = values.defaultMaxTokens
+    if (defaultMaxTokens === undefined || defaultMaxTokens > maxOutputTokens) defaultMaxTokens = maxOutputTokens
+    if (provider) {
+      var providerChanged =
+        String(values.providerName || '').trim() !== provider.name ||
+        String(values.baseUrl || '').trim() !== provider.baseUrl ||
+        values.timeoutMs !== provider.timeoutMs ||
+        values.maxRetries !== provider.maxRetries
+      if (providerChanged) {
+        await api('/providers/' + encodeURIComponent(provider.id), {
+          method: 'PATCH',
+          body: {
+            name: String(values.providerName || '').trim(),
+            baseUrl: String(values.baseUrl || '').trim(),
+            timeoutMs: values.timeoutMs,
+            maxRetries: values.maxRetries
+          }
+        })
+      }
+      if (values.apiKey && String(values.apiKey).trim().length > 0) {
+        await api('/providers/' + encodeURIComponent(provider.id) + '/secret', { method: 'PUT', body: { apiKey: values.apiKey } })
+      }
+    }
+    await api('/models/' + encodeURIComponent(model.id), {
+      method: 'PATCH',
+      body: {
+        modelId: String(values.modelId || '').trim(),
+        displayName: String(values.displayName || '').trim(),
+        contextWindow: values.contextWindow,
+        maxOutputTokens: maxOutputTokens,
+        defaultMaxTokens: defaultMaxTokens,
+        supportsTools: values.supportsTools,
+        supportsReasoning: values.supportsReasoning
+      }
+    })
+    toast('模型配置已更新')
     return renderRoute()
   }
 
@@ -2430,7 +2664,7 @@
     if (disabling) {
       var ok = await confirmDialog({
         title: '停用 Provider ' + provider.name,
-        message: '停用后其模型立即不可用于新建会话，已有会话下一次提交会被拒绝。',
+        message: '停用后其下所有模型立即不可用于新建会话，已有会话下一次提交会被拒绝。',
         warning: '不删除任何配置；恢复后模型按原可见性继续生效。',
         danger: true,
         confirmLabel: '停用'
@@ -2443,53 +2677,6 @@
     } else {
       toast(disabling ? 'Provider 已停用' : 'Provider 已恢复')
     }
-    return renderRoute()
-  }
-
-  function modelFormFields(model) {
-    var providers = providerList().filter(function (provider) { return provider.status === 'enabled' })
-    var options = providers.map(function (provider) { return { value: provider.id, label: provider.name } })
-    return [
-      { name: 'id', label: '模型 ID（全局唯一，创建后不可改）', required: !model, value: model ? model.id : '', span: true },
-      { name: 'displayName', label: '展示名', value: model ? model.displayName : '' },
-      { name: 'providerId', label: '所属 Provider', type: 'select', options: options, value: model ? model.providerId : (options[0] && options[0].value) },
-      { name: 'contextWindow', label: '上下文窗口（tokens）', type: 'number', required: true, value: model ? model.contextWindow : 65536, min: 1024, max: 10000000 },
-      { name: 'maxOutputTokens', label: '最大输出（tokens）', type: 'number', required: true, value: model ? model.maxOutputTokens : 8192, min: 1 },
-      { name: 'defaultMaxTokens', label: '默认输出（tokens）', type: 'number', value: model ? model.defaultMaxTokens : 4096, min: 1 },
-      { name: 'supportsTools', label: '支持工具调用', type: 'checkbox', value: model ? model.supportsTools : true },
-      { name: 'supportsReasoning', label: '支持推理', type: 'checkbox', value: model ? model.supportsReasoning : false }
-    ]
-  }
-
-  ACTIONS['create-model'] = async function () {
-    if (providerList().filter(function (provider) { return provider.status === 'enabled' }).length === 0) {
-      toast('先创建并启用一个 Provider', 'err')
-      return
-    }
-    var values = await openForm({
-      title: '新建模型',
-      description: '新建模型默认不授权任何成员，保存后再设置可见性。',
-      two: true,
-      fields: modelFormFields(null)
-    })
-    if (!values) return
-    await api('/models', { method: 'POST', body: values })
-    toast('模型已创建（默认未授权）')
-    return renderRoute()
-  }
-
-  ACTIONS['edit-model'] = async function (element) {
-    var model = findById(modelList(), element.dataset.id)
-    if (!model) return
-    var values = await openForm({
-      title: '编辑模型 ' + model.id,
-      description: '修改上下文或输出上限后，新请求立即按新值判断，历史会话不受影响。',
-      two: true,
-      fields: modelFormFields(model).filter(function (field) { return field.name !== 'id' })
-    })
-    if (!values) return
-    await api('/models/' + encodeURIComponent(model.id), { method: 'PATCH', body: values })
-    toast('模型已更新')
     return renderRoute()
   }
 

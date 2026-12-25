@@ -55,8 +55,10 @@ export class OpenAiCompatibleUpstream implements Upstream {
       return
     }
     const providerName = request.route?.providerName ?? this.provider
+    // 目录模型 ID 只是网关对外的别名；上游只认 Provider 侧登记的模型 ID。
+    const upstreamModel = request.route?.upstreamModel ?? request.route?.modelId ?? request.request.model
     const body: Record<string, unknown> = {
-      model: request.request.model,
+      model: upstreamModel,
       messages: request.messages.map((message) => ({
         role: message.role,
         content: message.content,
@@ -109,11 +111,14 @@ export class OpenAiCompatibleUpstream implements Upstream {
     try {
       for await (const event of parseSse(response.body)) {
         const choice = event['choices']?.[0]
-        if (event['usage'] !== undefined) {
+        // 增量帧普遍带 "usage": null（只有末帧才填值），null 不等于未提供。
+        const usage = event['usage']
+        if (usage !== null && usage !== undefined && typeof usage === 'object') {
+          const record = usage as Record<string, unknown>
           yield {
             type: 'usage',
-            inputTokens: Number(event['usage']['prompt_tokens'] ?? 0),
-            outputTokens: Number(event['usage']['completion_tokens'] ?? 0),
+            inputTokens: Number(record['prompt_tokens'] ?? 0),
+            outputTokens: Number(record['completion_tokens'] ?? 0),
           }
         }
         if (choice === undefined) continue

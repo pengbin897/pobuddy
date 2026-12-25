@@ -278,10 +278,13 @@ export interface ModelVisibility {
  * 模型目录条目（管理端 §6.5）。
  *
  * `id` 是会话里记录的模型标识，必须全局唯一且创建后不可改；
+ * `modelId` 是真正传给 LLM API 的 `model` 参数（同一上游模型可有多个目录条目）。
  * 上下文窗口与输出上限由这里决定，网关据此做超限判断与 `max_tokens` 截断。
  */
 export interface ModelEntry {
   readonly id: string
+  /** 上游模型 ID：调用 LLM API 时作为 `model` 传参（如 `deepseek-chat`）。 */
+  readonly modelId: string
   readonly providerId: string
   readonly displayName: string
   readonly contextWindow: number
@@ -345,7 +348,10 @@ export interface MemberModelView {
 
 /** 网关配置快照（控制面 → 网关的内部契约，含解密后的密钥，只在同机内网传输）。 */
 export interface GatewayConfigModel {
+  /** 目录模型 ID：会话提交时由端侧传入。 */
   readonly modelId: string
+  /** 上游模型 ID：网关调用 LLM API 时透传为 `model`。 */
+  readonly upstreamModel: string
   readonly displayName: string
   readonly providerId: string
   readonly providerName: string
