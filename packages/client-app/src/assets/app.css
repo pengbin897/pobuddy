@@ -1649,6 +1649,26 @@ select {
   margin-left: -6px;
 }
 
+.msg-user-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: -6px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.msg-user:hover .msg-user-actions,
+.msg-user:focus-within .msg-user-actions {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .msg-user-actions {
+    opacity: 1;
+  }
+}
+
 .msg-action {
   display: inline-flex;
   align-items: center;
@@ -1663,6 +1683,64 @@ select {
 .msg-action:hover {
   background: var(--slate-100);
   color: var(--slate-600);
+}
+
+.thinking-bubble {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 14px;
+  border: 1px solid var(--slate-150);
+  border-radius: 14px;
+  background: var(--slate-50);
+  color: var(--slate-500);
+  font-size: var(--text-sm);
+  animation: fade 0.2s ease;
+}
+
+.thinking-dots {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.thinking-dots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--slate-400);
+  animation: thinking-dot 1.2s ease-in-out infinite;
+}
+
+.thinking-dots span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.thinking-dots span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes thinking-dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thinking-bubble {
+    animation: none;
+  }
+  .thinking-dots span {
+    animation: none;
+    opacity: 0.6;
+  }
 }
 
 .steps {
@@ -1754,6 +1832,8 @@ select {
   align-self: center;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
   gap: 6px;
   max-width: 100%;
   padding: 6px 12px;
@@ -1773,6 +1853,26 @@ select {
 .notice-code {
   color: var(--slate-400);
   font-size: var(--text-2xs);
+}
+
+.notice-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+  padding: 2px 9px;
+  border: 1px solid var(--slate-200);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--slate-600);
+  font-size: var(--text-2xs);
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.notice-action:hover {
+  border-color: var(--slate-300);
+  background: var(--slate-50);
+  color: var(--slate-800);
 }
 
 .thread-divider {

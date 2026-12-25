@@ -19,6 +19,7 @@
 | T6 | 执行面与治理执行链路未实现 | —— | 设计 §5 阶段 2/3 | 范围外 |
 | T8 | 网关只强制组织/模型配额与速率，成员/会话维度与短期票据未接入 | P1 | 管理端详细设计 §6.8、§6.11 | open |
 | T9 | 端侧 P1 剩余能力未交付（OIDC/设备准入、附件产物、本机执行端、会话内审批） | P1 | 端侧设计 §0.6、§1.4–§1.7、§2.12、第 4/5 章 | open |
+| T10 | 端侧 `/app` 开关与客户端边界未分离（WebUI 与 Electron 共用入口、无认证暴露面） | P1 | 端侧设计 §1.4–§1.6、部署安全 | open |
 
 ---
 
@@ -167,7 +168,7 @@ attach 首屏已是「游标 + 尾部窗口 + 超窗 resync」，禁止全量重
 - 设计 §0.6 的阶段一验收要求「至少 3 名成员同时在线、以 Electron 形态为准」，当前只有单机 WebUI 形态的自动化覆盖。
 
 **影响**
-- 只能本机/受信内网用测试账号试用；一旦 `POBUDDY_APP_UI_ENABLED=1` 被误开到可路由地址，任何人可冒充任意成员（含 viewer 只读边界之外的读取）。
+- 只能本机/受信内网用测试账号试用；一旦 `POBUDDY_APP_UI_ENABLED=1` 被误开到可路由地址，任何人可冒充任意成员（含 viewer 只读边界之外的读取）；入口粒度与暴露面收口见 T10。
 - 含工具调用的 turn 只显示「已请求 · 本版本未执行工具」，无法审批或在本机执行；工作台不满足设计 P1「查看产物」一条。
 - 端侧 P1 不能按设计 §0.6 宣称完成，生产构建默认也不暴露 `/app`。
 
@@ -188,6 +189,32 @@ attach 首屏已是「游标 + 尾部窗口 + 超窗 resync」，禁止全量重
 
 **关联位置**
 `apps/control-plane/src/client-http.ts`、`packages/client-app/src/assets/js/views/`、`apps/desktop/src/`、`design/端侧APP详细设计.md` §0.6、§1.4–§1.7、§2.12、第 4/5 章
+
+---
+
+## T10 端侧 `/app` 开关与客户端边界未分离（安全隐患处置）
+
+**现状**
+`POBUDDY_APP_UI_ENABLED` 是端侧形态的唯一开关，同时挂载 `/app` 静态页与 `/app/api`（`apps/control-plane/src/server.ts:186-230`、`packages/client-app/src/server.ts:86`）；Electron 壳没有本地页面，只 `loadURL` 同一地址（`apps/desktop/src/host.js:3`、`apps/desktop/src/main.js:48`），没有独立的端侧入口或凭据。开关关闭时 app 与 WebUI 一起不可用（`/app` 落到控制面 API 返回 `unknown route` 400）；开启后浏览器从同一发布端口也能访问，身份仍由可伪造的 `x-pobuddy-user` 头决定（T9）。Compose 的端口短语法把 `8787` 发布到宿主机全部网卡（`docker-compose.yml:60-61`），且 `POBUDDY_HOST` 在容器内固定为 `0.0.0.0`。
+
+**影响**
+- 无法按客户端形态放行：要让端侧 app 可用，就必须同时向可路由地址开放浏览器 WebUI；反之关闭开关会把 app 一起关掉。
+- 目前只能靠部署约定兜底（回环绑定、内网、防火墙/反代），代码层没有任何约束；端口一旦发布到公网，等于匿名暴露端侧读取面（可跨成员读取）。
+- README 曾把该开关描述为「WebUI 入口开关」，容易让人误以为端侧 app 有独立通路；描述已修正，但入口分离尚未实现。
+
+**收敛动作**
+1. 入口分离：给端侧增加独立开关与路径前缀（或独立监听端口），浏览器 `/app` 与端侧入口互不影响；Electron 壳改为加载端侧入口。
+2. 与 T9 合并落地 OIDC + 设备准入：准入状态参与端侧入口与 `/app/api` 门禁，按设备证书/会话凭据判定身份，不再信任请求头。
+3. 部署默认收紧：Compose 端口默认绑定 `127.0.0.1`（需要外部访问时显式改绑），`.env.example` 与启动日志提示暴露面。
+4. 文档与告警：开启端侧开关时打印「端侧入口无认证，仅限受信网络」；README 保持「总开关」口径。
+
+**完成判据**
+- e2e：新增的端侧入口开关开启、`POBUDDY_APP_UI_ENABLED=0` 时 Electron 入口可用且浏览器 `/app` 返回 403/404；反向组合同样断言，证明两个入口互不牵连。
+- 未携带设备凭据访问端侧入口与 `/app/api` 返回 401（与 T9 的 OIDC/准入判据共用）。
+- `docker compose config` 断言默认端口绑定为 `127.0.0.1`；`pnpm verify:m1` 增加入口分离用例并通过。
+
+**关联位置**
+`docker-compose.yml`、`.env.example`、`apps/control-plane/src/server.ts`、`packages/client-app/src/server.ts`、`apps/desktop/src/host.js`、README「端侧形态」
 
 ---
 

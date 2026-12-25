@@ -2,7 +2,7 @@ import { AttachClient } from '../core/attach.js'
 import { LAST_SESSION_KEY, writeStored } from '../core/config.js'
 import { describeError, isAuthError, isModelError } from '../core/errors.js'
 import { formatTime, formatTokens, relativeTime } from '../core/format.js'
-import { applyCommitEvent, buildItems, toolStatus } from '../core/projection.js'
+import { applyCommitEvent, buildItems, endsTurn, thinkingLabel, toolStatus } from '../core/projection.js'
 import { createComposer } from '../ui/composer.js'
 import { button, el, spinner, statusDot } from '../ui/dom.js'
 import { brandMark, icon } from '../ui/icons.js'
@@ -127,6 +127,8 @@ export function createSessionDetailView(ctx, sessionId) {
       state.headSeq = Number(page.headSeq ?? summary.headSeq ?? 0)
       state.cursor = state.headSeq
       state.hasMore = page.hasMore === true
+      state.turnRunning =
+        summary.status === 'running' && !endsTurn(state.entries[state.entries.length - 1])
       state.loading = false
       ctx.lastSession = sessionId
       writeStored(ctx.storage, LAST_SESSION_KEY, sessionId)
@@ -197,13 +199,14 @@ export function createSessionDetailView(ctx, sessionId) {
         if (event.kind === 'entries' && Array.isArray(event.entries)) {
           for (const entry of event.entries) {
             if (entry.type === 'assistant.message' || entry.type === 'system.notice') {
-              const wasRunning = state.turnRunning
-              state.turnRunning = false
               if (state.pending?.phase === 'submitted') state.pending = null
-              if (wasRunning) {
-                ctx.notifyTurnDone()
-                ctx.refreshSessions()
-              }
+            }
+            if (!endsTurn(entry)) continue
+            const wasRunning = state.turnRunning
+            state.turnRunning = false
+            if (wasRunning) {
+              ctx.notifyTurnDone()
+              ctx.refreshSessions()
             }
           }
         }
@@ -254,7 +257,10 @@ export function createSessionDetailView(ctx, sessionId) {
     if (state.pending?.phase === 'submitting' || state.pending?.phase === 'submitted') {
       state.pending = { phase: 'failed', error: described }
     }
-    if (described.code === 'NETWORK_UNAVAILABLE') state.turnRunning = false
+    if (described.code === 'NETWORK_UNAVAILABLE') {
+      state.turnRunning = false
+      renderEntries()
+    }
     if (isAuthError(described.code)) state.fatal = described
     else state.composerError = described
     renderBanners()
@@ -266,6 +272,11 @@ export function createSessionDetailView(ctx, sessionId) {
       const summary = await ctx.api.getSession(sessionId)
       if (destroyed) return
       state.summary = summary
+      if (state.turnRunning && state.pending === null && summary.status !== 'running') {
+        // 服务端已结算但收尾条目没到（例如重同步丢窗）：收敛过渡态，避免“思考中”悬挂。
+        state.turnRunning = false
+        renderEntries()
+      }
       renderChrome()
       updateComposer()
     } catch (error) {
@@ -329,7 +340,8 @@ export function createSessionDetailView(ctx, sessionId) {
     return null
   }
 
-  async function submit(text) {
+  async function submit(text, options = {}) {
+    const mode = options.mode ?? 'composer'
     const reason = submitBlockedReason()
     if (reason !== null) {
       state.composerError = { title: '暂时不能提交', message: reason, action: null }
@@ -347,11 +359,16 @@ export function createSessionDetailView(ctx, sessionId) {
       if (destroyed) return false
       state.pending = { phase: 'submitted', text }
       state.turnRunning = true
-      state.draft = ''
-      ctx.drafts.delete(sessionId)
+      if (mode === 'composer') {
+        if (composer.getValue().trim() === text) composer.setValue('')
+        state.draft = ''
+        ctx.drafts.delete(sessionId)
+      }
       ctx.refreshSessions()
       renderChrome()
+      renderEntries()
       updateComposer()
+      if (mode === 'resend') scrollToLatest()
       return true
     } catch (error) {
       if (destroyed) return false
@@ -363,6 +380,11 @@ export function createSessionDetailView(ctx, sessionId) {
       updateComposer()
       return false
     }
+  }
+
+  /** 重发：以历史消息原文追加一轮；不清空当前草稿，成功后滚到最新。 */
+  function resend(text) {
+    void submit(text, { mode: 'resend' })
   }
 
   function maybeSubmitPending() {
@@ -393,6 +415,7 @@ export function createSessionDetailView(ctx, sessionId) {
           state.turnRunning = false
           void refreshSummary()
           renderChrome()
+          renderEntries()
           updateComposer()
         }, 800)
       },
@@ -415,11 +438,13 @@ export function createSessionDetailView(ctx, sessionId) {
       if (destroyed) return
       state.summary = summary
       state.pending = null
+      state.turnRunning = false
       ctx.sessions.invalidate(false)
       ctx.sessions.invalidate(true)
       ctx.refreshSessions()
       reconnect()
       renderChrome()
+      renderEntries()
       updateComposer()
     } catch (error) {
       if (destroyed) return
@@ -601,7 +626,7 @@ export function createSessionDetailView(ctx, sessionId) {
       entryList.append(el('div', { class: 'thread-loading' }, [spinner('加载会话…')]))
       return
     }
-    if (state.entries.length === 0) {
+    if (state.entries.length === 0 && !state.turnRunning) {
       entryList.append(
         el('div', { class: 'thread-empty' }, [
           brandMark(44),
@@ -614,6 +639,7 @@ export function createSessionDetailView(ctx, sessionId) {
 
     const items = buildItems(state.entries)
     const nodes = []
+    let lastUserText = null
     let index = 0
     while (index < items.length) {
       const item = items[index]
@@ -628,10 +654,13 @@ export function createSessionDetailView(ctx, sessionId) {
       }
       index += 1
       if (item.kind === 'user') {
+        if (item.source !== 'system') lastUserText = item.text
         nodes.push(
           el('article', { class: 'msg msg-user' }, [
             el('div', { class: 'bubble' }, item.text),
-            item.source === 'system' ? el('span', { class: 'msg-tag' }, '系统注入') : null,
+            item.source === 'system'
+              ? el('span', { class: 'msg-tag' }, '系统注入')
+              : el('div', { class: 'msg-user-actions' }, [resendButton(item.text)]),
           ]),
         )
         continue
@@ -651,6 +680,7 @@ export function createSessionDetailView(ctx, sessionId) {
             icon(item.level === 'warning' ? 'alert' : 'info', 13),
             el('span', {}, item.text),
             item.code === null ? null : el('span', { class: 'mono notice-code' }, item.code),
+            item.retryable === true && lastUserText !== null ? noticeRetryButton(lastUserText) : null,
           ]),
         )
         continue
@@ -665,6 +695,7 @@ export function createSessionDetailView(ctx, sessionId) {
       }
       nodes.push(divider(`未识别条目：${item.type}`))
     }
+    if (state.turnRunning) nodes.push(renderThinking(items))
     entryList.append(...nodes)
 
     if (atBottom) entriesScroll.scrollTop = entriesScroll.scrollHeight
@@ -672,6 +703,47 @@ export function createSessionDetailView(ctx, sessionId) {
     state.atBottom = isAtBottom()
     if (state.atBottom) state.unread = 0
     updateJump()
+  }
+
+  /** 等待输出时的过渡态：与 assistant 卡片同构，回合收尾后由真实条目替换。 */
+  function renderThinking(items) {
+    return el('article', { class: 'msg msg-assist msg-thinking' }, [
+      el('div', { class: 'msg-avatar' }, brandMark(26)),
+      el('div', { class: 'msg-body' }, [
+        el('div', { class: 'msg-name' }, [el('span', {}, '警伴')]),
+        el('div', { class: 'thinking-bubble' }, [
+          el('span', { class: 'thinking-dots', attrs: { 'aria-hidden': 'true' } }, [el('span'), el('span'), el('span')]),
+          el('span', { class: 'thinking-label' }, thinkingLabel(items)),
+        ]),
+      ]),
+    ])
+  }
+
+  function resendButton(text) {
+    return el(
+      'button',
+      {
+        type: 'button',
+        class: 'msg-action',
+        title: '重发这条消息（以相同内容追加一轮）',
+        attrs: { 'aria-label': '重发这条消息' },
+        onClick: () => resend(text),
+      },
+      icon('refresh', 14),
+    )
+  }
+
+  function noticeRetryButton(text) {
+    return el(
+      'button',
+      {
+        type: 'button',
+        class: 'notice-action',
+        title: '以相同内容重发上一条消息',
+        onClick: () => resend(text),
+      },
+      [icon('refresh', 12), el('span', {}, '重发上一条')],
+    )
   }
 
   function renderAssistant(item, tools) {
@@ -823,6 +895,13 @@ export function createSessionDetailView(ctx, sessionId) {
 
   function isAtBottom() {
     return entriesScroll.scrollHeight - entriesScroll.scrollTop - entriesScroll.clientHeight < 80
+  }
+
+  function scrollToLatest() {
+    entriesScroll.scrollTop = entriesScroll.scrollHeight
+    state.atBottom = true
+    state.unread = 0
+    updateJump()
   }
 
   entriesScroll.addEventListener('scroll', () => {

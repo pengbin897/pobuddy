@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { applyCommitEvent, buildItems, eventSignature, mergeEntries, toolStatus } from './projection.js'
+import {
+  applyCommitEvent,
+  buildItems,
+  endsTurn,
+  eventSignature,
+  mergeEntries,
+  thinkingLabel,
+  toolStatus,
+} from './projection.js'
 
 function entry(id, seq, type, data) {
   return { id, sessionId: 'sess-1', seq, type, at: '2026-01-01T00:00:00.000Z', data }
@@ -77,6 +85,50 @@ describe('提交事件投影', () => {
     const items = buildItems([
       entry('e1', 1, 'system.notice', { level: 'warning', text: '模型服务暂不可用', code: 'GATEWAY_UPSTREAM_FAILED', retryable: true }),
     ])
-    expect(items[0]).toMatchObject({ kind: 'notice', level: 'warning', code: 'GATEWAY_UPSTREAM_FAILED' })
+    expect(items[0]).toMatchObject({ kind: 'notice', level: 'warning', code: 'GATEWAY_UPSTREAM_FAILED', retryable: true })
+  })
+
+  it('不可重试的提示不提供重发入口', () => {
+    const items = buildItems([
+      entry('e1', 1, 'system.notice', { level: 'warning', text: '会话状态已变化', code: 'ATTACH_FORBIDDEN' }),
+    ])
+    expect(items[0].retryable).toBe(false)
+  })
+})
+
+describe('回合收尾判定', () => {
+  it('带工具调用的 assistant 消息不结束回合', () => {
+    expect(endsTurn(entry('e1', 1, 'assistant.message', { role: 'assistant', text: '', toolCalls: [{ callId: 'c1', tool: 'fs.read' }] }))).toBe(false)
+  })
+
+  it('无工具调用的 assistant 消息与系统提示结束回合', () => {
+    expect(endsTurn(entry('e1', 1, 'assistant.message', { role: 'assistant', text: '完成' }))).toBe(true)
+    expect(endsTurn(entry('e2', 2, 'system.notice', { level: 'warning', text: '失败' }))).toBe(true)
+  })
+
+  it('中间条目与空值不结束回合', () => {
+    expect(endsTurn(entry('e1', 1, 'user.message', { role: 'user', text: '你好', source: 'user' }))).toBe(false)
+    expect(endsTurn(entry('e2', 2, 'tool.result', { callId: 'c1', tool: 'fs.read', ok: true, summary: 'done' }))).toBe(false)
+    expect(endsTurn(null)).toBe(false)
+  })
+})
+
+describe('思考过渡文案', () => {
+  it('空流与用户消息之后为思考中', () => {
+    expect(thinkingLabel([])).toBe('正在思考…')
+    expect(thinkingLabel([{ kind: 'user' }])).toBe('正在思考…')
+  })
+
+  it('工具未返回结果时展示工具名，返回后转为整理结果', () => {
+    expect(thinkingLabel([{ kind: 'tool', tool: 'fs.read', result: null }])).toBe('正在处理工具调用 · fs.read')
+    expect(thinkingLabel([{ kind: 'tool', tool: 'fs.read', result: {} }])).toBe('正在整理工具结果…')
+  })
+
+  it('已输出一段 assistant 内容后继续思考', () => {
+    expect(thinkingLabel([{ kind: 'assistant' }])).toBe('正在继续思考…')
+  })
+
+  it('忽略未知条目，回退到最近一个业务条目', () => {
+    expect(thinkingLabel([{ kind: 'tool', tool: 'bash', result: {} }, { kind: 'unknown' }])).toBe('正在整理工具结果…')
   })
 })

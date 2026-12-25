@@ -126,6 +126,7 @@ export function buildItems(entries) {
         level: data.level === 'warning' ? 'warning' : 'info',
         text: String(data.text ?? ''),
         code: typeof data.code === 'string' ? data.code : null,
+        retryable: data.retryable === true,
       })
       continue
     }
@@ -153,4 +154,33 @@ export function toolStatus(result) {
   if (result === null) return { tone: 'pending', label: '已请求 · 本版本未执行工具' }
   if (result.data?.ok === true) return { tone: 'ok', label: '成功' }
   return { tone: 'failed', label: `失败${typeof result.data?.errorCode === 'string' ? `（${result.data.errorCode}）` : ''}` }
+}
+
+/**
+ * 一轮是否已结束：无工具调用的 assistant 消息与系统提示是收尾条目；
+ * 带工具调用的 assistant 消息只是中间步骤，回合仍在继续。
+ */
+export function endsTurn(entry) {
+  if (entry === null || typeof entry !== 'object') return false
+  if (entry.type === 'system.notice') return true
+  if (entry.type !== 'assistant.message') return false
+  const calls = entry.data?.toolCalls
+  return !Array.isArray(calls) || calls.length === 0
+}
+
+/** 等待输出时的过渡文案：只依据已提交条目描述当前阶段，不推断模型内部状态。 */
+export function thinkingLabel(items) {
+  let last = null
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (items[index].kind !== 'unknown') {
+      last = items[index]
+      break
+    }
+  }
+  if (last === null) return '正在思考…'
+  if (last.kind === 'tool') {
+    return last.result === null ? `正在处理工具调用 · ${last.tool}` : '正在整理工具结果…'
+  }
+  if (last.kind === 'assistant') return '正在继续思考…'
+  return '正在思考…'
 }
