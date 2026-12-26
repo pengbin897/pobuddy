@@ -13,12 +13,19 @@ function getLayer() {
   return layer
 }
 
-/** 关闭当前弹层；模态与菜单共用同一个挂载点。 */
+/**
+ * 关闭当前弹层；模态与菜单共用同一个挂载点。
+ */
 export function closePopover() {
   if (current === null) return
   const node = current
   current = null
   node.remove()
+}
+
+/** 弹层挂载点：与菜单、模态共用，避免多个浮层抢 z-index。 */
+export function overlayHost() {
+  return getLayer()
 }
 
 /**

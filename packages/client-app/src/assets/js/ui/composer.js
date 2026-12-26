@@ -44,13 +44,15 @@ export function createComposer(config) {
 
   const note = el('div', { class: 'composer-note is-hidden', attrs: { role: 'status' } })
 
-  const tools = el('div', { class: 'composer-tools' }, [
+  // 首页把「快捷问法」放在输入框内部顶端；未传入时保持对话页原样。
+  const defaultTools = [
     iconButton('paperclip', '附件上传尚未接入控制面', '上传附件'),
     iconButton('mic', '语音输入尚未接入控制面', '语音输入'),
     el('span', { class: 'bar-divider' }),
     toolChip('sparkles', '技能', '技能能力尚未接入，输入区暂不可选'),
     toolChip('shield', '默认权限', '权限策略由服务端按成员角色决定，端侧不可调整'),
-  ])
+  ]
+  const tools = el('div', { class: 'composer-tools' }, config.leadingTools ?? defaultTools)
 
   const usageNode = el('span', { class: 'usage is-hidden' })
   const pendingNode = el('span', { class: 'composer-pending is-hidden', attrs: { role: 'status' } })
@@ -106,6 +108,7 @@ export function createComposer(config) {
       },
     },
     [
+      config.header ?? null,
       input,
       note,
       el('div', { class: 'composer-bar' }, [

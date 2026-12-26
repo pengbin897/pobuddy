@@ -6,12 +6,19 @@ import { button, el } from '../ui/dom.js'
 import { brandMark, icon } from '../ui/icons.js'
 import { menuDivider, menuItem, menuLabel, openPopover } from '../ui/menu.js'
 
+/**
+ * 新建对话主页。
+ *
+ * 版式对齐桌面端欢迎页：单列 848px、标题 30/42、场景胶囊分段、
+ * 24px 圆角输入区（快捷问法在输入框内部）、下方四列常用问法卡片与 11px 免责声明。
+ * 数据与可提交性仍由控制面裁决：模型候选、只读与角色限制都以服务端下发为准。
+ */
 const MODES = [
   {
     key: 'work',
     label: '日常办公',
     icon: 'building',
-    hint: '写材料、整纪要、出通知',
+    subtitle: '你的办公超能力',
     prompts: [
       { label: '制作PPT', template: '帮我制作一份 PPT，主题是：' },
       { label: '文档方案', template: '帮我起草一份方案，主题是：' },
@@ -25,7 +32,7 @@ const MODES = [
     key: 'analysis',
     label: '分析研判',
     icon: 'chart',
-    hint: '查数据、做研判、出结论',
+    subtitle: '你的研判超能力',
     prompts: [
       { label: '警情分析', template: '分析本月接处警数据，重点关注：' },
       { label: '线索梳理', template: '梳理以下线索并给出研判结论：' },
@@ -37,17 +44,37 @@ const MODES = [
   },
 ]
 
+/** 常用问法每屏四张，与卡片行的四列布局一致。 */
+const CASES_PER_PAGE = 4
+
 export function createHomeView(ctx) {
-  let mode = ctx.homeMode ?? 'work'
+  let mode = MODES.some((item) => item.key === ctx.homeMode) ? ctx.homeMode : MODES[0].key
+  let casePage = 0
   let creating = false
   let error = null
   let unsubscribeModels = null
   let unsubscribePrefs = null
 
-  const modeRow = el('div', { class: 'modes', attrs: { role: 'tablist', 'aria-label': '工作模式' } })
-  const modeHint = el('p', { class: 'mode-hint' })
-  const promptRow = el('div', { class: 'prompts' })
-  const notice = el('div', { class: 'home-notice' })
+  const titleEl = el('h1', { class: 'home-title' }, [brandMark(30), el('span', {}, '警伴，我帮你')])
+  const subtitleEl = el('p', { class: 'home-sub' })
+  const tabRow = el('div', { class: 'scene-tabs', attrs: { role: 'tablist', 'aria-label': '场景切换' } })
+  const notice = el('div', { class: 'page-notice' })
+  const chipsRow = el('div', { class: 'composer-chips', attrs: { 'aria-label': '快捷问法' } })
+  const caseGrid = el('div', { class: 'home-cases-grid' })
+  const caseTitle = el('p', { class: 'home-cases-title' }, '不知道做什么，试试常用问法')
+  const caseMore = button('换一批', () => {
+    casePage += 1
+    renderPrompts()
+  }, { class: 'btn btn-quiet btn-sm' })
+
+  const locationChip = el(
+    'span',
+    {
+      class: 'tool-chip is-disabled',
+      title: '执行位置由服务端策略决定：当前固定为进程内执行，端侧不可改派',
+    },
+    [icon('lock', 14), el('span', {}, '进程内执行')],
+  )
 
   const composer = createComposer({
     placeholder: '给 警伴 发送消息，Enter 发送',
@@ -55,6 +82,8 @@ export function createHomeView(ctx) {
     maxChars: ctx.meta.limits?.maxInputChars,
     workspaceLabel: ctx.meta.workspaceLabel ?? '测试工作区',
     autofocus: false,
+    header: chipsRow,
+    leadingTools: [locationChip],
     canSubmit: () => {
       if (creating) return { disabled: true, reason: '正在创建会话…' }
       if (ctx.meta.readOnly === true) return { disabled: true, reason: '服务端只读维护中' }
@@ -70,18 +99,21 @@ export function createHomeView(ctx) {
 
   const root = el('section', { class: 'home' }, [
     el('div', { class: 'home-inner' }, [
-      el('div', { class: 'hero' }, [
-        el('div', { class: 'hero-brand' }, [brandMark(56), el('span', {}, '警伴')]),
-        el('p', { class: 'hero-greeting' }, `你好，${ctx.member.name}警官。今天需要我帮你做点什么？`),
-      ]),
-      modeRow,
-      modeHint,
-      promptRow,
+      el('header', { class: 'home-head' }, [titleEl, subtitleEl]),
+      tabRow,
       notice,
-      el('div', { class: 'hero-composer' }, [composer.element]),
+      el('div', { class: 'home-composer' }, [composer.element]),
+      el('section', { class: 'home-cases' }, [
+        el('div', { class: 'home-cases-head' }, [caseTitle, caseMore]),
+        caseGrid,
+      ]),
       el('p', { class: 'disclaimer' }, '内容由 AI 生成，仅供工作参考，请严格遵守保密规定与执法规范'),
     ]),
   ])
+
+  function currentMode() {
+    return MODES.find((item) => item.key === mode) ?? MODES[0]
+  }
 
   function selectedModel() {
     const items = ctx.models.snapshot().items
@@ -104,34 +136,41 @@ export function createHomeView(ctx) {
     )
   }
 
-  function renderModes() {
-    modeRow.replaceChildren(
+  function renderTabs() {
+    tabRow.replaceChildren(
       ...MODES.map((item) =>
         el(
           'button',
           {
             type: 'button',
-            class: `mode${item.key === mode ? ' is-active' : ''}`,
+            class: `scene-tab${item.key === mode ? ' is-active' : ''}`,
             attrs: { role: 'tab', 'aria-selected': String(item.key === mode) },
             onClick: () => {
+              if (mode === item.key) return
               mode = item.key
               ctx.homeMode = mode
-              renderModes()
+              casePage = 0
+              renderTabs()
+              renderPrompts()
             },
           },
           [icon(item.icon, 15), el('span', {}, item.label)],
         ),
       ),
     )
-    const current = MODES.find((item) => item.key === mode) ?? MODES[0]
-    modeHint.textContent = current.hint
-    promptRow.replaceChildren(
-      ...current.prompts.map((prompt) =>
+  }
+
+  /** 快捷问法与卡片共用同一份问法：点芯片或点卡片都是填入输入框，不直接提交。 */
+  function renderPrompts() {
+    const prompts = currentMode().prompts
+    subtitleEl.textContent = currentMode().subtitle
+    chipsRow.replaceChildren(
+      ...prompts.map((prompt) =>
         el(
           'button',
           {
             type: 'button',
-            class: 'chip',
+            class: 'qa-chip',
             onClick: () => {
               composer.setValue(prompt.template)
               composer.focus()
@@ -141,6 +180,31 @@ export function createHomeView(ctx) {
         ),
       ),
     )
+    const start = (casePage * CASES_PER_PAGE) % prompts.length
+    const visible = Array.from(
+      { length: Math.min(CASES_PER_PAGE, prompts.length) },
+      (_, index) => prompts[(start + index) % prompts.length],
+    )
+    caseGrid.replaceChildren(
+      ...visible.map((prompt) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            class: 'case-card',
+            onClick: () => {
+              composer.setValue(prompt.template)
+              composer.focus()
+            },
+          },
+          [
+            el('span', { class: 'case-title' }, prompt.label),
+            el('span', { class: 'case-hint' }, `例：${prompt.template.replace(/[：:]\s*$/, '')}`),
+          ],
+        ),
+      ),
+    )
+    caseMore.classList.toggle('is-hidden', prompts.length <= CASES_PER_PAGE)
   }
 
   function openModelMenu(anchor) {
@@ -270,7 +334,8 @@ export function createHomeView(ctx) {
   return {
     element: root,
     mount() {
-      renderModes()
+      renderTabs()
+      renderPrompts()
       syncAll()
       unsubscribeModels = ctx.models.subscribe(() => syncAll())
       unsubscribePrefs = ctx.prefs.subscribe((key) => {

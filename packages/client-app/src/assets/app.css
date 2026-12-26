@@ -1119,89 +1119,202 @@ select {
   display: flex;
 }
 
+/* 欢迎页单列居中：848px 列宽、32px 节间距，与桌面端欢迎页一致。 */
 .home-inner {
-  width: min(760px, calc(100% - 48px));
+  width: min(848px, 100%);
   margin: auto;
-  padding: 40px 0;
+  padding: 40px 24px 24px;
   display: flex;
   flex-direction: column;
   align-items: center;
+  gap: 32px;
 }
 
-.hero {
+.home-head {
   text-align: center;
 }
 
-.hero-brand {
+.home-title {
   display: inline-flex;
   align-items: center;
-  gap: 12px;
-  font-size: var(--text-2xl);
-  font-weight: 700;
-  letter-spacing: 0.01em;
-  color: var(--navy-900);
+  gap: 10px;
+  font-size: calc(30px * var(--scale));
+  line-height: 1.4;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--slate-900);
 }
 
-.hero-greeting {
-  margin-top: 16px;
+.home-sub {
+  margin-top: 8px;
+  font-size: var(--text-md);
+  line-height: 1.55;
+  color: var(--slate-500);
+}
+
+/* 场景切换：胶囊分段控件，选中项白底浮起。 */
+.scene-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--slate-100);
+  box-shadow: inset 0 0 0 0.5px var(--slate-200);
+}
+
+.scene-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  color: var(--slate-500);
+  font-size: var(--text-md);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.scene-tab:hover {
+  color: var(--slate-800);
+}
+
+.scene-tab.is-active {
+  background: #fff;
+  color: var(--slate-900);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+/* 首页输入区：24px 圆角 + 双层柔和投影，快捷问法放在输入框内部顶端。 */
+.home-composer {
+  width: 100%;
+  container-type: inline-size;
+}
+
+.home-composer .composer {
+  border-color: var(--slate-150);
+  border-radius: 24px;
+  box-shadow: 0 16px 32px -8px rgba(15, 23, 42, 0.06), 0 2px 4px -4px rgba(15, 23, 42, 0.08);
+}
+
+.home-composer .composer-input {
+  min-height: 84px;
+  padding: 16px 20px 0;
+  font-size: var(--text-lg);
+  line-height: 1.6;
+}
+
+.home-composer .composer-bar {
+  padding: 8px 14px 12px;
+}
+
+.home-composer .composer-foot {
+  padding: 0 20px 12px;
+}
+
+.composer-chips {
+  display: flex;
+  gap: 8px;
+  padding: 14px 16px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.composer-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.qa-chip {
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--slate-100);
+  color: var(--slate-700);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.qa-chip:hover {
+  background: var(--navy-50);
+  color: var(--navy-700);
+}
+
+/* 常用问法卡片：输入区下方的四列案例行。 */
+.home-cases {
+  width: 100%;
+}
+
+.home-cases-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.home-cases-title {
   font-size: var(--text-md);
   color: var(--slate-500);
 }
 
-.modes {
+.home-cases-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.case-card {
   display: flex;
-  justify-content: center;
-  gap: 10px;
-  margin-top: 18px;
-}
-
-.mode {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 34px;
-  padding: 0 16px;
-  border: 1px solid var(--slate-200);
-  border-radius: 999px;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border: 1px solid var(--slate-150);
+  border-radius: 16px;
   background: #fff;
-  color: var(--slate-600);
-  font-size: var(--text-base);
-  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+  text-align: left;
+  transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.mode:hover {
-  border-color: var(--slate-300);
+.case-card:hover {
   background: var(--slate-50);
+  border-color: var(--slate-200);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.04);
 }
 
-.mode.is-active {
-  border-color: var(--navy-300);
-  background: var(--navy-50);
-  color: var(--navy-800);
+.case-title {
+  font-size: var(--text-md);
   font-weight: 500;
+  color: var(--slate-800);
 }
 
-.mode-hint {
-  margin-top: 9px;
-  text-align: center;
-  font-size: var(--text-2xs);
+.case-hint {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  font-size: var(--text-xs);
+  line-height: 1.6;
   color: var(--slate-400);
 }
 
-.prompts {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
-  margin-top: 20px;
+@media (max-width: 900px) {
+  .home-cases-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 30px;
-  padding: 0 14px;
+  height: 28px;
+  padding: 0 12px;
   border: 1px solid transparent;
   border-radius: 999px;
   background: var(--slate-100);
@@ -1232,27 +1345,21 @@ select {
   color: var(--slate-700);
 }
 
-.home-notice {
+.page-notice {
   width: 100%;
-  margin-top: 16px;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.home-notice:empty {
-  margin-top: 0;
-}
-
-.hero-composer {
-  width: 100%;
-  margin-top: 26px;
+.page-notice:empty {
+  display: none;
 }
 
 .disclaimer {
-  margin-top: 14px;
   text-align: center;
-  font-size: var(--text-2xs);
+  font-size: calc(11px * var(--scale));
+  line-height: 18px;
   color: var(--slate-400);
 }
 
@@ -1310,8 +1417,7 @@ select {
 }
 
 /* 抽屉展开或窗口变窄时，输入区按容器宽度收紧，避免按钮被挤出卡片。 */
-.detail-composer,
-.hero-composer {
+.detail-composer {
   container-type: inline-size;
 }
 
@@ -2078,44 +2184,7 @@ select {
   border-top: 1px solid var(--slate-100);
 }
 
-/* ── 占位页（专家 / 技能 / 连接器） ──────────────────────────────────── */
-
-.page {
-  flex: 1;
-  overflow-y: auto;
-}
-
-.page-inner {
-  width: min(1000px, calc(100% - 48px));
-  margin: 0 auto;
-  padding: 28px 0 40px;
-}
-
-.page-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.page-title-row h1 {
-  font-size: var(--text-xl);
-  font-weight: 600;
-  color: var(--slate-900);
-}
-
-.page-desc {
-  margin-top: 6px;
-  font-size: var(--text-sm);
-  color: var(--slate-500);
-}
-
-.page-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-top: 20px;
-}
+/* ── 列表通用件：搜索框与空态（专家 / 技能 / 连接器 / 插件共用） ────── */
 
 .search-box {
   display: flex;
@@ -2127,7 +2196,7 @@ select {
   border-radius: var(--radius-sm);
   background: #fff;
   color: var(--slate-400);
-  width: 240px;
+  width: 220px;
 }
 
 .search-box.is-disabled {
@@ -2152,87 +2221,32 @@ select {
   cursor: not-allowed;
 }
 
-.notice-strip {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  margin-top: 16px;
-  padding: 9px 12px;
-  border: 1px dashed var(--slate-200);
-  border-radius: 10px;
-  background: #fcfdff;
-  color: var(--slate-500);
-  font-size: var(--text-xs);
-  line-height: 1.7;
-}
-
-.card-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 14px;
-  margin-top: 16px;
-}
-
-.card {
+/* 空态占满整行并居中，避免在网格里缩成一列。 */
+.empty-state {
+  grid-column: 1 / -1;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 14px;
-  border: 1px solid var(--slate-200);
-  border-radius: var(--radius);
-  background: #fff;
-  box-shadow: var(--shadow-sm);
-}
-
-.card.is-placeholder {
-  border-style: dashed;
-  background: #fcfdff;
-  box-shadow: none;
-}
-
-.card-head {
-  display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  padding: 48px 16px;
+  text-align: center;
 }
 
-.card-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
-  background: var(--navy-50);
-  color: var(--navy-700);
-  flex-shrink: 0;
+.empty-title {
+  font-size: var(--text-md);
+  font-weight: 500;
+  color: var(--slate-700);
 }
 
-.card-title {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--text-base);
-  font-weight: 600;
-  color: var(--slate-800);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.card-desc {
-  font-size: var(--text-xs);
+.empty-detail {
+  max-width: 440px;
+  font-size: var(--text-sm);
   line-height: 1.7;
-  color: var(--slate-500);
+  color: var(--slate-400);
 }
 
-.card-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: auto;
-  padding-top: 6px;
-  font-size: var(--text-2xs);
-  color: var(--slate-400);
+.empty-state .btn {
+  margin-top: 6px;
 }
 
 .page-foot {
@@ -2892,4 +2906,370 @@ select {
 
 .expert-more:empty {
   display: none;
+}
+
+/* ── 市场页骨架（专家 / 技能 / 连接器 / 插件） ───────────────────────── */
+
+.mk-page {
+  flex: 1;
+  display: flex;
+  overflow-y: auto;
+}
+
+.mk-inner {
+  width: min(1200px, 100%);
+  margin: 0 auto;
+  padding: 24px 24px 40px;
+}
+
+.mk-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.mk-head-main {
+  min-width: 0;
+}
+
+.mk-sub {
+  font-size: var(--text-md);
+  line-height: 1.6;
+  color: var(--slate-500);
+}
+
+.mk-head-actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 页面级文字标签：专家 / 技能 / 连接器 */
+.mk-tabs {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  margin-top: 12px;
+}
+
+.mk-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  color: var(--slate-400);
+  font-size: var(--text-xl);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color 0.15s ease;
+}
+
+.mk-tab:hover {
+  color: var(--slate-800);
+}
+
+.mk-tab.is-active {
+  color: var(--slate-900);
+  font-weight: 600;
+}
+
+.mk-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.mk-toolbar-end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* 插件页内嵌的目录：不再自带滚动与页面内边距，由外层统一滚动。 */
+.mk-page.is-embedded {
+  flex: none;
+  overflow: visible;
+}
+
+.mk-page.is-embedded .mk-inner {
+  width: 100%;
+  padding: 0;
+}
+
+.mk-tabs + .mk-sub {
+  margin-top: 10px;
+}
+
+/* 胶囊分段：外观对齐桌面端的 segmented 控件。 */
+.seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--slate-100);
+  box-shadow: inset 0 0 0 0.5px var(--slate-200);
+}
+
+.seg button {
+  height: 26px;
+  padding: 0 12px;
+  border-radius: 999px;
+  color: var(--slate-500);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.seg button:hover {
+  color: var(--slate-800);
+}
+
+.seg button.is-active {
+  background: #fff;
+  color: var(--slate-900);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+/* ── 市场卡片 ────────────────────────────────────────────────────────── */
+
+.mk-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(288px, 100%), 1fr));
+  gap: 16px;
+  margin-top: 16px;
+}
+
+/* 空态与加载态占满整行，不被网格挤进单列。 */
+.mk-grid > .loading {
+  grid-column: 1 / -1;
+}
+
+.mk-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px 20px 16px;
+  border: 1px solid var(--slate-150);
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.03);
+  text-align: left;
+  transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.mk-card.is-clickable {
+  cursor: pointer;
+}
+
+.mk-card.is-clickable:hover {
+  border-color: var(--slate-200);
+  background: var(--slate-50);
+}
+
+.mk-card.is-disabled {
+  opacity: 0.55;
+}
+
+.mk-card-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+
+.mk-card-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  overflow: hidden;
+  border: 1px solid var(--slate-150);
+  border-radius: 16px;
+  background: #fff;
+  color: var(--navy-700);
+  font-size: calc(18px * var(--scale));
+  font-weight: 600;
+  line-height: 1;
+}
+
+.mk-card-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.mk-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mk-card-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--slate-900);
+  font-size: var(--text-lg);
+  font-weight: 500;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mk-card-desc {
+  margin-top: 2px;
+  overflow: hidden;
+  color: var(--slate-500);
+  font-size: var(--text-md);
+  line-height: 1.55;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mk-card-meta {
+  margin-top: 4px;
+  color: var(--slate-400);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.mk-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  color: var(--slate-500);
+  font-size: var(--text-sm);
+}
+
+.mk-card-foot-end {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.status-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--slate-300);
+}
+
+.status-dot.is-ok {
+  background: var(--ok);
+}
+
+.status-dot.is-warning {
+  background: var(--warn);
+}
+
+.status-dot.is-danger {
+  background: var(--danger);
+}
+
+.tool-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tool-tag {
+  padding: 1px 8px;
+  border-radius: 6px;
+  background: var(--slate-100);
+  color: var(--slate-600);
+  font-family: var(--mono);
+  font-size: var(--text-2xs);
+}
+
+.tool-more {
+  color: var(--navy-600);
+  font-size: var(--text-2xs);
+}
+
+/* ── 市场详情弹层 ────────────────────────────────────────────────────── */
+
+.mk-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(640px, 100%);
+  max-height: min(78vh, 760px);
+  overflow: hidden;
+  border-radius: 20px;
+  background: #fff;
+  box-shadow: 0 24px 60px -20px rgba(15, 23, 42, 0.45);
+}
+
+.mk-modal-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 20px 20px 0;
+}
+
+.mk-modal-heading {
+  flex: 1;
+  min-width: 0;
+}
+
+.mk-modal-title {
+  font-size: var(--text-lg);
+  font-weight: 600;
+  color: var(--slate-900);
+}
+
+.mk-modal-sub {
+  margin-top: 4px;
+  color: var(--slate-500);
+  font-size: var(--text-xs);
+}
+
+.mk-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+}
+
+.mk-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mk-section-label {
+  color: var(--slate-400);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.mk-text {
+  color: var(--slate-700);
+  font-size: var(--text-md);
+  line-height: 1.7;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.mk-modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--slate-100);
+  background: var(--slate-50);
 }

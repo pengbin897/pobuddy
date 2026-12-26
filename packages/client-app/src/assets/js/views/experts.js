@@ -1,7 +1,7 @@
 import { describeError } from '../core/errors.js'
-import { badge, button, el, emptyState, errorBanner, field, spinner } from '../ui/dom.js'
+import { button, el, emptyState, errorBanner, field, spinner } from '../ui/dom.js'
 import { icon } from '../ui/icons.js'
-import { menuDivider, menuLabel, openPopover } from '../ui/menu.js'
+import { marketCard, openDetail, pageHead, segmented } from '../ui/market.js'
 
 /**
  * 专家页（E4–E6）。
@@ -9,6 +9,7 @@ import { menuDivider, menuLabel, openPopover } from '../ui/menu.js'
  * 「专家广场」只返回已发布且授权的专家；「我的专家」包含本人草稿与已下架专家。
  * 使用专家即在服务端按发布快照创建会话（锁定版本），端侧不保存系统提示与授权名单。
  * 创建走「描述 → 生成配置 → 预览确认 → 保存草稿」，生成结果不落库、不自动发布。
+ * 版式与技能 / 连接器页共用市场卡片；embedded 模式下由插件页内嵌，不再重复页面头。
  */
 const FILTERS = [
   { key: 'all', label: '专家广场' },
@@ -21,11 +22,6 @@ const STATUS_BADGES = {
   offline: { label: '已下架', tone: 'muted' },
 }
 
-function statusBadge(status) {
-  const meta = STATUS_BADGES[status] ?? { label: status, tone: 'neutral' }
-  return badge(meta.label, meta.tone)
-}
-
 function splitList(text) {
   return String(text ?? '')
     .split(/[,，\n]/)
@@ -33,7 +29,8 @@ function splitList(text) {
     .filter((item) => item.length > 0)
 }
 
-export function createExpertsView(ctx) {
+export function createExpertsView(ctx, options = {}) {
+  const embedded = options.embedded === true
   let filter = 'all'
   let category = ''
   let query = ''
@@ -45,6 +42,7 @@ export function createExpertsView(ctx) {
   let noticeText = ''
   let loadSeq = 0
   let wizard = null
+  let detail = null
   const busy = new Set()
 
   const searchInput = el('input', {
@@ -57,30 +55,34 @@ export function createExpertsView(ctx) {
       renderBody()
     },
   })
-  const filterRow = el('div', { class: 'chips', attrs: { role: 'tablist', 'aria-label': '专家筛选' } })
+  const filterSlot = el('div', { class: 'mk-toolbar-slot' })
   const categoryRow = el('div', { class: 'chips', attrs: { role: 'tablist', 'aria-label': '领域筛选' } })
-  const notice = el('div', { class: 'connector-notice' })
-  const grid = el('div', { class: 'card-grid' })
+  const notice = el('div', { class: 'page-notice' })
+  const grid = el('div', { class: 'mk-grid' })
   const moreRow = el('div', { class: 'expert-more' })
   const createButton = button('创建专家', () => openWizard(null), { class: 'btn btn-primary btn-sm' })
+  const refreshButton = button('刷新', () => void load(), { class: 'btn btn-quiet btn-sm' })
 
-  const root = el('section', { class: 'page' }, [
-    el('div', { class: 'page-inner' }, [
-      el('header', { class: 'page-head' }, [
-        el('div', { class: 'page-title-row' }, [el('h1', {}, '专家'), badge('Agent', 'neutral')]),
-        el('p', { class: 'page-desc' }, '按业务领域沉淀的专家助手，熟悉固定流程与工具，可直接开始对话'),
+  const root = el('section', { class: embedded ? 'mk-page is-embedded' : 'mk-page' }, [
+    el('div', { class: 'mk-inner' }, [
+      embedded
+        ? null
+        : pageHead('按业务领域沉淀的专家助手，熟悉固定流程与工具，可直接开始对话'),
+      el('div', { class: 'mk-toolbar' }, [
+        filterSlot,
+        categoryRow,
+        el('div', { class: 'mk-toolbar-end' }, [
+          el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
+          createButton,
+          refreshButton,
+        ]),
       ]),
-      el('div', { class: 'page-toolbar' }, [
-        el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
-        filterRow,
-        createButton,
-        button('刷新', () => void load(), { class: 'btn btn-quiet btn-sm' }),
-      ]),
-      categoryRow,
       notice,
       grid,
       moreRow,
-      el('p', { class: 'page-foot' }, '专家由创建人维护、管理员发布；会话创建时锁定发布版本，升级与下架不影响已有会话。'),
+      embedded
+        ? null
+        : el('p', { class: 'page-foot' }, '专家由创建人维护、管理员发布；会话创建时锁定发布版本，升级与下架不影响已有会话。'),
     ]),
   ])
 
@@ -89,30 +91,19 @@ export function createExpertsView(ctx) {
   }
 
   function renderFilters() {
-    filterRow.replaceChildren(
-      ...FILTERS.map((item) =>
-        el(
-          'button',
-          {
-            type: 'button',
-            class: `chip${item.key === filter ? ' is-active' : ''}`,
-            attrs: { role: 'tab', 'aria-selected': String(item.key === filter) },
-            onClick: () => {
-              if (filter === item.key) return
-              filter = item.key
-              category = ''
-              status = 'loading'
-              items = []
-              nextCursor = null
-              renderFilters()
-              renderCategories()
-              renderBody()
-              void load()
-            },
-          },
-          item.label,
-        ),
-      ),
+    filterSlot.replaceChildren(
+      segmented(FILTERS, filter, (key) => {
+        if (filter === key) return
+        filter = key
+        category = ''
+        status = 'loading'
+        items = []
+        nextCursor = null
+        renderFilters()
+        renderCategories()
+        renderBody()
+        void load()
+      }, '专家筛选'),
     )
     createButton.disabled = !writable()
     createButton.classList.toggle('is-hidden', !writable())
@@ -215,40 +206,29 @@ export function createExpertsView(ctx) {
 
   function expertCard(item) {
     const isBusy = busy.has(item.id)
-    const tags = Array.isArray(item.tags) ? item.tags : []
+    const badgeMeta = STATUS_BADGES[item.status] ?? null
     const parts = [`${item.modelDisplayName || item.modelId} · 使用 ${item.sessionCount} 次`]
     if ((item.skills ?? []).length > 0) parts.push(`技能 ${item.skills.length}`)
     if ((item.tools ?? []).length > 0) parts.push(`工具 ${item.tools.length}`)
     if ((item.knowledge ?? []).length > 0) parts.push(`知识库 ${item.knowledge.length}`)
-    return el('article', { class: 'card' }, [
-      el('div', { class: 'card-head' }, [
-        el('span', { class: 'card-icon' }, icon('cap', 17)),
-        el('span', { class: 'card-title' }, item.displayName),
-        item.mine || filter === 'mine' ? statusBadge(item.status) : null,
-      ]),
-      el('p', { class: 'card-desc' }, item.description || '暂无说明'),
-      el('p', { class: 'muted small' }, [item.category, ' · ', parts.join(' · ')]),
-      tags.length === 0 ? null : el('p', { class: 'mono small' }, tags.join(' · ')),
-      el('div', { class: 'card-foot' }, [
-        button('详情', (event) => void showDetail(item, event.currentTarget), { class: 'btn btn-quiet btn-sm' }),
-        el('span', {}, [
-          item.canEdit
-            ? button('编辑', () => openWizard(item), { class: 'btn btn-quiet btn-sm', disabled: !writable() })
-            : null,
-          item.canUse
-            ? button(
-                isBusy ? '创建中…' : '使用该专家',
-                () => void useExpert(item),
-                {
-                  class: 'btn btn-primary btn-sm',
-                  disabled: isBusy || !writable(),
-                  attrs: { 'aria-label': `使用专家 ${item.displayName}` },
-                },
-              )
-            : null,
-        ]),
-      ]),
-    ])
+    return marketCard({
+      iconName: 'cap',
+      title: item.displayName,
+      badgeLabel: item.mine || filter === 'mine' ? badgeMeta?.label : undefined,
+      badgeTone: badgeMeta?.tone ?? 'neutral',
+      description: item.description || '暂无说明',
+      meta: [item.category, ...parts].filter((part) => part !== undefined && part !== null && part.length > 0).join(' · '),
+      actions: [
+        item.canUse
+          ? button(isBusy ? '创建中…' : '使用该专家', () => void useExpert(item), {
+              class: 'btn btn-primary btn-sm',
+              disabled: isBusy || !writable(),
+              attrs: { 'aria-label': `使用专家 ${item.displayName}` },
+            })
+          : null,
+      ],
+      onOpen: () => void openExpertDetail(item),
+    })
   }
 
   async function useExpert(item) {
@@ -273,43 +253,63 @@ export function createExpertsView(ctx) {
     }
   }
 
-  async function showDetail(item, anchor) {
+  async function openExpertDetail(item) {
+    detail?.close()
     try {
       const payload = await ctx.api.expert(item.id)
-      const detail = payload?.expert ?? item
+      const detailData = payload?.expert ?? item
       const versions = Array.isArray(payload?.versions) ? payload.versions : []
-      const starters = Array.isArray(detail.starters) ? detail.starters : []
-      const skills = Array.isArray(detail.skills) ? detail.skills : []
-      const knowledge = Array.isArray(detail.knowledge) ? detail.knowledge : []
-      openPopover(
-        anchor,
-        el('div', { class: 'menu' }, [
-          menuLabel(`${detail.displayName} · v${detail.version}`),
-          el('p', { class: 'menu-note' }, detail.whenToUse || detail.description || '暂无用途说明'),
-          el('p', { class: 'menu-note' }, `模型 ${detail.modelDisplayName} · 分类 ${detail.category}`),
-          skills.length === 0 ? null : el('p', { class: 'menu-note' }, `技能：${skills.map((entry) => entry.displayName).join('、')}`),
-          knowledge.length === 0
-            ? null
-            : el('p', { class: 'menu-note' }, `知识库：${knowledge.map((entry) => entry.displayName).join('、')}`),
-          starters.length === 0 ? null : menuDivider(),
-          starters.length === 0 ? null : menuLabel('开场提问'),
-          ...starters.map((text) => el('p', { class: 'menu-note' }, text)),
-          payload?.systemPrompt ? menuDivider() : null,
-          payload?.systemPrompt ? menuLabel('系统提示（仅本人可见）') : null,
-          payload?.systemPrompt ? el('p', { class: 'menu-note mono' }, payload.systemPrompt) : null,
-          menuDivider(),
-          menuLabel('版本历史'),
-          ...(versions.length === 0
-            ? [el('p', { class: 'menu-note' }, '尚未发布')]
-            : versions.map((version) =>
-                el(
-                  'p',
-                  { class: 'menu-note mono' },
-                  `v${version.version}${version.current ? ' · 当前' : ''} · ${version.message ?? ''}`,
-                ),
-              )),
-        ]),
-      )
+      const starters = Array.isArray(detailData.starters) ? detailData.starters : []
+      const skills = Array.isArray(detailData.skills) ? detailData.skills : []
+      const knowledge = Array.isArray(detailData.knowledge) ? detailData.knowledge : []
+      const sections = [
+        { label: '用途', text: detailData.whenToUse || detailData.description || '暂无用途说明' },
+        {
+          label: '运行配置',
+          text: `模型 ${detailData.modelDisplayName}${detailData.category === undefined ? '' : ` · 领域 ${detailData.category}`} · v${detailData.version}`,
+        },
+      ]
+      if (skills.length > 0) {
+        sections.push({ label: '技能', text: skills.map((entry) => entry.displayName).join('、') })
+      }
+      if (knowledge.length > 0) {
+        sections.push({ label: '知识库', text: knowledge.map((entry) => entry.displayName).join('、') })
+      }
+      if (starters.length > 0) {
+        sections.push({ label: '开场提问', text: starters.map((text, index) => `${index + 1}. ${text}`).join('\n') })
+      }
+      if (payload?.systemPrompt) {
+        sections.push({ label: '系统提示（仅本人可见）', text: payload.systemPrompt })
+      }
+      sections.push({
+        label: '版本历史',
+        text:
+          versions.length === 0
+            ? '尚未发布'
+            : versions
+                .map((version) => `v${version.version}${version.current === true ? ' · 当前' : ''} · ${version.message ?? ''}`)
+                .join('\n'),
+      })
+      detail = openDetail({
+        title: detailData.displayName,
+        subtitle: `${detailData.category ?? '未分类'} · 使用 ${detailData.sessionCount ?? 0} 次`,
+        iconName: 'cap',
+        sections,
+        actions: [
+          detailData.canEdit
+            ? button('编辑', () => {
+                detail?.close()
+                openWizard(item)
+              }, { class: 'btn btn-quiet', disabled: !writable() })
+            : null,
+          detailData.canUse
+            ? button(busy.has(item.id) ? '创建中…' : '使用该专家', () => {
+                detail?.close()
+                void useExpert(item)
+              }, { class: 'btn btn-primary', disabled: busy.has(item.id) || !writable() })
+            : null,
+        ].filter((node) => node !== null),
+      })
     } catch (failure) {
       error = describeError(failure)
       renderNotice()
@@ -371,22 +371,22 @@ export function createExpertsView(ctx) {
   async function loadForEdit(item) {
     try {
       const payload = await ctx.api.expert(item.id)
-      const detail = payload?.expert ?? item
+      const detailData = payload?.expert ?? item
       if (wizard === null || wizard.source?.id !== item.id) return
       wizard.draft = {
-        name: detail.name,
-        displayName: detail.displayName,
-        description: detail.description,
-        whenToUse: detail.whenToUse,
-        category: detail.category,
-        tags: [...(detail.tags ?? [])],
+        name: detailData.name,
+        displayName: detailData.displayName,
+        description: detailData.description,
+        whenToUse: detailData.whenToUse,
+        category: detailData.category,
+        tags: [...(detailData.tags ?? [])],
         systemPrompt: payload?.systemPrompt ?? '',
-        starters: [...(detail.starters ?? [])],
-        greeting: detail.greeting ?? '',
-        modelId: detail.modelId,
-        tools: [...(detail.tools ?? [])],
-        skills: (detail.skills ?? []).map((entry) => entry.id),
-        knowledge: (detail.knowledge ?? []).map((entry) => entry.id),
+        starters: [...(detailData.starters ?? [])],
+        greeting: detailData.greeting ?? '',
+        modelId: detailData.modelId,
+        tools: [...(detailData.tools ?? [])],
+        skills: (detailData.skills ?? []).map((entry) => entry.id),
+        knowledge: (detailData.knowledge ?? []).map((entry) => entry.id),
       }
       wizard.step = 'preview'
     } catch (failure) {
@@ -675,6 +675,7 @@ export function createExpertsView(ctx) {
 
   return {
     element: root,
+    count: () => items.length,
     mount() {
       renderFilters()
       renderCategories()
@@ -683,6 +684,8 @@ export function createExpertsView(ctx) {
     },
     destroy() {
       loadSeq += 1
+      detail?.close()
+      detail = null
       closeWizard()
     },
   }

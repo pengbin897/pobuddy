@@ -23,6 +23,7 @@ import { createHomeView } from './views/home.js'
 import { createConnectorsView } from './views/connectors.js'
 import { createExpertsView } from './views/experts.js'
 import { createIdentityView } from './views/identity.js'
+import { createMarketView } from './views/market.js'
 import { createSessionDetailView } from './views/session-detail.js'
 import { createSettingsModal } from './views/settings.js'
 import { createSkillsView } from './views/skills.js'
@@ -33,6 +34,7 @@ const NAV_ITEMS = [
   { key: 'expert', label: '专家', icon: 'cap', hash: '#/expert' },
   { key: 'skills', label: '技能', icon: 'sparkles', hash: '#/skills' },
   { key: 'connectors', label: '连接器', icon: 'plug', hash: '#/connectors' },
+  { key: 'market', label: '插件', icon: 'grid', hash: '#/market' },
 ]
 
 const root = document.getElementById('root')
@@ -72,6 +74,7 @@ const ctx = {
   lastSession: null,
   selectedModelId: null,
   homeMode: 'work',
+  marketTab: 'expert',
   pendingSubmit: null,
   navigate,
   openSession,
@@ -865,6 +868,9 @@ function renderRoute(route) {
   } else if (route.name === 'expert') {
     view = createExpertsView(ctx)
     setHeader({ title: '专家', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
+  } else if (route.name === 'market') {
+    view = createMarketView(ctx)
+    setHeader({ title: '插件', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
   } else {
     view = createHomeView(ctx)
     setHeader({ title: '', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })

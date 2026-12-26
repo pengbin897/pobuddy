@@ -52,7 +52,7 @@ export function writeStored(storage, key, value) {
   }
 }
 
-/** 仅接受首页、`#/sessions/<id>`、专家 / 技能 / 连接器与设置。 */
+/** 仅接受首页、`#/sessions/<id>`、专家 / 技能 / 连接器 / 插件与设置。 */
 export function parseRoute(hash) {
   const raw = String(hash ?? '').replace(/^#/, '')
   if (raw === '' || raw === '/' || raw === '/sessions' || raw === '/new') return { name: 'home', sessionId: null }
@@ -60,6 +60,7 @@ export function parseRoute(hash) {
   if (raw === '/expert') return { name: 'expert', sessionId: null }
   if (raw === '/skills') return { name: 'skills', sessionId: null }
   if (raw === '/connectors') return { name: 'connectors', sessionId: null }
+  if (raw === '/market') return { name: 'market', sessionId: null }
   const match = /^\/sessions\/([^/]+)$/.exec(raw)
   if (match !== null) {
     try {
@@ -76,6 +77,7 @@ export function routeHash(route) {
   if (route.name === 'expert') return '#/expert'
   if (route.name === 'skills') return '#/skills'
   if (route.name === 'connectors') return '#/connectors'
+  if (route.name === 'market') return '#/market'
   if (route.name === 'detail' && route.sessionId) return `#/sessions/${encodeURIComponent(route.sessionId)}`
   return '#/'
 }

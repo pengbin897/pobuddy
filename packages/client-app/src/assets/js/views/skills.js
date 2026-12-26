@@ -1,13 +1,15 @@
 import { describeError } from '../core/errors.js'
-import { badge, button, el, emptyState, errorBanner, spinner } from '../ui/dom.js'
+import { button, el, emptyState, errorBanner, spinner } from '../ui/dom.js'
 import { icon } from '../ui/icons.js'
 import { closePopover, menuDivider, menuItem, menuLabel, openPopover } from '../ui/menu.js'
+import { marketCard, openDetail, pageHead, segmented } from '../ui/market.js'
 
 /**
  * 技能页（S4/S5）。
  *
  * 只展示服务端授权范围内、已发布的资源；挂载以会话为单位，默认锁定版本。
  * 端侧不落任何内容引用与签名细节，升级提示只来自服务端 `upgradeAvailable`。
+ * 版式与专家 / 连接器页共用市场卡片；embedded 模式下由插件页内嵌，不再重复页面头。
  */
 const FILTERS = [
   { key: 'all', label: '技能市场' },
@@ -16,13 +18,15 @@ const FILTERS = [
 
 const KIND_LABELS = { skill: '技能', knowledge: '知识库', prompt: '提示词' }
 
-export function createSkillsView(ctx) {
+export function createSkillsView(ctx, options = {}) {
+  const embedded = options.embedded === true
   let filter = 'all'
   let status = 'loading'
   let items = []
   let error = null
   let query = ''
   let loadSeq = 0
+  let detail = null
   const busy = new Set()
 
   const searchInput = el('input', {
@@ -35,50 +39,42 @@ export function createSkillsView(ctx) {
       renderBody()
     },
   })
-  const filterRow = el('div', { class: 'chips', attrs: { role: 'tablist', 'aria-label': '技能筛选' } })
-  const notice = el('div', { class: 'connector-notice' })
-  const grid = el('div', { class: 'card-grid' })
+  const filterSlot = el('div', { class: 'mk-toolbar-slot' })
+  const notice = el('div', { class: 'page-notice' })
+  const grid = el('div', { class: 'mk-grid' })
   const refreshButton = button('刷新', () => void load(), { class: 'btn btn-quiet btn-sm' })
 
-  const root = el('section', { class: 'page' }, [
-    el('div', { class: 'page-inner' }, [
-      el('header', { class: 'page-head' }, [
-        el('div', { class: 'page-title-row' }, [el('h1', {}, '技能'), badge('SKILLS', 'neutral')]),
-        el('p', { class: 'page-desc' }, '把固定方法沉淀为技能；挂载到会话后，模型会先加载完整步骤再动手'),
-      ]),
-      el('div', { class: 'page-toolbar' }, [
-        el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
-        filterRow,
-        refreshButton,
+  const root = el('section', { class: embedded ? 'mk-page is-embedded' : 'mk-page' }, [
+    el('div', { class: 'mk-inner' }, [
+      embedded
+        ? null
+        : pageHead('把固定方法沉淀为技能；挂载到会话后，模型会先加载完整步骤再动手'),
+      el('div', { class: 'mk-toolbar' }, [
+        filterSlot,
+        el('div', { class: 'mk-toolbar-end' }, [
+          el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
+          refreshButton,
+        ]),
       ]),
       notice,
       grid,
-      el('p', { class: 'page-foot' }, '技能由管理员发布并授权；挂载默认锁定版本，升级需在管理端确认影响面。'),
+      embedded
+        ? null
+        : el('p', { class: 'page-foot' }, '技能由管理员发布并授权；挂载默认锁定版本，升级需在管理端确认影响面。'),
     ]),
   ])
 
   function renderFilters() {
-    filterRow.replaceChildren(
-      ...FILTERS.map((item) =>
-        el(
-          'button',
-          {
-            type: 'button',
-            class: `chip${item.key === filter ? ' is-active' : ''}`,
-            attrs: { role: 'tab', 'aria-selected': String(item.key === filter) },
-            onClick: () => {
-              if (filter === item.key) return
-              filter = item.key
-              status = 'loading'
-              items = []
-              renderFilters()
-              renderBody()
-              void load()
-            },
-          },
-          item.label,
-        ),
-      ),
+    filterSlot.replaceChildren(
+      segmented(FILTERS, filter, (key) => {
+        if (filter === key) return
+        filter = key
+        status = 'loading'
+        items = []
+        renderFilters()
+        renderBody()
+        void load()
+      }, '技能筛选'),
     )
   }
 
@@ -108,6 +104,10 @@ export function createSkillsView(ctx) {
     })
   }
 
+  function writable() {
+    return ctx.meta?.readOnly !== true && ctx.member?.role !== 'viewer'
+  }
+
   function renderBody() {
     grid.replaceChildren()
     if (status === 'loading') {
@@ -131,37 +131,37 @@ export function createSkillsView(ctx) {
 
   function skillCard(item) {
     const isBusy = busy.has(item.id)
-    const tone = item.upgradeAvailable ? 'warning' : item.mounted ? 'ok' : 'neutral'
-    const stateLabel = item.upgradeAvailable ? '有新版本' : item.mounted ? '已挂载' : '未挂载'
-    return el('article', { class: 'card' }, [
-      el('div', { class: 'card-head' }, [
-        el('span', { class: 'card-icon' }, icon(item.kind === 'skill' ? 'sparkles' : 'folder', 17)),
-        el('span', { class: 'card-title' }, item.displayName ?? item.name),
-        badge(stateLabel, tone),
-      ]),
-      el('p', { class: 'card-desc' }, item.description || '暂无说明'),
-      el('p', { class: 'muted small' }, [
-        `${KIND_LABELS[item.kind] ?? item.kind} · v${item.version}`,
-        item.category === null || item.category === undefined ? '' : ` · ${item.category}`,
-        item.mounted ? ` · 已挂载 v${item.mountedVersion ?? item.version}` : '',
-        ` · 加载 ${item.loadCount ?? 0} 次`,
-      ]),
-      (item.tags ?? []).length === 0
-        ? null
-        : el('p', { class: 'mono small' }, (item.tags ?? []).join(' · ')),
-      el('div', { class: 'card-foot' }, [
-        button('详情', (event) => void showDetail(item, event.currentTarget), { class: 'btn btn-quiet btn-sm' }),
+    const state = item.upgradeAvailable ? { label: '有新版本', tone: 'warning' } : item.mounted ? { label: '已挂载', tone: 'ok' } : { label: '未挂载', tone: 'neutral' }
+    const metaParts = [`${KIND_LABELS[item.kind] ?? item.kind} · v${item.version}`]
+    if (item.category !== null && item.category !== undefined && item.category.length > 0) metaParts.push(item.category)
+    if (item.mounted) metaParts.push(`已挂载 v${item.mountedVersion ?? item.version}`)
+    metaParts.push(`加载 ${item.loadCount ?? 0} 次`)
+    return marketCard({
+      iconName: item.kind === 'skill' ? 'sparkles' : 'folder',
+      title: item.displayName ?? item.name,
+      badgeLabel: state.label,
+      badgeTone: state.tone,
+      description: item.description || '暂无说明',
+      meta: metaParts.join(' · '),
+      actions: [
         item.mounted
-          ? button(isBusy ? '处理中…' : '卸载', (event) => void handleUnmount(item, event.currentTarget), {
+          ? button(isBusy ? '处理中…' : '卸载', (event) => {
+              event.stopPropagation()
+              void handleUnmount(item, event.currentTarget)
+            }, {
               class: 'btn btn-quiet btn-sm',
-              disabled: isBusy || ctx.meta?.readOnly === true || ctx.member?.role === 'viewer',
+              disabled: isBusy || !writable(),
             })
-          : button(isBusy ? '处理中…' : '挂载', (event) => void chooseSession(item, event.currentTarget), {
+          : button(isBusy ? '处理中…' : '挂载', (event) => {
+              event.stopPropagation()
+              void chooseSession(item, event.currentTarget)
+            }, {
               class: 'btn btn-sm',
-              disabled: isBusy || ctx.meta?.readOnly === true || ctx.member?.role === 'viewer',
+              disabled: isBusy || !writable(),
             }),
-      ]),
-    ])
+      ],
+      onOpen: () => void showDetail(item),
+    })
   }
 
   async function chooseSession(item, anchor) {
@@ -303,31 +303,40 @@ export function createSkillsView(ctx) {
     }
   }
 
-  async function showDetail(item, anchor) {
+  async function showDetail(item) {
+    detail?.close()
     try {
       const payload = await ctx.api.resource(item.id)
-      const detail = payload?.resource ?? item
-      const versions = Array.isArray(detail.versions) ? detail.versions : []
-      const files = Array.isArray(detail.files) ? detail.files : []
-      openPopover(
-        anchor,
-        el('div', { class: 'menu' }, [
-          menuLabel(`${detail.displayName ?? detail.name} · v${detail.version}`),
-          el('p', { class: 'menu-note' }, detail.whenToUse || detail.description || '暂无用途说明'),
-          menuDivider(),
-          menuLabel('版本历史'),
-          ...(versions.length === 0
-            ? [el('p', { class: 'menu-note' }, '暂无版本')]
-            : versions.map((version) =>
-                el('p', { class: 'menu-note mono' }, `v${version.version} · ${version.message ?? ''}`),
-              )),
-          menuDivider(),
-          menuLabel('包含文件'),
-          ...(files.length === 0
-            ? [el('p', { class: 'menu-note' }, '仅正文')]
-            : files.map((file) => el('p', { class: 'menu-note mono' }, `${file.path} (${file.size} B)`))),
-        ]),
-      )
+      const detailData = payload?.resource ?? item
+      const versions = Array.isArray(detailData.versions) ? detailData.versions : []
+      const files = Array.isArray(detailData.files) ? detailData.files : []
+      const sections = [
+        { label: '用途', text: detailData.whenToUse || detailData.description || '暂无用途说明' },
+        {
+          label: '版本与加载',
+          text: `v${detailData.version}${detailData.category === undefined ? '' : ` · ${detailData.category}`} · 加载 ${detailData.loadCount ?? 0} 次`,
+        },
+      ]
+      sections.push({
+        label: '版本历史',
+        text:
+          versions.length === 0
+            ? '暂无版本'
+            : versions.map((version) => `v${version.version} · ${version.message ?? ''}`).join('\n'),
+      })
+      sections.push({
+        label: '包含文件',
+        text: files.length === 0 ? '仅正文' : files.map((file) => `${file.path} (${file.size} B)`).join('\n'),
+      })
+      if (Array.isArray(detailData.tags) && detailData.tags.length > 0) {
+        sections.push({ label: '标签', text: detailData.tags.join('、') })
+      }
+      detail = openDetail({
+        title: detailData.displayName ?? detailData.name,
+        subtitle: `${KIND_LABELS[detailData.kind] ?? detailData.kind} · ${payload?.mounted ? '已挂载本会话' : '未挂载'}`,
+        iconName: detailData.kind === 'skill' ? 'sparkles' : 'folder',
+        sections,
+      })
     } catch (failure) {
       error = describeError(failure)
       renderNotice()
@@ -356,12 +365,15 @@ export function createSkillsView(ctx) {
 
   return {
     element: root,
+    count: () => items.length,
     mount() {
       renderFilters()
       void load()
     },
     destroy() {
       loadSeq += 1
+      detail?.close()
+      detail = null
     },
   }
 }
