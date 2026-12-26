@@ -33,6 +33,7 @@
 | 第 5 章 本机执行端 | §5 | P1 | 本次交付（v2.0 规则级） |
 | 第 6 章 个人模式 | §6 | P2 | 本次交付（v2.0 概要） |
 | 第 7 章 全局状态与边界 | §7 | P1 | 本次交付（v2.0 规则级） |
+| 第 8 章 连接器（MCP） | §8 | P1：列表/工具清单/本人断开 | 待补（字段与错误码契约见 `TODO-agent-capabilities.md` §4.1） |
 
 - “细化”＝规则、字段、状态、验收可直接进入联调；“规则级”＝功能语义与异常已定，控件细节随实现补充；“概要”＝范围与边界已定，交互待 P2 细化。
 - 阶段二章节不允许以“P1 未实现”为由改变阶段一的接口语义，只允许追加字段与事件类型。
@@ -939,14 +940,96 @@ interface ResourceRef {
 - 不静默热升级；用户拒绝升级时保持锁定版本，不反复提示（每条通知只提示一次）。
 - 卸载资源需确认是否保留历史产物；卸载不删除已生成产物。
 
-### 4.9 页面与交互
+### 4.9 专家（自定义 Agent，P2）
+
+**定位与边界**：专家不是新的运行时，而是「可发布的会话预设」——系统提示 + 模型 + 工具/技能/知识绑定 + 开场信息。会话仍由同一内核执行；专家只决定创建会话时的 `AgentConfig` 与初始交互。三者分工：
+
+| 对象 | 回答的问题 | 生效方式 |
+|---|---|---|
+| 专家 AgentProfile | 用谁、以什么职责和口径工作 | 创建会话时解析为 AgentConfig，版本写进 Document |
+| 技能 SKILLS | 某类任务怎么做 | 作为专家绑定资源挂载到会话，模型按需加载 |
+| 连接器 MCP | 能访问哪些外部系统 | 提供工具；专家只声明工具名，执行仍走工具 PEP |
+
+**数据模型**（治理域快照 `experts[]`；v2 快照缺字段按空数组迁移，不升版本）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | string | `exp-<uuid>`，创建后不可变 |
+| `name` | string | 技术名，组织内唯一，`[a-z0-9-]{1,32}` |
+| `displayName` / `description` / `whenToUse` | string | 展示名（≤60 字）、一句话说明（≤500）、何时使用（≤300） |
+| `category` / `tags` | string / string[] | 广场筛选维度；标签最多 8 个 |
+| `ownerId` | string | 归属人；端侧「我的专家」按此过滤 |
+| `status` | `draft` \| `published` \| `offline` | 生命周期状态 |
+| `version` | string | 当前工作版本号；发布后等于 `publishedVersion` |
+| `config` | `ExpertConfig` | 当前工作配置（草稿可改；已发布修改必须走新版本） |
+| `versions` | `ExpertVersion[]` | 不可变发布快照（版本号、说明、config、创建人、时间） |
+| `publishedVersion` / `publishedAt` | string \| null | 当前对外版本与发布时间 |
+| `visibility` | `{allMembers, memberIds, teamIds}` | 默认不授权任何成员（与模型/连接器一致） |
+| `sortOrder` / `featured` | number / boolean | 广场排序；推荐优先于排序值 |
+| `stats` | `{sessions, lastUsedAt, memberIds}` | 会话创建次数、最近使用、去重使用者 |
+| `offlineAt` / `createdAt` / `updatedAt` / `origin` | | 审计字段 |
+
+`ExpertConfig`：`modelId`（必须已启用且成员可见）、`systemPrompt`（1–8000 字）、`tools[]`（必须命中部署工具目录）、`skills[]`（必须已发布且有版本记录）、`knowledge[]`（必须已发布；当前只登记不注入）、`reasoningEffort`、`greeting`、`starters[]`（≤6 条）。
+
+**生命周期**：
+
+```
+draft --publish--> published --offline--> offline --publish--> published（新版本）
+  |                    |                      |
+  +--delete（未发布过）  +--config 只读           +--已绑定会话不受影响
+```
+
+- 发布冻结当前 `config` 为不可变版本；已发布专家 `PATCH config` 返回 `ADMIN_CONFLICT`，元数据与授权可改。
+- 下架只阻止新会话创建；已绑定会话继续使用 Document 中锁定的历史版本。
+- 删除只允许从未发布过的草稿；有版本历史的专家必须保留台账。
+
+**会话绑定**：`SessionDocument.expert = {id, version}`，创建时由 `resolveExpertForSession` 一次完成状态、可见性、发布快照、模型可见性、工具目录、技能授权、知识资源与配额校验；任一失败即拒绝且写 `expert.use` denied 审计。绑定成功后：
+
+- 系统提示以独立 section（`pobuddy:expert`，order 100）追加在部署人设之后，不 interpolate；
+- 工具集取快照 `config.tools`；有绑定技能时自动追加 `skill` 工具；
+- 技能按锁定版本挂载（与显式挂载同一套 `mountSkillsOnCreate`），技能正文仍由内容寻址存储托管；
+- 统计写 `stats.sessions + 1` 与去重使用者，审计 `expert.bind` 记录版本与成员。
+
+**端侧 API**（`/app/api/experts`，身份 `x-pobuddy-user`）：
+
+- `GET /experts?filter=all|mine&category=&q=&limit=1..50&cursor=`：`all` 只返回已发布且授权给当前成员的专家；`mine` 返回本人全部状态。响应含 `experts[]`、`categories[]`、`nextCursor`、`total`、`note`。
+- `GET /experts/:id`：我的专家返回 `systemPrompt` 与版本历史；广场专家不返回系统提示；未发布未授权按 `EXPERT_NOT_FOUND`（不泄露存在性）。
+- `POST /experts/draft`：`{description, modelId?}` 经模型网关生成配置，只回显 `draft`，不落库、不自动发布；要求可写、非只读、非 viewer。
+- `POST /experts`：显式保存为草稿（归属当前成员）；`PATCH /experts/:id`：仅归属人且仅草稿可改。
+- 创建会话：`POST /sessions` 接受 `{expertId}`，此时 `model` 可省略；摘要返回 `expert: {id, name, displayName, version}` 与挂载资源。
+
+**管理端 API**（`/admin/api/experts`，权限 `experts:read|write|publish`）：清单/创建/编辑/发布/下线/授权/排序/删除，全部审计；发布会校验工具目录与绑定资源，失败不落版本。
+
+**页面与交互**：
+
+- 广场/我的两个入口；领域与关键词筛选由服务端完成，分页游标「加载更多」。
+- 卡片展示名称、领域、说明、模型、技能/工具/知识数量与使用量；详情展示用途、开场提问、版本历史；系统提示仅本人可见。
+- 「使用该专家」直接创建会话并跳转，不需要再选模型；只读与 viewer 禁用，草稿/下架置灰并说明原因。
+- 创建走「描述 → 生成配置 → 预览确认 → 保存草稿」，可返回修改描述；保存后进入「我的专家」，不自动发布。
+
+**错误码**：
+
+| 错误码 | HTTP | 触发 |
+|---|---|---|
+| `EXPERT_NOT_FOUND` | 404 | 不存在、未发布/未授权对当前成员不可见 |
+| `EXPERT_OFFLINE` | 409 | 专家已下架，不能创建新会话 |
+| `EXPERT_NOT_READY` | 409 | 草稿无发布版本、绑定技能/知识/工具不可用 |
+| `EXPERT_NOT_AUTHORIZED` | 403 | 成员不在授权范围，或非归属人编辑 |
+| `EXPERT_GENERATE_FAILED` | 502 | 草稿生成时网关不可达、超时或输出不可解析 |
+| `MODEL_DISABLED` / `MODEL_NOT_VISIBLE` | 409 / 403 | 绑定模型停用、Provider 未就绪或未授权成员 |
+| `SKILL_NOT_AUTHORIZED` / `RESOURCE_NOT_FOUND` | 403 / 404 | 绑定技能未授权 |
+| `QUOTA_EXCEEDED` | 429 | 创建会话前配额校验未通过 |
+
+**安全与审计**：端侧不返回他人授权名单与系统提示；生成草稿不落库；发布与下架都写审计并保留历史版本；统计只按会话创建计数，不记录对话内容；`expert.use` 拒绝写明原因（状态、可见性、模型、技能、工具、配额）。
+
+### 4.10 页面与交互
 
 - 附件区位于输入区上方，支持拖拽、粘贴与选择文件；上传中显示进度与取消。
 - 产物面板按时间倒序，支持按类型过滤与“定位到事件流”。
 - 资源面板在会话侧栏，展示已挂载资源的版本与升级状态；升级入口带受影响提示。
 - 空态与失败态分离，均提供下一步动作。
 
-### 4.10 状态与异常处理
+### 4.11 状态与异常处理
 
 | 场景 | 展示 | 动作 |
 |---|---|---|
@@ -960,14 +1043,14 @@ interface ResourceRef {
 | 升级失败 | 原因 | 保持原版本；重试 |
 | 预览不支持的类型 | “不支持预览” | 下载或打开方式选择 |
 
-### 4.11 隐私与审计要求
+### 4.12 隐私与审计要求
 
 - 附件与产物的上传、下载、删除均以控制面审计为准；端侧不记录文件内容。
 - 不上传本地绝对路径；展示使用文件名与工作目录别名。
 - 预签名 URL 与短期令牌不落盘、不进日志、不进诊断包。
 - 删除与清理操作二次确认，并明确“由服务端执行、不可恢复”。
 
-### 4.12 验收要点
+### 4.13 验收要点
 
 1. 大文件上传不经过工具调用通道，进度与取消可用，重复 `digest` 有去重提示。
 2. 上传未完成时不能提交引用；失败重试不产生重复附件。

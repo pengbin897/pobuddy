@@ -36,9 +36,11 @@ const ASSET_FILES: readonly string[] = [
   'js/ui/composer.js',
   'js/views/identity.js',
   'js/views/home.js',
-  'js/views/placeholder.js',
+  'js/views/connectors.js',
+  'js/views/experts.js',
   'js/views/session-detail.js',
   'js/views/settings.js',
+  'js/views/skills.js',
 ]
 
 interface CacheEntry {

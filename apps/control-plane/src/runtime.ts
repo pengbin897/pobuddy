@@ -35,6 +35,11 @@ export interface ControlPlaneOptions {
   readonly readOnly?: () => boolean
   /** 实时流缓冲；省略时按默认参数新建（测试可注入自定义合批间隔）。 */
   readonly live?: LiveStreams
+  /**
+   * 工具目录（G4）：创建会话时校验声明的工具都存在。
+   * 省略即本部署没有工具，任何非空声明都会被拒绝。
+   */
+  readonly toolCatalog?: { has(name: string): boolean }
 }
 
 interface SessionRuntimeState {
@@ -62,6 +67,7 @@ export class ControlPlane {
   private readonly log: (line: string) => void
   private readonly guard: ControlGuard | undefined
   private readonly readOnly: () => boolean
+  private readonly toolCatalog: { has(name: string): boolean } | undefined
   private readonly runtimes = new Map<SessionId, SessionRuntimeState>()
   private readonly phase = new Map<SessionId, 'running' | 'idle'>()
   private readonly writerId: WriterId = asWriterId(`cp-${process.pid}`)
@@ -77,6 +83,7 @@ export class ControlPlane {
     this.log = options.logger ?? (() => undefined)
     this.guard = options.guard
     this.readOnly = options.readOnly ?? (() => false)
+    this.toolCatalog = options.toolCatalog
     this.live = options.live ?? new LiveStreams({ logger: this.log })
     this.unsubscribe = this.kernel.onEmission((emission) => {
       void this.persistEmission(emission)
@@ -90,9 +97,12 @@ export class ControlPlane {
     readonly title?: string
     readonly agent: AgentConfig
     readonly executionMode?: 'managed' | 'local'
+    /** 专家绑定（E3）：与版本一起写入 Document，后续发布不影响本会话。 */
+    readonly expert?: { readonly id: string; readonly version: string }
   }): Promise<SessionSummary> {
     const sessionId = asSessionId(input.sessionId ?? `sess-${crypto.randomUUID()}`)
     const owner = (input.owner ?? 'anonymous') as UserId
+    this.assertToolsDeclared(input.agent.tools)
     await this.guard?.assertSessionCreate({
       ...(input.owner === undefined ? {} : { owner: input.owner }),
       model: input.agent.model,
@@ -106,6 +116,7 @@ export class ControlPlane {
       now: new Date(this.now()).toISOString(),
       ...(input.executionMode === undefined ? {} : { executionMode: input.executionMode }),
       ...(input.title === undefined ? {} : { title: input.title }),
+      ...(input.expert === undefined ? {} : { expert: input.expert }),
     })
     await this.store.createSession(document)
     this.log(`session.create id=${sessionId} owner=${owner}`)
@@ -169,6 +180,42 @@ export class ControlPlane {
     await this.setStatus(sessionId, 'archived')
     await this.dropRuntime(sessionId)
     this.phase.delete(sessionId)
+  }
+
+  /**
+   * 会话级工具声明（S3）：后挂载技能时把 `skill` 加入会话工具集。
+   *
+   * 只增不减：卸载后工具声明保留，但内核目录里没有技能时不会注册该工具，
+   * 模型仍然看不到它（避免为了卸载再写一次会话文档）。
+   */
+  async declareTool(sessionId: SessionId, tool: string): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const document = await this.store.readDocument(sessionId)
+      if (document.agent.tools.includes(tool)) return
+      const next = withDocumentVersion(
+        document,
+        { agent: { ...document.agent, tools: [...document.agent.tools, tool] } },
+        new Date(this.now()).toISOString(),
+      )
+      const mutation = { expectedVersion: document.version, next }
+      const state = this.runtimes.get(sessionId)
+      if (state !== undefined) {
+        await this.store.commit({ sessionId, epoch: state.lease.epoch, document: mutation }, this.now())
+        return
+      }
+      const committed = await withWriter(this.store, sessionId, this.writerId, async (lease) => {
+        await this.store.commit({ sessionId, epoch: lease.epoch, document: mutation }, this.now())
+        return true
+      }).catch((error: unknown) => {
+        if (error instanceof PobuddyError && error.code === 'STORE_DOCUMENT_VERSION_CONFLICT') return false
+        throw error
+      })
+      if (committed === true) {
+        this.log(`session.declare_tool id=${sessionId} tool=${tool}`)
+        return
+      }
+    }
+    throw new PobuddyError('STORE_DOCUMENT_VERSION_CONFLICT', `cannot declare tool for ${sessionId}`)
   }
 
   /** 恢复归档会话：重新校验模型可见性与只读状态，失败时保持归档。 */
@@ -260,6 +307,20 @@ export class ControlPlane {
 
   // ── 内部 ──────────────────────────────────────────────────────────────
 
+  /** 会话级能力声明（G4）：目录外/未配置目录的工具一律拒绝，避免"声明了但永不执行"。 */
+  private assertToolsDeclared(tools: readonly string[]): void {
+    if (tools.length === 0) return
+    const catalog = this.toolCatalog
+    if (catalog === undefined) {
+      throw new PobuddyError('BAD_REQUEST', `tool catalog is not configured; cannot declare tools: ${tools.join(', ')}`)
+    }
+    const unknown = tools.filter((tool) => !catalog.has(tool))
+    if (unknown.length > 0) {
+      throw new PobuddyError('BAD_REQUEST', `unknown tools: ${unknown.join(', ')}`)
+    }
+  }
+
+
   private async ensureRuntime(sessionId: SessionId): Promise<SessionRuntimeState> {
     if (this.closed) throw new PobuddyError('KERNEL_UNAVAILABLE', 'control plane is closed')
     const existing = this.runtimes.get(sessionId)
@@ -304,7 +365,9 @@ export class ControlPlane {
     if (state === undefined) return
     this.runtimes.delete(sessionId)
     clearInterval(state.renewTimer)
-    await state.queue.catch(() => undefined)
+    // 等待审批的 turn 可能挂起很久：先取消，再有界等待队列收尾（G3a）。
+    await this.kernel.cancel(sessionId).catch(() => undefined)
+    await settleBounded(state.queue, 3_000)
     await this.store.releaseWriter(state.lease).catch(() => undefined)
     await this.kernel.evict(sessionId).catch(() => undefined)
     this.log(`runtime.deactivate session=${sessionId}`)
@@ -417,6 +480,17 @@ export class ControlPlane {
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** 有界等待：取消后仍未收尾的 turn 不应无限期阻塞 reset/archive/close。 */
+function settleBounded(promise: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    void promise.catch(() => undefined).then(() => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
 }
 
 const NOTICE_COPY: Partial<Record<PobuddyErrorShape['code'], string>> = {

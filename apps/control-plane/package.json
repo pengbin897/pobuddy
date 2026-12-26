@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@modelcontextprotocol/client": "2.2.0",
     "@pobuddy/client-app": "workspace:*",
     "@pobuddy/dsh-kernel": "workspace:*",
     "@pobuddy/durable-task": "workspace:*",

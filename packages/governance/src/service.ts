@@ -5,10 +5,12 @@ import { DEMO_TOKENS } from './seed.ts'
 import { GovernanceStore } from './store.ts'
 import type {
   AdminRole,
+  AgentProfile,
   ApprovalChainResult,
   ApprovalPolicy,
   ApprovalRequest,
   ApprovalSweepResult,
+  ApprovalWaitResult,
   ArchivePolicy,
   ArtifactPolicy,
   ApprovalStatus,
@@ -18,6 +20,11 @@ import type {
   AuditQuery,
   Capability,
   CleanupTask,
+  ConnectorProbeResult,
+  ConnectorStatus,
+  ConnectorTransport,
+  ConnectorView,
+  ConnectorVisibility,
   ControlGuard,
   Device,
   DlpRule,
@@ -25,11 +32,25 @@ import type {
   EgressCheckResult,
   EgressPolicy,
   Evidence,
+  ExpertConfig,
+  ExpertDraft,
+  ExpertListPage,
+  ExpertSkillRef,
+  ExpertStatus,
+  ExpertVersion,
+  ExpertVersionView,
+  ExpertView,
+  ExpertVisibility,
   GovernanceSnapshot,
   IdentityConfig,
   GatewayConfigModel,
   GatewayConfigSnapshot,
+  McpConnector,
+  McpConnectorRuntimePort,
+  McpRunSpec,
   Member,
+  MemberConnectorView,
+  MemberExpertView,
   MemberModelView,
   ModelEntry,
   ModelStatus,
@@ -44,16 +65,49 @@ import type {
   QuotaPolicy,
   RequestContext,
   ResourceMount,
+  ResourceKind,
   ResourceUpgradeResult,
+  ResourceVisibility,
+  ResolvedExpert,
   RoutingPolicy,
+  SessionExpertRef,
+  SessionResourceRef,
   SharedResource,
+  SkillCatalogEntry,
+  SkillContent,
+  SkillInvocation,
+  SkillUpgradeResult,
+  SkillVerification,
+  SkillVersion,
+  SkillView,
+  MemberResourceView,
   SystemState,
+  ToolCallDecision,
+  ToolRouteDecision,
   WorkerPool,
   TrustLevel,
   WorkerRecord,
   WorkerView,
 } from './types.ts'
 import { maskSecret, MemorySecretStore, type SecretStore } from './secrets.ts'
+import {
+  MemorySkillContentStore,
+  bundleSize,
+  canonicalSkillBundle,
+  signSkillChecksum,
+  skillChecksum,
+  skillFileHash,
+  verifySkillSignature,
+  type SkillBundle,
+  type SkillContentStore,
+} from './skill-content.ts'
+import { SEED_SKILL_BUNDLES } from './seed.ts'
+import {
+  SkillPackageError,
+  extractSkillBody,
+  parseSkillPackage,
+  type ParsedSkillPackage,
+} from './skill-package.ts'
 import {
   checksum,
   hostMatches,
@@ -79,6 +133,8 @@ export interface SessionReader {
 export interface SessionCommander {
   cancel(sessionId: SessionId): Promise<void>
   archive(sessionId: SessionId): Promise<void>
+  /** 后挂载技能时把工具加入会话声明（S3）；省略时只记录挂载。 */
+  declareTool?(sessionId: SessionId, tool: string): Promise<void>
 }
 
 export interface GovernanceServiceOptions {
@@ -87,6 +143,9 @@ export interface GovernanceServiceOptions {
   readonly commands: SessionCommander
   readonly kernel?: { readonly activeCount: number; readonly maxActiveSessions: number }
   readonly gatewayUrl?: string
+  /** 网关 bearer 令牌（E5 生成专家草稿时复用同一入口）。 */
+  readonly gatewayToken?: string
+  readonly upstreamProvider?: string
   readonly devTokens: boolean
   /** 密钥存储；省略时为进程内存（测试用），生产由装配层注入加密文件实现。 */
   readonly secrets?: SecretStore
@@ -96,6 +155,24 @@ export interface GovernanceServiceOptions {
   readonly logger?: (line: string) => void
   readonly fetchImpl?: typeof fetch
   readonly serviceVersion?: string
+  /** MCP 运行时端口（控制面装配）；缺失时连接/探测接口显式失败。 */
+  readonly mcp?: McpConnectorRuntimePort
+  /** stdio 命令白名单校验；缺失时只允许 `node` 与当前 node 可执行文件。 */
+  readonly isMcpCommandAllowed?: (command: string) => boolean
+  /** 技能内容存储（S1）；省略时为进程内存实现。 */
+  readonly skillContent?: SkillContentStore
+  /** 允许发布包含可执行脚本的技能包；默认 false（无容器沙箱时 fail-closed）。 */
+  readonly allowSkillScripts?: boolean
+  /** 挂载/升级后需要重新激活的会话（控制面据此逐出内核）。 */
+  readonly onSessionsInvalidated?: (sessionIds: readonly string[]) => void
+  /**
+   * 工具目录（E7）：专家发布时校验绑定的工具真实存在。
+   * 省略时只做形状校验；控制面创建会话仍会按目录 fail-closed。
+   */
+  readonly toolCatalog?: {
+    readonly has: (name: string) => boolean
+    readonly names?: () => readonly string[]
+  }
 }
 
 export interface LoginResult {
@@ -122,6 +199,18 @@ export interface RouteDecision {
   readonly agentTrust: TrustLevel | null
 }
 
+/** 专家配置输入（创建/更新/发布共用；缺省字段按保守值补齐）。 */
+export interface ExpertConfigInput {
+  readonly modelId?: string
+  readonly systemPrompt?: string
+  readonly tools?: readonly string[]
+  readonly skills?: readonly string[]
+  readonly knowledge?: readonly string[]
+  readonly reasoningEffort?: string | null
+  readonly greeting?: string
+  readonly starters?: readonly string[]
+}
+
 /**
  * 管理台业务服务。
  *
@@ -138,6 +227,9 @@ export class GovernanceService {
   private readonly log: (line: string) => void
   private readonly fetchImpl: typeof fetch
   private readonly secrets: SecretStore
+  private readonly skillContent: SkillContentStore
+  /** 技能包签名密钥；首次使用时从 SecretStore 读取或生成，明文只在服务端内存。 */
+  private signingKey: string | undefined
 
   constructor(options: GovernanceServiceOptions) {
     this.options = options
@@ -147,6 +239,7 @@ export class GovernanceService {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.quota = new QuotaGovernor(this.clock)
     this.secrets = options.secrets ?? new MemorySecretStore()
+    this.skillContent = options.skillContent ?? new MemorySkillContentStore()
   }
 
   get storeRef(): GovernanceStore {
@@ -211,6 +304,21 @@ export class GovernanceService {
             tools: toJson(input.tools ?? []),
           })
           throw new PobuddyError('MODEL_DISABLED', `model ${input.model} does not support tools`)
+        }
+        // 功能开关真实生效（G4）：关闭后不允许再声明工具集，避免"开关只展示不拦截"。
+        if ((input.tools?.length ?? 0) > 0 && state.system.featureFlags['tools.execute'] === false) {
+          await this.auditSystemDenied('session.create.tools', '工具执行开关已关闭，拒绝携带工具集创建会话', {
+            model: input.model,
+            tools: toJson(input.tools ?? []),
+          })
+          throw new PobuddyError('ADMIN_POLICY_DENIED', 'tool execution is disabled by feature flag')
+        }
+        // 技能加载单独受开关约束（S2）：关闭后不能再声明 `skill`。
+        if ((input.tools ?? []).includes('skill') && state.system.featureFlags['skills.execute'] === false) {
+          await this.auditSystemDenied('session.create.skill', '技能执行开关已关闭，拒绝声明 skill 工具', {
+            model: input.model,
+          })
+          throw new PobuddyError('ADMIN_POLICY_DENIED', 'skill execution is disabled by feature flag')
         }
         if (input.executionMode === 'local') {
           const personal = state.policies.personal
@@ -3034,6 +3142,10 @@ export class GovernanceService {
     assertCan(ctx.principal.role, 'resources:write')
     if (input.name.trim().length === 0) throw new PobuddyError('BAD_REQUEST', 'resource name is required')
     if (!['skill', 'knowledge', 'prompt'].includes(input.kind)) throw new PobuddyError('BAD_REQUEST', 'invalid resource kind')
+    // 技能包必须带正文与版本记录；通用登记会覆盖 contentRef/versions，造成内容丢失。
+    if (input.kind === 'skill') {
+      throw new PobuddyError('BAD_REQUEST', '技能包请通过 /admin/api/skills 登记并附带 SKILL.md 内容')
+    }
     const existing = input.id === undefined ? undefined : this.store.state.resources.find((item) => item.id === input.id)
     const resource: SharedResource = {
       id: existing?.id ?? newId('res'),
@@ -3200,6 +3312,2899 @@ export class GovernanceService {
     return mount
   }
 
+  // ── 技能包（S1–S7，契约见 design/TODO-agent-capabilities.md §6）─────────
+
+  /**
+   * 首次启动把内置演示技能写入内容存储并登记版本（幂等）。
+   * 失败只记录日志：种子技能不可用不应阻塞平台启动。
+   */
+  async bootstrapSkills(): Promise<void> {
+    for (const [name, markdown] of Object.entries(SEED_SKILL_BUNDLES)) {
+      const resource = this.store.state.resources.find((item) => item.kind === 'skill' && item.name === name)
+      if (resource === undefined) continue
+      if ((resource.versions ?? []).length > 0) continue
+      try {
+        const parsed = parseSkillPackage(
+          { markdown },
+          resource.displayName === undefined ? {} : { displayName: resource.displayName },
+        )
+        const stored = await this.skillContent.put(parsed.bundle)
+        const version: SkillVersion = {
+          version: resource.version,
+          checksum: stored.ref,
+          signature: signSkillChecksum(stored.ref, await this.signingKeyValue()),
+          size: bundleSize(parsed.bundle),
+          entry: parsed.bundle.entry,
+          files: parsed.files,
+          message: '内置演示技能',
+          createdAt: nowIso(this.clock),
+          createdBy: 'system',
+        }
+        await this.store.mutate((state) => {
+          const index = state.resources.findIndex((item) => item.id === resource.id)
+          const current = state.resources[index]
+          if (current === undefined) return
+          state.resources[index] = {
+            ...current,
+            checksum: stored.ref,
+            contentRef: stored.ref,
+            entry: parsed.bundle.entry,
+            scripts: parsed.scripts,
+            versions: [version],
+            stats: current.stats ?? { loads: 0, lastLoadedAt: null },
+          }
+        })
+      } catch (error) {
+        this.log(`skill.bootstrap_failed name=${name} ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+
+  /** 管理端技能列表（S1/S6）：版本、校验和、授权计数与调用统计。 */
+  listSkills(): Record<string, unknown> {
+    const skills = this.skillResources().map((resource) => this.skillView(resource))
+    return {
+      skills,
+      mountPolicy: this.store.state.mountPolicy,
+      stats: {
+        total: skills.length,
+        published: skills.filter((skill) => skill.status === 'published').length,
+        verified: skills.filter((skill) => skill.verified).length,
+        loads: skills.reduce((sum, skill) => sum + (skill.stats?.loads ?? 0), 0),
+      },
+      contentStoreKind: this.skillContent.kind,
+      note: '技能正文按内容寻址存储；校验和来自内容本身，加载时重算并验签，篡改不会静默通过。',
+    }
+  }
+
+  /** 登记技能包：解析 frontmatter、写入内容存储、签名并登记首个版本。 */
+  async createSkill(
+    ctx: RequestContext,
+    input: {
+      readonly version: string
+      readonly markdown?: string
+      readonly files?: Readonly<Record<string, string>>
+      readonly displayName?: string
+      readonly category?: string
+      readonly tags?: readonly string[]
+      readonly status?: 'draft' | 'published'
+      readonly visibility?: Partial<ResourceVisibility>
+      readonly invocation?: Partial<SkillInvocation>
+      readonly message?: string
+    },
+  ): Promise<SkillView> {
+    assertCan(ctx.principal.role, 'resources:write')
+    const version = normalizeSkillVersion(input.version)
+    const parsed = parseSkillInput(input, this.allowScripts())
+    if (this.skillResources().some((item) => item.name === parsed.name)) {
+      throw new PobuddyError('ADMIN_CONFLICT', `技能 ${parsed.name} 已存在；新内容请发布新版本`)
+    }
+    const stored = await this.skillContent.put(parsed.bundle)
+    const now = nowIso(this.clock)
+    const versionRecord: SkillVersion = {
+      version,
+      checksum: stored.ref,
+      signature: signSkillChecksum(stored.ref, await this.signingKeyValue()),
+      size: parsed.size,
+      entry: parsed.bundle.entry,
+      files: parsed.files,
+      message: (input.message ?? '初始版本').trim(),
+      createdAt: now,
+      createdBy: ctx.principal.id,
+    }
+    const resource: SharedResource = {
+      id: newId('res-skill'),
+      name: parsed.name,
+      kind: 'skill',
+      version,
+      status: input.status ?? 'draft',
+      checksum: stored.ref,
+      updatedAt: now,
+      origin: 'api',
+      displayName: parsed.displayName,
+      description: parsed.description,
+      whenToUse: parsed.whenToUse,
+      category: parsed.category,
+      tags: parsed.tags,
+      visibility: normalizeResourceVisibility(input.visibility),
+      contentRef: stored.ref,
+      entry: parsed.bundle.entry,
+      scripts: parsed.scripts,
+      invocation: {
+        modelInvocable: input.invocation?.modelInvocable !== false,
+        userInvocable: input.invocation?.userInvocable !== false,
+      },
+      versions: [versionRecord],
+      stats: { loads: 0, lastLoadedAt: null },
+    }
+    await this.store.mutate((state) => {
+      state.resources.push(resource)
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'skill.create',
+      targetType: 'resource',
+      targetId: resource.id,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `登记技能 ${resource.name}@${version}（${resource.status}）`,
+      detail: { checksum: stored.ref, size: parsed.size, files: parsed.files.length, scripts: parsed.scripts },
+    })
+    return this.skillView(resource)
+  }
+
+  /** 更新技能元数据、状态、授权范围与调用面；发布要求内容已就绪。 */
+  async updateSkill(
+    ctx: RequestContext,
+    resourceId: string,
+    patch: {
+      readonly displayName?: string
+      readonly description?: string
+      readonly whenToUse?: string | null
+      readonly category?: string | null
+      readonly tags?: readonly string[]
+      readonly status?: 'draft' | 'published' | 'offline'
+      readonly visibility?: Partial<ResourceVisibility>
+      readonly invocation?: Partial<SkillInvocation>
+    },
+  ): Promise<SkillView> {
+    assertCan(ctx.principal.role, 'resources:write')
+    const resource = this.requireSkill(resourceId)
+    const nextStatus = patch.status ?? resource.status
+    if (nextStatus === 'published' && (resource.versions ?? []).length === 0) {
+      throw new PobuddyError('ADMIN_CONFLICT', '技能还没有可用版本，先发布内容再上线')
+    }
+    const updated = await this.store.mutate((state) => {
+      const index = state.resources.findIndex((item) => item.id === resourceId)
+      const current = state.resources[index]
+      if (current === undefined) throw new PobuddyError('RESOURCE_NOT_FOUND', `resource ${resourceId} not found`)
+      const next: SharedResource = {
+        ...current,
+        ...(patch.displayName === undefined ? {} : { displayName: patch.displayName.trim() }),
+        ...(patch.description === undefined ? {} : { description: patch.description.trim() }),
+        ...(patch.whenToUse === undefined ? {} : { whenToUse: patch.whenToUse === null ? null : patch.whenToUse.trim() }),
+        ...(patch.category === undefined ? {} : { category: patch.category === null ? null : patch.category.trim() }),
+        ...(patch.tags === undefined ? {} : { tags: patch.tags }),
+        ...(patch.status === undefined ? {} : { status: patch.status }),
+        ...(patch.visibility === undefined ? {} : { visibility: normalizeResourceVisibility(patch.visibility) }),
+        ...(patch.invocation === undefined
+          ? {}
+          : {
+              invocation: {
+                modelInvocable: patch.invocation.modelInvocable ?? current.invocation?.modelInvocable ?? true,
+                userInvocable: patch.invocation.userInvocable ?? current.invocation?.userInvocable ?? true,
+              },
+            }),
+        updatedAt: nowIso(this.clock),
+      }
+      state.resources[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'skill.update',
+      targetType: 'resource',
+      targetId: resourceId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `更新技能 ${updated.name}（${updated.status}）`,
+      detail: {
+        status: updated.status,
+        visibility: toJson(updated.visibility ?? { allMembers: false, memberIds: [], teamIds: [] }),
+        modelInvocable: updated.invocation?.modelInvocable ?? true,
+      },
+    })
+    return this.skillView(updated)
+  }
+
+  /**
+   * 发布新版本（S3/S6）：内容寻址 + 验签，锁定版本的挂载不随升级变化；
+   * 有受影响会话时必须显式确认，确认后只影响新请求（控制面逐出内核重新激活）。
+   */
+  async publishSkillVersion(
+    ctx: RequestContext,
+    resourceId: string,
+    input: {
+      readonly version: string
+      readonly markdown?: string
+      readonly files?: Readonly<Record<string, string>>
+      readonly message?: string
+      readonly acknowledge?: boolean
+    },
+  ): Promise<SkillUpgradeResult> {
+    assertCan(ctx.principal.role, 'resources:write')
+    const version = normalizeSkillVersion(input.version)
+    const resource = this.requireSkill(resourceId)
+    if ((resource.versions ?? []).some((item) => item.version === version)) {
+      throw new PobuddyError('ADMIN_CONFLICT', `技能 ${resource.name} 已存在版本 ${version}`)
+    }
+    const parsed = parseSkillInput(input, this.allowScripts())
+    if (parsed.name !== resource.name) {
+      throw new PobuddyError('BAD_REQUEST', `技能包名 ${parsed.name} 与已登记技能 ${resource.name} 不一致`)
+    }
+    const affectedSessions = this.affectedSessions(resourceId)
+    if (affectedSessions.length > 0 && input.acknowledge !== true) {
+      await this.auditEvent({
+        actor: actorOf(ctx),
+        source: 'admin-api',
+        action: 'skill.upgrade',
+        targetType: 'resource',
+        targetId: resourceId,
+        sessionId: null,
+        result: 'denied',
+        evidence: 'strong',
+        summary: `拒绝静默升级技能：${affectedSessions.length} 个会话受影响`,
+        detail: { version, affectedSessions: toJson(affectedSessions) },
+      })
+      throw new PobuddyError('ADMIN_CONFLICT', '技能升级会影响已有会话，需要显式确认', {
+        detail: { affectedSessions },
+      })
+    }
+    const stored = await this.skillContent.put(parsed.bundle)
+    const record: SkillVersion = {
+      version,
+      checksum: stored.ref,
+      signature: signSkillChecksum(stored.ref, await this.signingKeyValue()),
+      size: parsed.size,
+      entry: parsed.bundle.entry,
+      files: parsed.files,
+      message: (input.message ?? `升级到 ${version}`).trim(),
+      createdAt: nowIso(this.clock),
+      createdBy: ctx.principal.id,
+    }
+    const updated = await this.store.mutate((state) => {
+      const index = state.resources.findIndex((item) => item.id === resourceId)
+      const current = state.resources[index]
+      if (current === undefined) throw new PobuddyError('RESOURCE_NOT_FOUND', `resource ${resourceId} not found`)
+      const next: SharedResource = {
+        ...current,
+        version,
+        checksum: stored.ref,
+        contentRef: stored.ref,
+        entry: parsed.bundle.entry,
+        scripts: parsed.scripts,
+        ...(parsed.tags.length > 0 ? { tags: parsed.tags } : {}),
+        versions: [...(current.versions ?? []), record],
+        updatedAt: nowIso(this.clock),
+      }
+      state.resources[index] = next
+      state.mounts = state.mounts.map((mount) =>
+        mount.resourceId === resourceId && mount.mode === 'follow-latest' ? { ...mount, version } : mount,
+      )
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'skill.upgrade',
+      targetType: 'resource',
+      targetId: resourceId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `技能升级 ${updated.name} → ${version}`,
+      detail: {
+        checksum: stored.ref,
+        size: parsed.size,
+        affectedSessions: toJson(affectedSessions),
+        acknowledged: input.acknowledge === true,
+      },
+    })
+    this.invalidateSessions(affectedSessions)
+    return { skill: this.skillView(updated), affectedSessions }
+  }
+
+  /** 回滚到历史版本（S6）：内容不重写，只切换当前版本与 follow-latest 挂载。 */
+  async rollbackSkill(
+    ctx: RequestContext,
+    resourceId: string,
+    input: { readonly version: string; readonly acknowledge?: boolean },
+  ): Promise<SkillUpgradeResult> {
+    assertCan(ctx.principal.role, 'resources:write')
+    const resource = this.requireSkill(resourceId)
+    const target = this.versionRecord(resource, input.version)
+    if (target === undefined) {
+      throw new PobuddyError('ADMIN_NOT_FOUND', `技能 ${resource.name} 没有版本 ${input.version}`)
+    }
+    const affectedSessions = this.affectedSessions(resourceId)
+    if (affectedSessions.length > 0 && input.acknowledge !== true) {
+      throw new PobuddyError('ADMIN_CONFLICT', '技能回滚会影响已有会话，需要显式确认', {
+        detail: { affectedSessions },
+      })
+    }
+    const updated = await this.store.mutate((state) => {
+      const index = state.resources.findIndex((item) => item.id === resourceId)
+      const current = state.resources[index]
+      if (current === undefined) throw new PobuddyError('RESOURCE_NOT_FOUND', `resource ${resourceId} not found`)
+      const next: SharedResource = {
+        ...current,
+        version: target.version,
+        checksum: target.checksum,
+        contentRef: target.checksum,
+        entry: target.entry,
+        updatedAt: nowIso(this.clock),
+      }
+      state.resources[index] = next
+      state.mounts = state.mounts.map((mount) =>
+        mount.resourceId === resourceId && mount.mode === 'follow-latest' ? { ...mount, version: target.version } : mount,
+      )
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'skill.rollback',
+      targetType: 'resource',
+      targetId: resourceId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `技能回滚 ${updated.name} → ${target.version}`,
+      detail: { affectedSessions: toJson(affectedSessions), checksum: target.checksum },
+    })
+    this.invalidateSessions(affectedSessions)
+    return { skill: this.skillView(updated), affectedSessions }
+  }
+
+  /** 校验技能内容与签名（S1）：加载路径复用同一套判定。 */
+  async verifySkill(ctx: RequestContext, resourceId: string, version?: string): Promise<SkillVerification> {
+    const resource = this.requireSkill(resourceId)
+    const record = version === undefined ? this.currentVersionRecord(resource) : this.versionRecord(resource, version)
+    if (record === undefined) {
+      throw new PobuddyError('ADMIN_NOT_FOUND', `技能 ${resource.name} 没有可校验的版本`)
+    }
+    const result = await this.inspectSkill(resource, record)
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'skill.verify',
+      targetType: 'resource',
+      targetId: resourceId,
+      sessionId: null,
+      result: result.ok ? 'success' : 'failure',
+      evidence: 'strong',
+      summary: result.ok ? `技能校验通过 ${resource.name}@${record.version}` : `技能校验失败 ${resource.name}@${record.version}`,
+      detail: { issues: toJson(result.issues), recomputed: result.recomputed },
+    })
+    return result
+  }
+
+  /** 端侧资源目录（S4/S5）：只返回已发布且被授权的资源；未授权不返回、不占位。 */
+  async listMemberResources(
+    memberId: string,
+    options: { readonly filter?: 'all' | 'mounted'; readonly sessionId?: string } = {},
+  ): Promise<{ resources: MemberResourceView[]; note: string }> {
+    const state = this.store.state
+    const member = state.members.find((item) => item.id === memberId)
+    const sessionIds = new Set<string>()
+    if (options.sessionId !== undefined) {
+      sessionIds.add(options.sessionId)
+    } else {
+      for (const summary of await this.options.sessions.listSessions()) {
+        if (summary.document.owner === memberId) sessionIds.add(summary.document.sessionId)
+      }
+    }
+    const mounts = state.mounts.filter((mount) => sessionIds.has(mount.sessionId))
+    const rows: MemberResourceView[] = []
+    for (const resource of state.resources) {
+      if (resource.status !== 'published') continue
+      if (resource.kind === 'skill' && this.currentVersionRecord(resource) === undefined) continue
+      if (!this.isResourceVisible(resource, member)) continue
+      const mount = mounts.find((item) => item.resourceId === resource.id)
+      if (options.filter === 'mounted' && mount === undefined) continue
+      const effectiveVersion = mount === undefined ? resource.version : mount.mode === 'follow-latest' ? resource.version : mount.version
+      rows.push({
+        id: resource.id,
+        name: resource.name,
+        displayName: resource.displayName ?? resource.name,
+        kind: resource.kind,
+        description: resource.description ?? '',
+        category: resource.category ?? null,
+        tags: resource.tags ?? [],
+        version: resource.version,
+        status: resource.status,
+        mounted: mount !== undefined,
+        mountId: mount?.id ?? null,
+        mountMode: mount?.mode ?? null,
+        mountedVersion: mount === undefined ? null : effectiveVersion,
+        upgradeAvailable: mount !== undefined && mount.mode === 'locked' && mount.version !== resource.version,
+        loadCount: resource.stats?.loads ?? 0,
+        updatedAt: resource.updatedAt,
+      })
+    }
+    rows.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+    return {
+      resources: rows,
+      note: '只展示已发布且授权给当前成员的资源；锁定版本的挂载不会随升级变化。',
+    }
+  }
+
+  /** 端侧资源详情：版本历史只读，未授权按“不存在”处理。 */
+  memberResourceDetail(
+    memberId: string,
+    resourceId: string,
+    sessionId?: string,
+  ): { resource: SharedResource; visibilityNote: string; mounted: boolean } {
+    const member = this.store.state.members.find((item) => item.id === memberId)
+    const resource = this.store.state.resources.find((item) => item.id === resourceId)
+    if (resource === undefined || resource.status !== 'published' || !this.isResourceVisible(resource, member)) {
+      throw new PobuddyError('RESOURCE_NOT_FOUND', `resource ${resourceId} not found`)
+    }
+    const mounted = this.store.state.mounts.some(
+      (mount) => mount.resourceId === resourceId && (sessionId === undefined || mount.sessionId === sessionId),
+    )
+    return { resource, visibilityNote: '授权范围：组织 / 团队 / 成员三级，未授权资源不返回。', mounted }
+  }
+
+  /** 创建会话前解析技能选择：拒绝未授权、未发布或没有内容的技能，并留痕。 */
+  async resolveSkillSelection(
+    ctx: RequestContext,
+    memberId: string,
+    selection: readonly string[],
+  ): Promise<readonly SharedResource[]> {
+    const member = this.store.state.members.find((item) => item.id === memberId)
+    const resolved: SharedResource[] = []
+    const seen = new Set<string>()
+    for (const raw of selection) {
+      const key = raw.trim()
+      if (key.length === 0) continue
+      const resource = this.store.state.resources.find(
+        (item) => item.kind === 'skill' && (item.id === key || item.name === key),
+      )
+      if (resource === undefined || !this.isResourceVisible(resource, member)) {
+        await this.denyResource(ctx, 'resource.mount', key, null, '未授权或不存在')
+        throw new PobuddyError('RESOURCE_NOT_AUTHORIZED', `技能 ${key} 未授权或不存在`)
+      }
+      if (resource.status !== 'published') {
+        throw new PobuddyError('RESOURCE_OFFLINE', `技能 ${resource.name} 未发布`)
+      }
+      if (this.currentVersionRecord(resource) === undefined) {
+        throw new PobuddyError('RESOURCE_OFFLINE', `技能 ${resource.name} 还没有可用内容`)
+      }
+      if (seen.has(resource.id)) continue
+      seen.add(resource.id)
+      resolved.push(resource)
+    }
+    return resolved
+  }
+
+  /** 创建会话时批量落挂载：可见性在 `resolveSkillSelection` 已校验。 */
+  async mountSkillsOnCreate(
+    ctx: RequestContext,
+    sessionId: string,
+    selection: readonly SharedResource[],
+    mode?: 'locked' | 'follow-latest',
+  ): Promise<ResourceMount[]> {
+    if (selection.length === 0) return []
+    const effectiveMode = mode ?? (this.store.state.mountPolicy.lockVersionByDefault ? 'locked' : 'follow-latest')
+    if (effectiveMode === 'follow-latest' && !this.store.state.mountPolicy.allowFollowLatest) {
+      throw new PobuddyError('ADMIN_POLICY_DENIED', 'follow-latest 已被挂载策略禁用')
+    }
+    const now = nowIso(this.clock)
+    if (selection.some((resource) => resource.kind === 'skill')) {
+      await this.options.commands.declareTool?.(asSessionId(sessionId), 'skill')
+    }
+    const mounts: ResourceMount[] = selection.map((resource) => ({
+      id: newId('mount'),
+      resourceId: resource.id,
+      sessionId,
+      version: resource.version,
+      mode: effectiveMode,
+      mountedAt: now,
+      origin: 'api',
+    }))
+    await this.store.mutate((state) => {
+      state.mounts.push(...mounts)
+    })
+    for (const mount of mounts) {
+      const resource = selection.find((item) => item.id === mount.resourceId)
+      await this.auditEvent({
+        actor: actorOf(ctx),
+        source: 'admin-api',
+        action: 'resource.mount',
+        targetType: 'resource',
+        targetId: mount.resourceId,
+        sessionId,
+        result: 'success',
+        evidence: 'strong',
+        summary: `创建会话时挂载 ${resource?.name ?? mount.resourceId}@${mount.version}（${effectiveMode}）`,
+        detail: { sessionId, mode: effectiveMode, via: 'session.create' },
+      })
+    }
+    return mounts
+  }
+
+  /** 端侧挂载（S4/S5）：本人会话 + 资源授权双重约束。 */
+  async mountResource(
+    ctx: RequestContext,
+    resourceId: string,
+    input: { readonly sessionId: string; readonly mode?: 'locked' | 'follow-latest' },
+  ): Promise<MemberResourceView> {
+    const document = await this.requireOwnedSession(ctx, input.sessionId)
+    const member = this.store.state.members.find((item) => item.id === document.owner)
+    const resource = this.store.state.resources.find((item) => item.id === resourceId)
+    if (resource === undefined || !this.isResourceVisible(resource, member)) {
+      await this.denyResource(ctx, 'resource.mount', resourceId, input.sessionId, '未授权或不存在')
+      throw new PobuddyError('RESOURCE_NOT_FOUND', `resource ${resourceId} not found`)
+    }
+    if (resource.status !== 'published') {
+      await this.denyResource(ctx, 'resource.mount', resourceId, input.sessionId, '资源未发布')
+      throw new PobuddyError('RESOURCE_OFFLINE', `资源 ${resource.name} 未发布`)
+    }
+    if (resource.kind === 'skill' && this.currentVersionRecord(resource) === undefined) {
+      throw new PobuddyError('RESOURCE_OFFLINE', `技能 ${resource.name} 还没有可用内容`)
+    }
+    const mode = input.mode ?? (this.store.state.mountPolicy.lockVersionByDefault ? 'locked' : 'follow-latest')
+    if (mode === 'follow-latest' && !this.store.state.mountPolicy.allowFollowLatest) {
+      throw new PobuddyError('ADMIN_POLICY_DENIED', 'follow-latest 已被挂载策略禁用')
+    }
+    // 先补会话工具声明，再落挂载：任何一步失败都不会留下「挂载了但模型看不到」的半成品。
+    if (resource.kind === 'skill') {
+      await this.options.commands.declareTool?.(asSessionId(input.sessionId), 'skill')
+    }
+    await this.store.mutate((state) => {
+      state.mounts = state.mounts.filter(
+        (mount) => !(mount.sessionId === input.sessionId && mount.resourceId === resourceId),
+      )
+      state.mounts.push({
+        id: newId('mount'),
+        resourceId,
+        sessionId: input.sessionId,
+        version: resource.version,
+        mode,
+        mountedAt: nowIso(this.clock),
+        origin: 'api',
+      })
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'resource.mount',
+      targetType: 'resource',
+      targetId: resourceId,
+      sessionId: input.sessionId,
+      result: 'success',
+      evidence: 'strong',
+      summary: `会话挂载 ${resource.name}@${resource.version}（${mode}）`,
+      detail: { sessionId: input.sessionId, mode, visibility: toJson(resource.visibility ?? { allMembers: false, memberIds: [], teamIds: [] }) },
+    })
+    this.invalidateSessions([input.sessionId])
+    const rows = await this.listMemberResources(document.owner, { filter: 'all', sessionId: input.sessionId })
+    const view = rows.resources.find((item) => item.id === resourceId)
+    if (view === undefined) throw new PobuddyError('RESOURCE_NOT_FOUND', `resource ${resourceId} not found`)
+    return view
+  }
+
+  /** 端侧卸载：只移除挂载关系，不动资源与历史产物。 */
+  async unmountResource(ctx: RequestContext, sessionId: string, resourceId: string): Promise<{ removed: number }> {
+    await this.requireOwnedSession(ctx, sessionId)
+    const removed = await this.store.mutate((state) => {
+      const before = state.mounts.length
+      state.mounts = state.mounts.filter(
+        (mount) => !(mount.sessionId === sessionId && mount.resourceId === resourceId),
+      )
+      return before - state.mounts.length
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'resource.unmount',
+      targetType: 'resource',
+      targetId: resourceId,
+      sessionId,
+      result: 'success',
+      evidence: 'strong',
+      summary: `会话卸载资源（${removed} 条挂载）`,
+      detail: { sessionId, removed },
+    })
+    if (removed > 0) this.invalidateSessions([sessionId])
+    return { removed }
+  }
+
+  /** 会话摘要里的资源引用（端侧侧栏）。 */
+  sessionResourceRefs(sessionId: string): SessionResourceRef[] {
+    const state = this.store.state
+    const refs: SessionResourceRef[] = []
+    for (const mount of state.mounts.filter((item) => item.sessionId === sessionId)) {
+      const resource = state.resources.find((item) => item.id === mount.resourceId)
+      if (resource === undefined) continue
+      const version = mount.mode === 'follow-latest' ? resource.version : mount.version
+      refs.push({
+        resourceId: resource.id,
+        name: resource.name,
+        displayName: resource.displayName ?? resource.name,
+        type: resource.kind,
+        version,
+        mountPolicy: mount.mode === 'locked' ? 'pinned' : 'follow-latest',
+        upgradeAvailable: mount.mode === 'locked' && mount.version !== resource.version,
+      })
+    }
+    return refs.sort((left, right) => left.name.localeCompare(right.name))
+  }
+
+  /**
+   * 会话技能目录（S3）：挂载 + 已发布 + 当前仍授权 + 模型可调用，才进入模型可见清单。
+   * 取消授权或下线后，即使历史挂载还在也不再返回。
+   */
+  async sessionSkillCatalog(sessionId: string): Promise<SkillCatalogEntry[]> {
+    let owner: string
+    try {
+      owner = (await this.options.sessions.readDocument(asSessionId(sessionId))).owner
+    } catch {
+      return []
+    }
+    const state = this.store.state
+    const member = state.members.find((item) => item.id === owner)
+    const entries: SkillCatalogEntry[] = []
+    for (const mount of state.mounts.filter((item) => item.sessionId === sessionId)) {
+      const resource = state.resources.find((item) => item.id === mount.resourceId)
+      if (resource === undefined || resource.kind !== 'skill') continue
+      if (resource.status !== 'published') continue
+      if (resource.invocation?.modelInvocable === false) continue
+      if (!this.isResourceVisible(resource, member)) continue
+      const version = mount.mode === 'follow-latest' ? resource.version : mount.version
+      const record = this.versionRecord(resource, version)
+      if (record === undefined) continue
+      entries.push({
+        resourceId: resource.id,
+        mountId: mount.id,
+        name: resource.name,
+        displayName: resource.displayName ?? resource.name,
+        description: resource.description ?? '',
+        whenToUse: resource.whenToUse ?? null,
+        version: record.version,
+        checksum: record.checksum,
+        mode: mount.mode,
+      })
+    }
+    return entries.sort((left, right) => left.name.localeCompare(right.name))
+  }
+
+  /** 技能加载工具的模型描述（S2）：清单进描述与 enum，避免模型猜名字。 */
+  async skillToolDescriptor(sessionId: string): Promise<
+    | {
+        readonly name: 'skill'
+        readonly description: string
+        readonly parameters: import('@pobuddy/protocol').JsonObject
+      }
+    | undefined
+  > {
+    const catalog = await this.sessionSkillCatalog(sessionId)
+    if (catalog.length === 0) return undefined
+    const lines = catalog.map(
+      (entry) => `- ${entry.name}（v${entry.version}）：${entry.description}${entry.whenToUse === null ? '' : ` 适用：${entry.whenToUse}`}`,
+    )
+    return {
+      name: 'skill',
+      description: [
+        '加载本会话已挂载的技能说明。技能是可复用的任务指令集，必须先加载再按正文执行。',
+        '可用技能：',
+        ...lines,
+        '当用户点名技能或任务明显匹配时，调用本工具并传入准确技能名；不要凭摘要臆测正文。',
+      ].join('\n'),
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', enum: catalog.map((entry) => entry.name), description: '技能名（kebab-case）' },
+        },
+        required: ['name'],
+        additionalProperties: false,
+      },
+    }
+  }
+
+  /**
+   * 加载技能正文（S1/S7）：先定位挂载版本，再重算内容校验和 + 验签；
+   * 任一不一致都 fail-closed，并记录失败审计；成功后累计调用统计。
+   */
+  async loadSessionSkill(sessionId: string, name: string): Promise<SkillContent> {
+    const catalog = await this.sessionSkillCatalog(sessionId)
+    const entry = catalog.find((item) => item.name === name)
+    if (entry === undefined) {
+      await this.auditEvent({
+        actor: systemActor(),
+        source: 'pep',
+        action: 'skill.load',
+        targetType: 'resource',
+        targetId: null,
+        sessionId,
+        result: 'denied',
+        evidence: 'strong',
+        summary: `拒绝加载未挂载技能 ${name}`,
+        detail: { name, code: 'SKILL_NOT_MOUNTED' },
+      })
+      throw new PobuddyError('SKILL_NOT_MOUNTED', `技能 ${name} 未挂载到本会话`)
+    }
+    const resource = this.store.state.resources.find((item) => item.id === entry.resourceId)
+    if (resource === undefined) throw new PobuddyError('SKILL_NOT_FOUND', `技能 ${name} 已下线`)
+    const record = this.versionRecord(resource, entry.version)
+    if (record === undefined) throw new PobuddyError('SKILL_NOT_FOUND', `技能 ${name}@${entry.version} 不存在`)
+    await this.store.refresh().catch(() => undefined)
+    const inspection = await this.inspectSkill(resource, record)
+    if (!inspection.ok) {
+      await this.auditEvent({
+        actor: systemActor(),
+        source: 'pep',
+        action: 'skill.load',
+        targetType: 'resource',
+        targetId: resource.id,
+        sessionId,
+        result: 'failure',
+        evidence: 'strong',
+        summary: `技能内容校验失败 ${resource.name}@${record.version}`,
+        detail: { issues: toJson(inspection.issues), checksum: record.checksum },
+      })
+      throw new PobuddyError('SKILL_INTEGRITY_FAILED', `技能 ${name} 内容校验失败：${inspection.issues[0] ?? '未知原因'}`)
+    }
+    const bundle = await this.skillContent.read(record.checksum)
+    if (bundle === undefined) throw new PobuddyError('SKILL_INTEGRITY_FAILED', `技能 ${name} 内容缺失`)
+    const now = nowIso(this.clock)
+    await this.store.mutate((state) => {
+      const index = state.resources.findIndex((item) => item.id === resource.id)
+      const current = state.resources[index]
+      if (current === undefined) return
+      state.resources[index] = {
+        ...current,
+        stats: { loads: (current.stats?.loads ?? 0) + 1, lastLoadedAt: now },
+      }
+    })
+    await this.auditEvent({
+      actor: systemActor(),
+      source: 'pep',
+      action: 'skill.load',
+      targetType: 'resource',
+      targetId: resource.id,
+      sessionId,
+      result: 'allowed',
+      evidence: 'strong',
+      summary: `加载技能 ${resource.name}@${record.version}`,
+      detail: { checksum: record.checksum, mode: entry.mode, size: record.size },
+    })
+    return {
+      resourceId: resource.id,
+      name: resource.name,
+      displayName: resource.displayName ?? resource.name,
+      description: resource.description ?? '',
+      whenToUse: resource.whenToUse ?? null,
+      version: record.version,
+      checksum: record.checksum,
+      entry: record.entry,
+      body: extractSkillBody(bundle),
+      files: record.files,
+    }
+  }
+
+  /** 管理端读取某个版本的正文与文件（预览/二次编辑），不写日志。 */
+  async skillVersionContent(
+    ctx: RequestContext,
+    resourceId: string,
+    version: string,
+  ): Promise<{
+    readonly resourceId: string
+    readonly name: string
+    readonly version: string
+    readonly checksum: string
+    readonly entry: string
+    readonly size: number
+    readonly files: readonly { readonly path: string; readonly size: number; readonly content: string }[]
+  }> {
+    assertCan(ctx.principal.role, 'resources:read')
+    const resource = this.requireSkill(resourceId)
+    const record = this.versionRecord(resource, version)
+    if (record === undefined) throw new PobuddyError('ADMIN_NOT_FOUND', `技能 ${resource.name} 没有版本 ${version}`)
+    const bundle = await this.skillContent.read(record.checksum)
+    if (bundle === undefined) throw new PobuddyError('RESOURCE_NOT_FOUND', '技能内容不在存储中')
+    return {
+      resourceId: resource.id,
+      name: resource.name,
+      version: record.version,
+      checksum: record.checksum,
+      entry: record.entry,
+      size: record.size,
+      files: record.files.map((file) => ({
+        path: file.path,
+        size: file.size,
+        content: bundle.files[file.path] ?? '',
+      })),
+    }
+  }
+
+  // ── 技能包内部实现 ───────────────────────────────────────────────────
+
+  private allowScripts(): boolean {
+    return this.options.allowSkillScripts === true
+  }
+
+  private skillResources(): SharedResource[] {
+    return this.store.state.resources.filter((item) => item.kind === 'skill')
+  }
+
+  private requireSkill(resourceId: string): SharedResource {
+    const resource = this.store.state.resources.find((item) => item.id === resourceId)
+    if (resource === undefined || resource.kind !== 'skill') {
+      throw new PobuddyError('RESOURCE_NOT_FOUND', `skill ${resourceId} not found`)
+    }
+    return resource
+  }
+
+  private currentVersionRecord(resource: SharedResource): SkillVersion | undefined {
+    return this.versionRecord(resource, resource.version)
+  }
+
+  private versionRecord(resource: SharedResource, version: string): SkillVersion | undefined {
+    return (resource.versions ?? []).find((item) => item.version === version)
+  }
+
+  /** 技能内容完整性判定：重算校验和 + 验签 + 逐文件哈希。 */
+  private async inspectSkill(resource: SharedResource, record: SkillVersion): Promise<SkillVerification> {
+    const bundle = await this.skillContent.read(record.checksum)
+    const issues: string[] = []
+    let recomputed: string | null = null
+    if (bundle === undefined) {
+      issues.push('内容存储中找不到该版本（blob 缺失）')
+    } else {
+      recomputed = skillChecksum(bundle)
+      if (recomputed !== record.checksum) issues.push('内容校验和与登记值不一致（可能被篡改）')
+      for (const file of record.files) {
+        const content = bundle.files[file.path]
+        if (content === undefined) {
+          issues.push(`缺少文件 ${file.path}`)
+          continue
+        }
+        if (skillFileHash(content) !== file.hash) issues.push(`文件 ${file.path} 哈希不一致`)
+      }
+    }
+    let signatureValid = false
+    try {
+      signatureValid = verifySkillSignature(record.checksum, record.signature, await this.signingKeyValue())
+    } catch {
+      signatureValid = false
+    }
+    if (!signatureValid) issues.push('签名校验失败（内容不是本平台签发）')
+    return {
+      resourceId: resource.id,
+      version: record.version,
+      ok: issues.length === 0,
+      checksum: record.checksum,
+      recomputed,
+      signatureValid,
+      fileCount: record.files.length,
+      size: record.size,
+      issues,
+    }
+  }
+
+  private affectedSessions(resourceId: string): string[] {
+    return [...new Set(this.store.state.mounts.filter((mount) => mount.resourceId === resourceId).map((mount) => mount.sessionId))]
+  }
+
+  private invalidateSessions(sessionIds: readonly string[]): void {
+    if (sessionIds.length === 0) return
+    try {
+      this.options.onSessionsInvalidated?.(sessionIds)
+    } catch (error) {
+      this.log(`skill.invalidate_failed ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private isResourceVisible(resource: SharedResource, member: Member | undefined): boolean {
+    const visibility = resource.visibility
+    if (visibility === undefined) return member !== undefined && resource.kind !== 'skill'
+    if (visibility.allMembers) return true
+    if (member === undefined) return false
+    if (visibility.memberIds.includes(member.id)) return true
+    const teams = member.teams ?? []
+    return visibility.teamIds.some((teamId) => teams.includes(teamId))
+  }
+
+  private skillView(resource: SharedResource): SkillView {
+    const visibility = resource.visibility ?? { allMembers: false, memberIds: [], teamIds: [] }
+    let authorizedMemberCount = 0
+    for (const member of this.store.state.members) {
+      if (member.status !== 'active') continue
+      if (this.isResourceVisible({ ...resource, visibility }, member)) authorizedMemberCount += 1
+    }
+    const current = this.currentVersionRecord(resource)
+    return {
+      ...resource,
+      mountCount: this.store.state.mounts.filter((mount) => mount.resourceId === resource.id).length,
+      authorizedMemberCount,
+      verified: current !== undefined && current.checksum === resource.checksum,
+      latestVersion: (resource.versions ?? []).at(-1)?.version ?? resource.version,
+      contentBytes: current?.size ?? 0,
+    }
+  }
+
+  private async signingKeyValue(): Promise<string> {
+    if (this.signingKey !== undefined) return this.signingKey
+    const existing = await this.secrets.get('skill-signing-key')
+    if (existing !== undefined) {
+      this.signingKey = existing
+      return existing
+    }
+    const generated = randomToken()
+    await this.secrets.put('skill-signing-key', generated)
+    this.signingKey = generated
+    return generated
+  }
+
+  private async requireOwnedSession(ctx: RequestContext, sessionId: string): Promise<SessionDocument> {
+    let document: SessionDocument
+    try {
+      document = await this.options.sessions.readDocument(asSessionId(sessionId))
+    } catch {
+      throw new PobuddyError('STORE_SESSION_NOT_FOUND', 'session not found')
+    }
+    const privileged = ctx.principal.role === 'admin' || ctx.principal.role === 'owner'
+    if (document.owner !== ctx.principal.id && !privileged) {
+      throw new PobuddyError('STORE_SESSION_NOT_FOUND', 'session not found')
+    }
+    return document
+  }
+
+  private async denyResource(
+    ctx: RequestContext,
+    action: string,
+    resourceId: string,
+    sessionId: string | null,
+    reason: string,
+  ): Promise<void> {
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action,
+      targetType: 'resource',
+      targetId: resourceId,
+      sessionId,
+      result: 'denied',
+      evidence: 'strong',
+      summary: `资源操作被拒绝：${reason}`,
+      detail: { reason },
+    })
+  }
+
+  // ── 专家 / 自定义 Agent（E1–E8，契约见 design/端侧APP详细设计.md §4.9）──
+
+  /** 管理端专家列表：绑定资源、使用量与版本历史都在服务端拼好。 */
+  listExperts(): Record<string, unknown> {
+    const state = this.store.state
+    const experts = [...state.experts].sort((left, right) => {
+      if (left.featured !== right.featured) return left.featured ? -1 : 1
+      const byOrder = left.sortOrder - right.sortOrder
+      return byOrder !== 0 ? byOrder : left.displayName.localeCompare(right.displayName, 'zh-CN')
+    })
+    return {
+      experts: experts.map((profile) => this.expertView(profile)),
+      stats: {
+        total: experts.length,
+        published: experts.filter((profile) => profile.status === 'published').length,
+        offline: experts.filter((profile) => profile.status === 'offline').length,
+        draft: experts.filter((profile) => profile.status === 'draft').length,
+        sessions: experts.reduce((sum, profile) => sum + profile.stats.sessions, 0),
+      },
+      categories: [...new Set(experts.map((profile) => profile.category).filter((item) => item.length > 0))],
+      members: state.members
+        .filter((member) => member.status === 'active')
+        .map((member) => ({ id: member.id, name: member.name, role: member.role, teams: member.teams ?? [] })),
+      teams: [...new Set(state.members.flatMap((member) => member.teams ?? []))].sort(),
+      models: state.models.map((model) => ({ id: model.id, displayName: model.displayName, status: model.status })),
+      toolNames: this.options.toolCatalog?.names?.() ?? [],
+      skills: this.skillResources()
+        .filter((resource) => resource.status === 'published' && this.currentVersionRecord(resource) !== undefined)
+        .map((resource) => ({
+          id: resource.id,
+          name: resource.name,
+          displayName: resource.displayName ?? resource.name,
+          version: resource.version,
+        })),
+      knowledge: state.resources
+        .filter((resource) => resource.kind !== 'skill' && resource.status === 'published')
+        .map((resource) => ({
+          id: resource.id,
+          name: resource.name,
+          displayName: resource.displayName ?? resource.name,
+          version: resource.version,
+          kind: resource.kind,
+        })),
+      note: '发布生成不可变版本快照；会话创建时锁定版本，升级与下架只影响新会话。',
+    }
+  }
+
+  expertView(profile: AgentProfile): ExpertView {
+    const state = this.store.state
+    const member = state.members.find((item) => item.id === profile.ownerId)
+    let authorizedMemberCount = 0
+    for (const candidate of state.members) {
+      if (candidate.status !== 'active') continue
+      if (this.isExpertVisible(profile, candidate)) authorizedMemberCount += 1
+    }
+    const config = profile.config
+    const boundSkills: ExpertSkillRef[] = []
+    for (const id of config.skills) {
+      const resource = state.resources.find((item) => item.id === id && item.kind === 'skill')
+      if (resource === undefined) continue
+      boundSkills.push({
+        id: resource.id,
+        name: resource.name,
+        displayName: resource.displayName ?? resource.name,
+        version: resource.version,
+        status: resource.status,
+      })
+    }
+    const boundKnowledge: ExpertSkillRef[] = []
+    for (const id of config.knowledge) {
+      const resource = state.resources.find((item) => item.id === id && item.kind !== 'skill')
+      if (resource === undefined) continue
+      boundKnowledge.push({
+        id: resource.id,
+        name: resource.name,
+        displayName: resource.displayName ?? resource.name,
+        version: resource.version,
+        status: resource.status,
+      })
+    }
+    const versionHistory: ExpertVersionView[] = profile.versions.map((version) => ({
+      version: version.version,
+      message: version.message,
+      modelId: version.config.modelId,
+      skillCount: version.config.skills.length,
+      toolCount: version.config.tools.length,
+      createdAt: version.createdAt,
+      createdBy: version.createdBy,
+      current: version.version === profile.publishedVersion,
+    }))
+    return {
+      ...profile,
+      ownerName: member?.name ?? profile.ownerId,
+      authorizedMemberCount,
+      sessionCount: profile.stats.sessions,
+      uniqueMemberCount: profile.stats.memberIds.length,
+      boundSkills,
+      boundKnowledge,
+      modelDisplayName: state.models.find((model) => model.id === config.modelId)?.displayName ?? config.modelId,
+      versionHistory: versionHistory.reverse(),
+    }
+  }
+
+  /** 管理端创建专家：默认草稿，必须显式发布才进入专家广场。 */
+  async createExpert(
+    ctx: RequestContext,
+    input: {
+      readonly name?: string
+      readonly displayName: string
+      readonly description?: string
+      readonly whenToUse?: string
+      readonly category?: string
+      readonly tags?: readonly string[]
+      readonly ownerId?: string
+      readonly visibility?: Partial<ExpertVisibility>
+      readonly sortOrder?: number
+      readonly featured?: boolean
+      readonly config: ExpertConfigInput
+    },
+  ): Promise<ExpertView> {
+    assertCan(ctx.principal.role, 'experts:write')
+    return this.insertExpert(ctx, input, input.ownerId)
+  }
+
+  /** 更新专家：已发布只允许元数据/授权，配置变更必须发布新版本。 */
+  async updateExpert(
+    ctx: RequestContext,
+    expertId: string,
+    patch: {
+      readonly displayName?: string
+      readonly description?: string
+      readonly whenToUse?: string
+      readonly category?: string
+      readonly tags?: readonly string[]
+      readonly visibility?: Partial<ExpertVisibility>
+      readonly sortOrder?: number
+      readonly featured?: boolean
+      readonly config?: ExpertConfigInput
+    },
+  ): Promise<ExpertView> {
+    assertCan(ctx.principal.role, 'experts:write')
+    return this.applyExpertPatch(ctx, expertId, patch)
+  }
+
+  /**
+   * 发布专家（E2/E6）：冻结当前配置为不可变版本。
+   *
+   * 已有会话绑定的是旧版本快照，不受影响；下架后再发布会产生新版本号。
+   */
+  async publishExpert(
+    ctx: RequestContext,
+    expertId: string,
+    input: {
+      readonly version?: string
+      readonly message?: string
+      readonly config?: ExpertConfigInput
+      readonly visibility?: Partial<ExpertVisibility>
+    } = {},
+  ): Promise<ExpertView> {
+    assertCan(ctx.principal.role, 'experts:publish')
+    const profile = this.requireExpert(expertId)
+    const config = this.normalizeExpertConfig(input.config ?? profile.config)
+    const version = normalizeExpertVersion(input.version ?? nextExpertVersion(profile))
+    if (profile.versions.some((item) => item.version === version)) {
+      throw new PobuddyError('ADMIN_CONFLICT', `专家 ${profile.name} 已存在版本 ${version}`)
+    }
+    const now = nowIso(this.clock)
+    const record: ExpertVersion = {
+      version,
+      message: (input.message ?? `发布 ${version}`).trim(),
+      config,
+      createdAt: now,
+      createdBy: ctx.principal.id,
+    }
+    const updated = await this.store.mutate((state) => {
+      const index = state.experts.findIndex((item) => item.id === expertId)
+      const current = state.experts[index]
+      if (current === undefined) throw new PobuddyError('EXPERT_NOT_FOUND', `expert ${expertId} not found`)
+      const next: AgentProfile = {
+        ...current,
+        ...(input.visibility === undefined ? {} : { visibility: normalizeExpertVisibility(input.visibility) }),
+        status: 'published',
+        version,
+        config,
+        versions: [...current.versions, record],
+        publishedVersion: version,
+        publishedAt: now,
+        offlineAt: null,
+        updatedAt: now,
+      }
+      state.experts[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'expert.publish',
+      targetType: 'expert',
+      targetId: expertId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `发布专家 ${updated.displayName} → ${version}`,
+      detail: {
+        version,
+        modelId: config.modelId,
+        tools: toJson(config.tools),
+        skills: toJson(config.skills),
+        visibility: toJson(updated.visibility),
+      },
+    })
+    return this.expertView(updated)
+  }
+
+  /** 下架专家：只影响新会话；已绑定会话继续使用锁定的历史版本。 */
+  async offlineExpert(ctx: RequestContext, expertId: string): Promise<ExpertView> {
+    assertCan(ctx.principal.role, 'experts:publish')
+    const profile = this.requireExpert(expertId)
+    if (profile.status === 'offline') return this.expertView(profile)
+    const now = nowIso(this.clock)
+    const updated = await this.store.mutate((state) => {
+      const index = state.experts.findIndex((item) => item.id === expertId)
+      const current = state.experts[index]
+      if (current === undefined) throw new PobuddyError('EXPERT_NOT_FOUND', `expert ${expertId} not found`)
+      const next: AgentProfile = { ...current, status: 'offline', offlineAt: now, updatedAt: now }
+      state.experts[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'expert.offline',
+      targetType: 'expert',
+      targetId: expertId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `下架专家 ${updated.displayName}`,
+      detail: { publishedVersion: updated.publishedVersion, sessions: updated.stats.sessions },
+    })
+    return this.expertView(updated)
+  }
+
+  /** 删除：只允许从未发布过的草稿，发布历史必须保留可追溯。 */
+  async deleteExpert(ctx: RequestContext, expertId: string): Promise<{ deleted: boolean }> {
+    assertCan(ctx.principal.role, 'experts:write')
+    const profile = this.requireExpert(expertId)
+    if (profile.versions.length > 0 || profile.status !== 'draft') {
+      throw new PobuddyError('ADMIN_CONFLICT', '已发布过的专家不能删除；请下架后保留台账')
+    }
+    await this.store.mutate((state) => {
+      state.experts = state.experts.filter((item) => item.id !== expertId)
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'expert.delete',
+      targetType: 'expert',
+      targetId: expertId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `删除专家草稿 ${profile.displayName}`,
+      detail: { name: profile.name },
+    })
+    return { deleted: true }
+  }
+
+  async setExpertVisibility(
+    ctx: RequestContext,
+    expertId: string,
+    visibility: Partial<ExpertVisibility>,
+  ): Promise<ExpertView> {
+    assertCan(ctx.principal.role, 'experts:write')
+    const updated = await this.store.mutate((state) => {
+      const index = state.experts.findIndex((item) => item.id === expertId)
+      const current = state.experts[index]
+      if (current === undefined) throw new PobuddyError('EXPERT_NOT_FOUND', `expert ${expertId} not found`)
+      const next: AgentProfile = {
+        ...current,
+        visibility: normalizeExpertVisibility(visibility),
+        updatedAt: nowIso(this.clock),
+      }
+      state.experts[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'expert.visibility',
+      targetType: 'expert',
+      targetId: expertId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `更新专家授权 ${updated.displayName}`,
+      detail: { visibility: toJson(updated.visibility) },
+    })
+    return this.expertView(updated)
+  }
+
+  async setExpertOrder(
+    ctx: RequestContext,
+    expertId: string,
+    input: { readonly sortOrder?: number; readonly featured?: boolean },
+  ): Promise<ExpertView> {
+    assertCan(ctx.principal.role, 'experts:write')
+    const updated = await this.store.mutate((state) => {
+      const index = state.experts.findIndex((item) => item.id === expertId)
+      const current = state.experts[index]
+      if (current === undefined) throw new PobuddyError('EXPERT_NOT_FOUND', `expert ${expertId} not found`)
+      const next: AgentProfile = {
+        ...current,
+        ...(input.sortOrder === undefined ? {} : { sortOrder: normalizeSortOrder(input.sortOrder) }),
+        ...(input.featured === undefined ? {} : { featured: input.featured }),
+        updatedAt: nowIso(this.clock),
+      }
+      state.experts[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'expert.order',
+      targetType: 'expert',
+      targetId: expertId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `调整专家排序 ${updated.displayName}`,
+      detail: { sortOrder: updated.sortOrder, featured: updated.featured },
+    })
+    return this.expertView(updated)
+  }
+
+  /** 端侧专家目录（E4）：我的 = 本人创建；广场 = 已发布且授权。 */
+  async listMemberExperts(
+    memberId: string,
+    options: {
+      readonly filter?: 'mine' | 'all'
+      readonly category?: string
+      readonly q?: string
+      readonly limit?: number
+      readonly cursor?: string
+    } = {},
+  ): Promise<ExpertListPage> {
+    const state = this.store.state
+    const member = state.members.find((item) => item.id === memberId && item.status === 'active')
+    if (member === undefined) {
+      return { experts: [], categories: [], nextCursor: null, total: 0, note: '成员不存在或已停用' }
+    }
+    const filter = options.filter === 'mine' ? 'mine' : 'all'
+    const available = state.experts.filter((profile) => {
+      if (filter === 'mine') return profile.ownerId === memberId
+      return profile.status === 'published' && this.isExpertVisible(profile, member)
+    })
+    const category = (options.category ?? '').trim()
+    const query = (options.q ?? '').trim().toLowerCase()
+    const filtered = available
+      .filter((profile) => (category.length === 0 ? true : profile.category === category))
+      .filter((profile) => {
+        if (query.length === 0) return true
+        const haystack = [profile.displayName, profile.description, profile.category, profile.name, ...profile.tags]
+          .join(' ')
+          .toLowerCase()
+        return haystack.includes(query)
+      })
+      .sort((left, right) => {
+        if (filter === 'mine') return right.updatedAt.localeCompare(left.updatedAt)
+        if (left.featured !== right.featured) return left.featured ? -1 : 1
+        const byOrder = left.sortOrder - right.sortOrder
+        return byOrder !== 0 ? byOrder : left.displayName.localeCompare(right.displayName, 'zh-CN')
+      })
+    const limit = Math.max(1, Math.min(50, Math.trunc(options.limit ?? 20)))
+    const offset = decodeExpertCursor(options.cursor)
+    const page = filtered.slice(offset, offset + limit)
+    const mineCounts = await this.expertSessionCounts(memberId, new Set(page.map((profile) => profile.id)))
+    const categories = [...new Set(available.map((profile) => profile.category).filter((item) => item.length > 0))].sort(
+      (left, right) => left.localeCompare(right, 'zh-CN'),
+    )
+    return {
+      experts: page.map((profile) => this.memberExpertView(profile, memberId, mineCounts.get(profile.id) ?? 0)),
+      categories,
+      nextCursor: offset + limit < filtered.length ? encodeExpertCursor(offset + limit) : null,
+      total: filtered.length,
+      note:
+        filter === 'mine'
+          ? '「我的专家」包含草稿与已下架专家；发布后才会进入专家广场。'
+          : '广场只展示已发布且授权给当前成员的专家；下架后不再出现。',
+    }
+  }
+
+  /** 端侧专家详情：我的连同草稿可看；广场只给已发布且授权的专家。 */
+  async memberExpertDetail(
+    memberId: string,
+    expertId: string,
+  ): Promise<{
+    expert: MemberExpertView
+    systemPrompt: string | null
+    versions: readonly ExpertVersionView[]
+    visibilityNote: string
+  }> {
+    const state = this.store.state
+    const member = state.members.find((item) => item.id === memberId && item.status === 'active')
+    const profile = state.experts.find((item) => item.id === expertId)
+    if (member === undefined || profile === undefined) {
+      throw new PobuddyError('EXPERT_NOT_FOUND', `expert ${expertId} not found`)
+    }
+    const mine = profile.ownerId === memberId
+    if (!mine && (profile.status !== 'published' || !this.isExpertVisible(profile, member))) {
+      throw new PobuddyError('EXPERT_NOT_FOUND', `expert ${expertId} not found`)
+    }
+    const counts = await this.expertSessionCounts(memberId, new Set([profile.id]))
+    const view = this.memberExpertView(profile, memberId, counts.get(profile.id) ?? 0)
+    const versions: ExpertVersionView[] = [...profile.versions].reverse().map((version) => ({
+      version: version.version,
+      message: version.message,
+      modelId: version.config.modelId,
+      skillCount: version.config.skills.length,
+      toolCount: version.config.tools.length,
+      createdAt: version.createdAt,
+      createdBy: version.createdBy,
+      current: version.version === profile.publishedVersion,
+    }))
+    return {
+      expert: view,
+      systemPrompt: mine ? profile.config.systemPrompt : null,
+      versions,
+      visibilityNote:
+        profile.visibility.allMembers
+          ? '全员可用'
+          : mine
+            ? '我的专家（未全员发布时仅授权成员可见）'
+            : '已被授权使用该专家',
+    }
+  }
+
+  /**
+   * 会话创建前的专家解析（E3/E7/E8）。
+   *
+   * 一次完成：状态、可见性、发布快照、模型可见性、工具目录、技能授权与配额。
+   * 失败都留审计；成功由 `bindExpertOnCreate` 记统计与审计。
+   */
+  async resolveExpertForSession(
+    ctx: RequestContext,
+    memberId: string,
+    expertId: string,
+  ): Promise<ResolvedExpert> {
+    const state = this.store.state
+    const member = state.members.find((item) => item.id === memberId && item.status === 'active')
+    const profile = state.experts.find((item) => item.id === expertId)
+    if (member === undefined || profile === undefined) {
+      throw new PobuddyError('EXPERT_NOT_FOUND', `expert ${expertId} not found`)
+    }
+    if (profile.status !== 'published') {
+      const reason = profile.status === 'offline' ? '专家已下架，不能创建新会话' : '专家尚未发布，不能创建会话'
+      await this.denyExpert(ctx, profile, 'expert.use', reason, {
+        status: profile.status,
+      })
+      throw new PobuddyError(profile.status === 'offline' ? 'EXPERT_OFFLINE' : 'EXPERT_NOT_READY', reason)
+    }
+    if (!this.isExpertVisible(profile, member)) {
+      await this.denyExpert(ctx, profile, 'expert.use', '成员不在专家授权范围内', { memberId })
+      throw new PobuddyError('EXPERT_NOT_AUTHORIZED', `expert ${profile.name} is not authorized for ${memberId}`)
+    }
+    const version =
+      profile.versions.find((item) => item.version === profile.publishedVersion) ?? profile.versions.at(-1)
+    if (version === undefined) {
+      await this.denyExpert(ctx, profile, 'expert.use', '专家没有可用的发布版本', { memberId })
+      throw new PobuddyError('EXPERT_NOT_READY', `expert ${profile.name} has no published version`)
+    }
+    const config = version.config
+    const model = state.models.find((item) => item.id === config.modelId)
+    if (model === undefined || model.status !== 'enabled') {
+      await this.denyExpert(ctx, profile, 'expert.use', '专家绑定的模型不存在或已停用', {
+        modelId: config.modelId,
+      })
+      throw new PobuddyError('MODEL_DISABLED', `model ${config.modelId} is not available`)
+    }
+    const readiness = this.providerReadiness(state, model.providerId)
+    if (!readiness.ready) {
+      await this.denyExpert(ctx, profile, 'expert.use', readiness.reason, { modelId: config.modelId })
+      throw new PobuddyError('MODEL_DISABLED', `model ${config.modelId} is not ready: ${readiness.reason}`)
+    }
+    if (!isModelVisible(model, memberId)) {
+      await this.denyExpert(ctx, profile, 'expert.use', '成员未被授权专家绑定的模型', {
+        modelId: config.modelId,
+        memberId,
+      })
+      throw new PobuddyError('MODEL_NOT_VISIBLE', `model ${config.modelId} is not visible to ${memberId}`)
+    }
+    const skills: SharedResource[] = []
+    for (const skillId of config.skills) {
+      const resource = state.resources.find((item) => item.id === skillId && item.kind === 'skill')
+      if (
+        resource === undefined ||
+        resource.status !== 'published' ||
+        this.currentVersionRecord(resource) === undefined
+      ) {
+        await this.denyExpert(ctx, profile, 'expert.use', '专家绑定的技能不可用', { skillId })
+        throw new PobuddyError('EXPERT_NOT_READY', `skill ${skillId} is not available`)
+      }
+      if (!this.isResourceVisible(resource, member)) {
+        await this.denyExpert(ctx, profile, 'expert.use', '成员未被授权专家绑定的技能', { skillId, memberId })
+        throw new PobuddyError('SKILL_NOT_AUTHORIZED', `skill ${resource.name} is not authorized for ${memberId}`)
+      }
+      skills.push(resource)
+    }
+    const knowledge: SharedResource[] = []
+    for (const resourceId of config.knowledge) {
+      const resource = state.resources.find((item) => item.id === resourceId && item.kind !== 'skill')
+      if (resource === undefined || resource.status !== 'published') {
+        await this.denyExpert(ctx, profile, 'expert.use', '专家绑定的知识库不可用', { resourceId })
+        throw new PobuddyError('EXPERT_NOT_READY', `resource ${resourceId} is not available`)
+      }
+      knowledge.push(resource)
+    }
+    const catalog = this.options.toolCatalog
+    if (catalog !== undefined) {
+      for (const tool of config.tools) {
+        if (!catalog.has(tool)) {
+          await this.denyExpert(ctx, profile, 'expert.use', '专家绑定的工具不在部署目录中', { tool })
+          throw new PobuddyError('EXPERT_NOT_READY', `tool ${tool} is not registered`)
+        }
+      }
+    }
+    const quota = this.quota.check(
+      state.quotas,
+      { memberId, sessionId: `expert:${profile.id}`, model: config.modelId, tokens: 0 },
+      false,
+    )
+    if (!quota.allowed) {
+      await this.denyExpert(ctx, profile, 'expert.use', quota.reason, {
+        quotaPolicyId: quota.policyId,
+        memberId,
+      })
+      throw new PobuddyError('QUOTA_EXCEEDED', quota.reason, {
+        detail: { retryAfterSeconds: quota.retryAfterSeconds },
+      })
+    }
+    return { profile, version, skills, knowledge }
+  }
+
+  /** 创建会话后落专家统计、技能挂载与审计（E3/E7）。 */
+  async bindExpertOnCreate(
+    ctx: RequestContext,
+    sessionId: string,
+    memberId: string,
+    resolved: ResolvedExpert,
+  ): Promise<void> {
+    if (resolved.skills.length > 0) {
+      await this.mountSkillsOnCreate(ctx, sessionId, resolved.skills)
+    }
+    const now = nowIso(this.clock)
+    await this.store.mutate((state) => {
+      const index = state.experts.findIndex((item) => item.id === resolved.profile.id)
+      const current = state.experts[index]
+      if (current === undefined) return
+      const memberIds = current.stats.memberIds.includes(memberId)
+        ? current.stats.memberIds
+        : [...current.stats.memberIds, memberId]
+      state.experts[index] = {
+        ...current,
+        stats: { sessions: current.stats.sessions + 1, lastUsedAt: now, memberIds },
+      }
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'expert.bind',
+      targetType: 'expert',
+      targetId: resolved.profile.id,
+      sessionId,
+      result: 'success',
+      evidence: 'strong',
+      summary: `会话绑定专家 ${resolved.profile.displayName}@${resolved.version.version}`,
+      detail: {
+        version: resolved.version.version,
+        memberId,
+        modelId: resolved.version.config.modelId,
+        skills: toJson(resolved.skills.map((resource) => resource.id)),
+      },
+    })
+  }
+
+  /** 会话绑定的专家引用（端侧摘要展示用）；未绑定或专家已删除时返回 null。 */
+  async sessionExpertRef(sessionId: string): Promise<SessionExpertRef | null> {
+    let document: SessionDocument
+    try {
+      document = await this.options.sessions.readDocument(asSessionId(sessionId))
+    } catch {
+      return null
+    }
+    return this.expertRefOf(document.expert)
+  }
+
+  /** 同步投影：端侧会话摘要直接复用 Document 上的绑定，避免逐会话再读一次存储。 */
+  expertRefOf(binding: { readonly id: string; readonly version: string } | undefined): SessionExpertRef | null {
+    if (binding === undefined) return null
+    const profile = this.store.state.experts.find((item) => item.id === binding.id)
+    return {
+      id: binding.id,
+      name: profile?.name ?? binding.id,
+      displayName: profile?.displayName ?? binding.id,
+      version: binding.version,
+    }
+  }
+
+  /**
+   * 对话生成专家草稿（E5）：经模型网关请求一次结构化输出。
+   *
+   * 只回显不落库；成员必须显式确认后才保存为草稿，且不会自动发布。
+   */
+  async generateExpertDraft(
+    memberId: string,
+    input: { readonly description: string; readonly modelId?: string },
+  ): Promise<{ draft: ExpertDraft; modelId: string; note: string }> {
+    const member = this.store.state.members.find((item) => item.id === memberId && item.status === 'active')
+    if (member === undefined) throw new PobuddyError('ADMIN_UNAUTHORIZED', 'unknown or inactive member')
+    const description = input.description.trim()
+    if (description.length < 5) throw new PobuddyError('BAD_REQUEST', '请至少描述 5 个字的专家需求')
+    if (description.length > 4000) throw new PobuddyError('BAD_REQUEST', '描述过长（上限 4000 字）')
+    const catalog = this.listMemberModels(memberId)
+    const model =
+      input.modelId === undefined || input.modelId.length === 0
+        ? catalog.models.find((item) => item.id === catalog.default) ?? catalog.models[0]
+        : catalog.models.find((item) => item.id === input.modelId)
+    if (model === undefined) {
+      throw new PobuddyError('EXPERT_GENERATE_FAILED', '没有可用模型，无法生成专家配置')
+    }
+    const text = await this.generateExpertConfigText(model.id, memberId, description)
+    const draft = this.parseExpertDraft(text, model.id)
+    return {
+      draft,
+      modelId: model.id,
+      note: '草稿尚未保存；确认内容无误后点击「保存草稿」，保存后不会自动发布。',
+    }
+  }
+
+  /** 端侧创建自己的专家：默认草稿，由管理员发布后进入广场。 */
+  async createMemberExpert(
+    ctx: RequestContext,
+    input: {
+      readonly name?: string
+      readonly displayName: string
+      readonly description?: string
+      readonly whenToUse?: string
+      readonly category?: string
+      readonly tags?: readonly string[]
+      readonly config: ExpertConfigInput
+    },
+  ): Promise<MemberExpertView> {
+    const view = await this.insertExpert(ctx, input, ctx.principal.id)
+    return this.memberExpertView(view, ctx.principal.id, 0)
+  }
+
+  /** 端侧编辑自己的专家：仅草稿可改，发布后必须走管理端新版本。 */
+  async updateMemberExpert(
+    ctx: RequestContext,
+    expertId: string,
+    patch: {
+      readonly displayName?: string
+      readonly description?: string
+      readonly whenToUse?: string
+      readonly category?: string
+      readonly tags?: readonly string[]
+      readonly config?: ExpertConfigInput
+    },
+  ): Promise<MemberExpertView> {
+    const profile = this.requireExpert(expertId)
+    if (profile.ownerId !== ctx.principal.id) {
+      throw new PobuddyError('EXPERT_NOT_AUTHORIZED', '只能编辑自己创建的专家')
+    }
+    if (profile.status !== 'draft') {
+      throw new PobuddyError('ADMIN_CONFLICT', '只有草稿可以编辑；已发布专家请由管理员发布新版本')
+    }
+    const view = await this.applyExpertPatch(ctx, expertId, patch)
+    return this.memberExpertView(view, ctx.principal.id, 0)
+  }
+
+  // 专家内部实现
+
+  /** 创建草稿实体（管理端与端侧共用；权限由调用方判定）。 */
+  private async insertExpert(
+    ctx: RequestContext,
+    input: {
+      readonly name?: string
+      readonly displayName: string
+      readonly description?: string
+      readonly whenToUse?: string
+      readonly category?: string
+      readonly tags?: readonly string[]
+      readonly ownerId?: string
+      readonly visibility?: Partial<ExpertVisibility>
+      readonly sortOrder?: number
+      readonly featured?: boolean
+      readonly config: ExpertConfigInput
+    },
+    ownerIdInput: string | undefined,
+  ): Promise<ExpertView> {
+    const name = this.uniqueExpertName(input.name ?? deriveExpertName(input.displayName))
+    const ownerId = (ownerIdInput ?? ctx.principal.id).trim()
+    const owner = this.store.state.members.find((member) => member.id === ownerId)
+    if (owner === undefined) throw new PobuddyError('ADMIN_NOT_FOUND', `member ${ownerId} not found`)
+    const config = this.normalizeExpertConfig(input.config)
+    const now = nowIso(this.clock)
+    const profile: AgentProfile = {
+      id: newId('exp'),
+      name,
+      displayName: clampText(input.displayName, 60, '未命名专家'),
+      description: clampText(input.description ?? '', 500, ''),
+      whenToUse: clampText(input.whenToUse ?? '', 300, ''),
+      category: clampText(input.category ?? '通用', 30, '通用'),
+      tags: normalizeTags(input.tags),
+      ownerId,
+      status: 'draft',
+      version: '1.0.0',
+      config,
+      versions: [],
+      publishedVersion: null,
+      visibility: normalizeExpertVisibility(input.visibility),
+      sortOrder: normalizeSortOrder(input.sortOrder),
+      featured: input.featured === true,
+      stats: { sessions: 0, lastUsedAt: null, memberIds: [] },
+      publishedAt: null,
+      offlineAt: null,
+      createdAt: now,
+      updatedAt: now,
+      origin: 'api',
+    }
+    await this.store.mutate((state) => {
+      state.experts.push(profile)
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'expert.create',
+      targetType: 'expert',
+      targetId: profile.id,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `创建专家 ${profile.displayName}（草稿）`,
+      detail: {
+        name: profile.name,
+        ownerId,
+        modelId: config.modelId,
+        skills: toJson(config.skills),
+      },
+    })
+    return this.expertView(profile)
+  }
+
+  /** 更新草稿/下架专家（管理端与端侧共用；权限与归属由调用方判定）。 */
+  private async applyExpertPatch(
+    ctx: RequestContext,
+    expertId: string,
+    patch: {
+      readonly displayName?: string
+      readonly description?: string
+      readonly whenToUse?: string
+      readonly category?: string
+      readonly tags?: readonly string[]
+      readonly visibility?: Partial<ExpertVisibility>
+      readonly sortOrder?: number
+      readonly featured?: boolean
+      readonly config?: ExpertConfigInput
+    },
+  ): Promise<ExpertView> {
+    const profile = this.requireExpert(expertId)
+    if (profile.status === 'published' && patch.config !== undefined) {
+      throw new PobuddyError('ADMIN_CONFLICT', '已发布专家修改配置必须发布新版本，不能原地覆盖')
+    }
+    const config = patch.config === undefined ? undefined : this.normalizeExpertConfig(patch.config)
+    const updated = await this.store.mutate((state) => {
+      const index = state.experts.findIndex((item) => item.id === expertId)
+      const current = state.experts[index]
+      if (current === undefined) throw new PobuddyError('EXPERT_NOT_FOUND', `expert ${expertId} not found`)
+      const next: AgentProfile = {
+        ...current,
+        ...(patch.displayName === undefined ? {} : { displayName: clampText(patch.displayName, 60, current.displayName) }),
+        ...(patch.description === undefined ? {} : { description: clampText(patch.description, 500, '') }),
+        ...(patch.whenToUse === undefined ? {} : { whenToUse: clampText(patch.whenToUse, 300, '') }),
+        ...(patch.category === undefined ? {} : { category: clampText(patch.category, 30, '通用') }),
+        ...(patch.tags === undefined ? {} : { tags: normalizeTags(patch.tags) }),
+        ...(patch.visibility === undefined ? {} : { visibility: normalizeExpertVisibility(patch.visibility) }),
+        ...(patch.sortOrder === undefined ? {} : { sortOrder: normalizeSortOrder(patch.sortOrder) }),
+        ...(patch.featured === undefined ? {} : { featured: patch.featured }),
+        ...(config === undefined ? {} : { config }),
+        updatedAt: nowIso(this.clock),
+      }
+      state.experts[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'expert.update',
+      targetType: 'expert',
+      targetId: expertId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `更新专家 ${updated.displayName}`,
+      detail: {
+        status: updated.status,
+        fields: toJson(Object.keys(patch)),
+        visibility: toJson(updated.visibility),
+      },
+    })
+    return this.expertView(updated)
+  }
+
+  private requireExpert(expertId: string): AgentProfile {
+    const profile = this.store.state.experts.find((item) => item.id === expertId)
+    if (profile === undefined) throw new PobuddyError('EXPERT_NOT_FOUND', `expert ${expertId} not found`)
+    return profile
+  }
+
+  private isExpertVisible(profile: AgentProfile, member: Member | undefined): boolean {
+    if (profile.ownerId === member?.id) return true
+    const visibility = profile.visibility
+    if (visibility.allMembers) return true
+    if (member === undefined) return false
+    if (visibility.memberIds.includes(member.id)) return true
+    const teams = member.teams ?? []
+    return visibility.teamIds.some((teamId) => teams.includes(teamId))
+  }
+
+  private memberExpertView(profile: AgentProfile, memberId: string, mySessionCount: number): MemberExpertView {
+    const state = this.store.state
+    const config = profile.config
+    const skills: ExpertSkillRef[] = []
+    for (const id of config.skills) {
+      const resource = state.resources.find((item) => item.id === id && item.kind === 'skill')
+      if (resource === undefined) continue
+      skills.push({
+        id: resource.id,
+        name: resource.name,
+        displayName: resource.displayName ?? resource.name,
+        version: resource.version,
+      })
+    }
+    const knowledge: ExpertSkillRef[] = []
+    for (const id of config.knowledge) {
+      const resource = state.resources.find((item) => item.id === id && item.kind !== 'skill')
+      if (resource === undefined) continue
+      knowledge.push({
+        id: resource.id,
+        name: resource.name,
+        displayName: resource.displayName ?? resource.name,
+        version: resource.version,
+      })
+    }
+    const mine = profile.ownerId === memberId
+    return {
+      id: profile.id,
+      name: profile.name,
+      displayName: profile.displayName,
+      description: profile.description,
+      whenToUse: profile.whenToUse,
+      category: profile.category,
+      tags: profile.tags,
+      ownerId: profile.ownerId,
+      ownerName: state.members.find((item) => item.id === profile.ownerId)?.name ?? profile.ownerId,
+      status: profile.status,
+      version: profile.version,
+      publishedVersion: profile.publishedVersion,
+      modelId: config.modelId,
+      modelDisplayName: state.models.find((model) => model.id === config.modelId)?.displayName ?? config.modelId,
+      tools: config.tools,
+      skills,
+      knowledge,
+      starters: config.starters,
+      greeting: config.greeting,
+      sessionCount: profile.stats.sessions,
+      mySessionCount,
+      lastUsedAt: profile.stats.lastUsedAt,
+      mine,
+      canUse: profile.status === 'published',
+      canEdit: mine && profile.status === 'draft',
+      visibilityNote: profile.visibility.allMembers
+        ? '全员可用'
+        : mine
+          ? '我的专家'
+          : '已授权使用',
+      publishedAt: profile.publishedAt,
+      updatedAt: profile.updatedAt,
+    }
+  }
+
+  private async expertSessionCounts(memberId: string, expertIds: ReadonlySet<string>): Promise<Map<string, number>> {
+    const counts = new Map<string, number>()
+    if (expertIds.size === 0) return counts
+    let summaries: readonly SessionSummary[]
+    try {
+      summaries = await this.options.sessions.listSessions()
+    } catch {
+      return counts
+    }
+    for (const summary of summaries) {
+      const binding = summary.document.expert
+      if (binding === undefined || !expertIds.has(binding.id)) continue
+      if (summary.document.owner !== memberId) continue
+      counts.set(binding.id, (counts.get(binding.id) ?? 0) + 1)
+    }
+    return counts
+  }
+
+  private normalizeExpertConfig(input: ExpertConfigInput): ExpertConfig {
+    const state = this.store.state
+    const modelId = (input.modelId ?? '').trim()
+    const model = state.models.find((item) => item.id === modelId)
+    if (model === undefined) {
+      throw new PobuddyError('MODEL_NOT_FOUND', `专家绑定的模型 ${modelId || '(空)'} 不在目录中`)
+    }
+    if (model.status !== 'enabled') {
+      throw new PobuddyError('MODEL_DISABLED', `模型 ${modelId} 已停用，不能绑定到专家`)
+    }
+    const systemPrompt = (input.systemPrompt ?? '').trim()
+    if (systemPrompt.length === 0) throw new PobuddyError('BAD_REQUEST', '专家系统提示不能为空')
+    if (systemPrompt.length > 8_000) throw new PobuddyError('BAD_REQUEST', '专家系统提示过长（上限 8000 字）')
+    const tools = [...new Set((input.tools ?? []).map((item) => String(item).trim()).filter((item) => item.length > 0))]
+    const catalog = this.options.toolCatalog
+    if (catalog !== undefined) {
+      for (const tool of tools) {
+        if (!catalog.has(tool)) throw new PobuddyError('BAD_REQUEST', `工具 ${tool} 不在部署工具目录中`)
+      }
+    }
+    const skills = [...new Set((input.skills ?? []).map(String).filter((item) => item.length > 0))]
+    for (const skillId of skills) {
+      const resource = state.resources.find((item) => item.id === skillId && item.kind === 'skill')
+      if (resource === undefined) throw new PobuddyError('BAD_REQUEST', `技能 ${skillId} 不存在`)
+      if (resource.status !== 'published' || this.currentVersionRecord(resource) === undefined) {
+        throw new PobuddyError('ADMIN_CONFLICT', `技能 ${resource.name} 尚未发布，不能绑定到专家`)
+      }
+    }
+    const knowledge = [...new Set((input.knowledge ?? []).map(String).filter((item) => item.length > 0))]
+    for (const resourceId of knowledge) {
+      const resource = state.resources.find((item) => item.id === resourceId && item.kind !== 'skill')
+      if (resource === undefined) throw new PobuddyError('BAD_REQUEST', `知识资源 ${resourceId} 不存在`)
+      if (resource.status !== 'published') {
+        throw new PobuddyError('ADMIN_CONFLICT', `知识资源 ${resource.name} 尚未发布`)
+      }
+    }
+    return {
+      modelId,
+      systemPrompt,
+      tools,
+      skills,
+      knowledge,
+      reasoningEffort:
+        input.reasoningEffort === undefined || input.reasoningEffort === null
+          ? null
+          : clampText(input.reasoningEffort, 32, '') || null,
+      greeting: clampText(input.greeting ?? '', 300, ''),
+      starters: normalizeList(input.starters, 6, 120),
+    }
+  }
+
+  private async denyExpert(
+    ctx: RequestContext,
+    profile: AgentProfile,
+    action: string,
+    reason: string,
+    detail: Record<string, unknown>,
+  ): Promise<void> {
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action,
+      targetType: 'expert',
+      targetId: profile.id,
+      sessionId: null,
+      result: 'denied',
+      evidence: 'strong',
+      summary: `专家使用被拒绝：${reason}`,
+      detail: { reason, ...detail },
+    })
+  }
+
+  private uniqueExpertName(raw: string): string {
+    const base = normalizeExpertName(raw)
+    const existing = new Set(this.store.state.experts.map((profile) => profile.name))
+    if (!existing.has(base)) return base
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const candidate = `${base}-${randomToken().slice(3, 7).toLowerCase()}`
+      if (!existing.has(candidate)) return candidate
+    }
+    throw new PobuddyError('ADMIN_CONFLICT', `专家技术名 ${base} 已存在，请换一个`)
+  }
+
+  private parseExpertDraft(text: string, modelId: string): ExpertDraft {
+    const payload = extractJsonObject(text)
+    if (payload === undefined) {
+      throw new PobuddyError('EXPERT_GENERATE_FAILED', '模型未返回可解析的专家配置，请重试或手工填写')
+    }
+    const displayName = clampText(stringOf(payload['displayName']), 60, '')
+    const systemPrompt = clampText(stringOf(payload['systemPrompt']), 8_000, '')
+    if (displayName.length === 0 || systemPrompt.length === 0) {
+      throw new PobuddyError('EXPERT_GENERATE_FAILED', '模型返回的专家配置缺少名称或系统提示')
+    }
+    return {
+      name: normalizeExpertName(stringOf(payload['name'])) || deriveExpertName(displayName),
+      displayName,
+      description: clampText(stringOf(payload['description']), 500, ''),
+      whenToUse: clampText(stringOf(payload['whenToUse']), 300, ''),
+      category: clampText(stringOf(payload['category']), 30, '通用'),
+      tags: normalizeList(payload['tags'], 8, 20),
+      systemPrompt,
+      starters: normalizeList(payload['starters'], 6, 120),
+      greeting: clampText(stringOf(payload['greeting']), 300, ''),
+      modelId,
+      tools: [],
+      skills: [],
+      knowledge: [],
+      reasoningEffort: null,
+    }
+  }
+
+  /** 经模型网关请求一次结构化专家配置；返回模型原始文本。 */
+  private async generateExpertConfigText(modelId: string, memberId: string, description: string): Promise<string> {
+    const gatewayUrl = this.options.gatewayUrl
+    if (gatewayUrl === undefined || gatewayUrl.trim().length === 0) {
+      throw new PobuddyError('EXPERT_GENERATE_FAILED', '模型网关未配置，无法生成专家配置')
+    }
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (this.options.gatewayToken !== undefined) {
+      headers['authorization'] = `Bearer ${this.options.gatewayToken}`
+    }
+    const system = [
+      '你是专家配置生成器。根据用户描述输出一个 JSON 对象，不要输出解释或代码块。',
+      '字段：name（英文 kebab-case，最多 32 字符）、displayName（中文，最多 20 字）、description（一句话，最多 80 字）、',
+      'whenToUse（何时使用，最多 60 字）、category（领域，如 治安管理/案件办理/公文文稿）、tags（字符串数组，最多 5 个）、',
+      'systemPrompt（专家系统提示，明确职责、输出结构与禁止事项，200–600 字）、starters（3 个开场提问）、greeting（一句问候）。',
+    ].join('')
+    let response: Response
+    try {
+      response = await this.fetchImpl(`${gatewayUrl.replace(/\/+$/, '')}/v1/stream`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          provider: this.options.upstreamProvider ?? 'pobuddy-gateway',
+          model: modelId,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: description },
+          ],
+          maxTokens: 1_500,
+          userId: memberId,
+        }),
+        signal: AbortSignal.timeout(45_000),
+      })
+    } catch (error) {
+      const name = error instanceof Error ? error.name : ''
+      const reason = name === 'TimeoutError' || name === 'AbortError' ? '生成超时' : '模型网关不可达'
+      throw new PobuddyError('EXPERT_GENERATE_FAILED', `${reason}，请稍后重试`, {
+        detail: { reason: error instanceof Error ? error.message : String(error) },
+      })
+    }
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      throw new PobuddyError('EXPERT_GENERATE_FAILED', `模型网关返回 ${response.status}`, {
+        detail: { response: truncate(detail, 300) },
+      })
+    }
+    const raw = await response.text()
+    let collected = ''
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (trimmed.length === 0) continue
+      const payload = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed
+      if (payload === '[DONE]') break
+      let chunk: Record<string, unknown>
+      try {
+        const parsed = JSON.parse(payload) as unknown
+        if (parsed === null || typeof parsed !== 'object') continue
+        chunk = parsed as Record<string, unknown>
+      } catch {
+        continue
+      }
+      if (chunk['type'] === 'text-delta' && typeof chunk['text'] === 'string') collected += chunk['text']
+      if (chunk['type'] === 'error') {
+        throw new PobuddyError('EXPERT_GENERATE_FAILED', `生成失败：${stringOf(chunk['message']) || '上游错误'}`)
+      }
+      if (chunk['type'] === 'finish') break
+    }
+    if (collected.trim().length === 0) {
+      throw new PobuddyError('EXPERT_GENERATE_FAILED', '模型没有返回内容，请重试')
+    }
+    return collected
+  }
+
+  // ── 连接器 / MCP（M2–M7，契约见 design/TODO-agent-capabilities.md §4.1）──
+
+  /** 管理端列表：工具清单、授权计数与运行态；凭证只有 hint。 */
+  listConnectors(): Record<string, unknown> {
+    const state = this.store.state
+    return {
+      connectors: state.connectors.map((connector) => this.connectorView(connector)),
+      secretStoreKind: this.secrets.kind,
+      members: state.members
+        .filter((member) => member.status === 'active')
+        .map((member) => ({ id: member.id, name: member.name, role: member.role })),
+      statuses: this.store.state.connectors.map((connector) => ({
+        id: connector.id,
+        live: this.options.mcp?.status(connector.id) ?? connector.status,
+      })),
+      note: '凭证只写不读；探活与连接由控制面运行时执行，失败原因已脱敏。',
+    }
+  }
+
+  async createConnector(
+    ctx: RequestContext,
+    input: {
+      name: string
+      serverName: string
+      transport: ConnectorTransport
+      command?: string | null
+      args?: string[]
+      cwd?: string | null
+      url?: string | null
+      headerNames?: string[]
+      toolCallTimeoutMs?: number
+      visibility?: Partial<ConnectorVisibility>
+    },
+  ): Promise<ConnectorView> {
+    assertCan(ctx.principal.role, 'connectors:write')
+    const name = input.name.trim()
+    if (name.length === 0) throw new PobuddyError('BAD_REQUEST', 'connector name is required')
+    if (this.store.state.connectors.some((item) => item.name === name)) {
+      throw new PobuddyError('ADMIN_CONFLICT', `connector ${name} already exists`)
+    }
+    const serverName = input.serverName.trim()
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(serverName)) {
+      throw new PobuddyError('BAD_REQUEST', 'serverName must match [A-Za-z0-9_-]{1,32}')
+    }
+    if (this.store.state.connectors.some((item) => item.serverName === serverName)) {
+      throw new PobuddyError('ADMIN_CONFLICT', `serverName ${serverName} already exists`)
+    }
+    if (input.transport !== 'stdio' && input.transport !== 'streamable-http') {
+      throw new PobuddyError('BAD_REQUEST', 'transport must be stdio or streamable-http')
+    }
+    const endpoint = this.normalizeConnectorEndpoint(input)
+    const visibility = this.normalizeConnectorVisibility(input.visibility)
+    const now = nowIso(this.clock)
+    const connector: McpConnector = {
+      id: newId('cnr'),
+      name,
+      serverName,
+      transport: input.transport,
+      command: endpoint.command,
+      args: endpoint.args,
+      cwd: endpoint.cwd,
+      url: endpoint.url,
+      headerNames: endpoint.headerNames,
+      toolCallTimeoutMs: endpoint.toolCallTimeoutMs,
+      tools: [],
+      status: 'disconnected',
+      enabled: true,
+      credentialRef: null,
+      credentialHint: null,
+      credentialUpdatedAt: null,
+      visibility,
+      revokedMemberIds: [],
+      lastProbeAt: null,
+      lastProbeResult: null,
+      lastError: null,
+      createdAt: now,
+      updatedAt: now,
+      origin: 'api',
+    }
+    await this.store.mutate((state) => {
+      state.connectors.push(connector)
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'connector.create',
+      targetType: 'connector',
+      targetId: connector.id,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `登记连接器 ${connector.name}（${connector.transport}/${connector.serverName}）`,
+      detail: { transport: connector.transport, serverName: connector.serverName },
+    })
+    return this.connectorView(connector)
+  }
+
+  async updateConnector(
+    ctx: RequestContext,
+    connectorId: string,
+    patch: {
+      name?: string
+      serverName?: string
+      command?: string | null
+      args?: string[]
+      cwd?: string | null
+      url?: string | null
+      headerNames?: string[]
+      toolCallTimeoutMs?: number
+      enabled?: boolean
+      visibility?: Partial<ConnectorVisibility>
+    },
+  ): Promise<ConnectorView> {
+    assertCan(ctx.principal.role, 'connectors:write')
+    const existing = this.requireConnector(connectorId)
+    if (patch.serverName !== undefined && patch.serverName.trim() !== existing.serverName) {
+      throw new PobuddyError('BAD_REQUEST', 'serverName is immutable; create a new connector instead')
+    }
+    if (patch.name !== undefined) {
+      const name = patch.name.trim()
+      if (name.length === 0) throw new PobuddyError('BAD_REQUEST', 'connector name is required')
+      if (this.store.state.connectors.some((item) => item.id !== connectorId && item.name === name)) {
+        throw new PobuddyError('ADMIN_CONFLICT', `connector ${name} already exists`)
+      }
+    }
+    const endpoint = this.normalizeConnectorEndpoint({
+      transport: existing.transport,
+      command: patch.command === undefined ? existing.command : patch.command,
+      args: patch.args ?? [...existing.args],
+      cwd: patch.cwd === undefined ? existing.cwd : patch.cwd,
+      url: patch.url === undefined ? existing.url : patch.url,
+      headerNames: patch.headerNames ?? [...existing.headerNames],
+      toolCallTimeoutMs: patch.toolCallTimeoutMs ?? existing.toolCallTimeoutMs,
+    })
+    const visibility = patch.visibility === undefined ? existing.visibility : this.normalizeConnectorVisibility(patch.visibility)
+    const disabling = patch.enabled === false && existing.enabled
+    const endpointChanged =
+      endpoint.command !== existing.command ||
+      endpoint.url !== existing.url ||
+      endpoint.args.join('\u0000') !== existing.args.join('\u0000') ||
+      endpoint.cwd !== existing.cwd
+    const mustDisconnect = disabling || (endpointChanged && this.connectorConnected(existing))
+
+    let updated: McpConnector = {
+      ...existing,
+      ...(patch.name === undefined ? {} : { name: patch.name.trim() }),
+      ...endpoint,
+      toolCallTimeoutMs: endpoint.toolCallTimeoutMs,
+      visibility,
+      ...(patch.enabled === undefined ? {} : { enabled: patch.enabled }),
+      updatedAt: nowIso(this.clock),
+      ...(mustDisconnect ? { status: 'disconnected' as ConnectorStatus } : {}),
+      ...(disabling ? { tools: existing.tools.map((tool) => ({ ...tool, enabled: false })) } : {}),
+    }
+    if (mustDisconnect) await this.portDisconnect(connectorId)
+    updated = await this.store.mutate((state) => {
+      const index = state.connectors.findIndex((item) => item.id === connectorId)
+      if (index === -1) return updated
+      state.connectors[index] = updated
+      if (disabling) this.setConnectorCapabilities(state, updated, false, '连接器已停用')
+      return updated
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'connector.update',
+      targetType: 'connector',
+      targetId: connectorId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `更新连接器 ${updated.name}${mustDisconnect ? '（已断开并下线工具）' : ''}`,
+      detail: {
+        changed: Object.keys(patch),
+        enabled: updated.enabled,
+        toolCallTimeoutMs: updated.toolCallTimeoutMs,
+      },
+    })
+    return this.connectorView(updated)
+  }
+
+  async deleteConnector(ctx: RequestContext, connectorId: string): Promise<{ deleted: boolean }> {
+    assertCan(ctx.principal.role, 'connectors:write')
+    const connector = this.requireConnector(connectorId)
+    await this.portDisconnect(connectorId)
+    await this.secrets.delete(this.connectorSecretRef(connectorId))
+    await this.store.mutate((state) => {
+      state.connectors = state.connectors.filter((item) => item.id !== connectorId)
+      this.setConnectorCapabilities(state, connector, false, `连接器 ${connector.name} 已删除`)
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'connector.delete',
+      targetType: 'connector',
+      targetId: connectorId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `删除连接器 ${connector.name}（凭证已清除、工具能力已下线）`,
+      detail: { serverName: connector.serverName, toolCount: connector.tools.length },
+    })
+    return { deleted: true }
+  }
+
+  /** 只写不读：`token` 与 `headers` 合并加密存一份，记录里只留 hint。 */
+  async setConnectorSecret(
+    ctx: RequestContext,
+    connectorId: string,
+    input: { token?: string; headers?: Record<string, string> },
+  ): Promise<ConnectorView> {
+    assertCan(ctx.principal.role, 'connectors:write')
+    const connector = this.requireConnector(connectorId)
+    const token = input.token?.trim() ?? ''
+    const headers = Object.fromEntries(
+      Object.entries(input.headers ?? {})
+        .map(([key, value]) => [key.trim(), value.trim()] as const)
+        .filter(([key, value]) => key.length > 0 && value.length > 0),
+    )
+    if (token.length === 0 && Object.keys(headers).length === 0) {
+      throw new PobuddyError('BAD_REQUEST', 'token or headers is required')
+    }
+    for (const key of Object.keys(headers)) {
+      if (!/^[A-Za-z0-9-]+$/.test(key)) throw new PobuddyError('BAD_REQUEST', `invalid header name ${key}`)
+    }
+    const ref = this.connectorSecretRef(connectorId)
+    await this.secrets.put(ref, JSON.stringify({ token, headers }))
+    if (this.connectorConnected(connector)) await this.portDisconnect(connectorId)
+    const hint = token.length > 0 ? maskSecret(token) : '••••'
+    const now = nowIso(this.clock)
+    const updated = await this.store.mutate((state) => {
+      const index = state.connectors.findIndex((item) => item.id === connectorId)
+      if (index === -1) throw new PobuddyError('CONNECTOR_NOT_FOUND', `connector ${connectorId} not found`)
+      const next: McpConnector = {
+        ...state.connectors[index]!,
+        credentialRef: ref,
+        credentialHint: hint,
+        credentialUpdatedAt: now,
+        headerNames: [...new Set([...state.connectors[index]!.headerNames, ...Object.keys(headers)])],
+        status: 'disconnected',
+        updatedAt: now,
+      }
+      state.connectors[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'connector.secret.update',
+      targetType: 'connector',
+      targetId: connectorId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `更新连接器 ${connector.name} 凭证（${hint}）`,
+      detail: { hint, hasToken: token.length > 0, headerNames: Object.keys(headers) },
+    })
+    return this.connectorView(updated)
+  }
+
+  /** 测试连接：不改 `status`，只更新最近探测结论与工具清单。 */
+  async probeConnector(ctx: RequestContext, connectorId: string): Promise<ConnectorProbeResult> {
+    assertCan(ctx.principal.role, 'connectors:read')
+    const connector = this.requireConnector(connectorId)
+    const port = this.requireMcpPort()
+    const spec = await this.connectorSpec(connector)
+    const result = await port.probe(spec)
+    const now = nowIso(this.clock)
+    const tools = result.ok ? result.tools.map((tool) => ({ ...tool, enabled: true })) : connector.tools
+    const updated = await this.store.mutate((state) => {
+      const index = state.connectors.findIndex((item) => item.id === connectorId)
+      if (index === -1) throw new PobuddyError('CONNECTOR_NOT_FOUND', `connector ${connectorId} not found`)
+      const next: McpConnector = {
+        ...state.connectors[index]!,
+        ...(result.ok ? { tools } : {}),
+        lastProbeAt: now,
+        lastProbeResult: result.ok ? `ok (${result.tools.length} tools / ${result.durationMs}ms)` : `failed: ${result.message ?? 'unknown'}`,
+        lastError: result.ok ? null : result.message,
+        updatedAt: now,
+      }
+      state.connectors[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'connector.probe',
+      targetType: 'connector',
+      targetId: connectorId,
+      sessionId: null,
+      result: result.ok ? 'success' : 'failure',
+      evidence: 'strong',
+      summary: result.ok
+        ? `连接器 ${updated.name} 测试连接通过（${result.tools.length} 个工具，${result.durationMs}ms）`
+        : `连接器 ${updated.name} 测试连接失败：${result.message ?? 'unknown'}`,
+      detail: { ok: result.ok, toolCount: result.tools.length, durationMs: result.durationMs },
+    })
+    return {
+      ok: result.ok,
+      toolCount: result.tools.length,
+      tools: result.tools.map((tool) => ({ rawName: tool.rawName, name: tool.name, description: tool.description })),
+      serverInfo: result.serverInfo,
+      durationMs: result.durationMs,
+      message: result.message,
+    }
+  }
+
+  /** 连接并登记工具能力；失败保留脱敏原因，状态置 `error`。 */
+  async connectConnector(ctx: RequestContext, connectorId: string): Promise<ConnectorView> {
+    assertCan(ctx.principal.role, 'connectors:write')
+    const connector = this.requireConnector(connectorId)
+    if (!connector.enabled) throw new PobuddyError('CONNECTOR_DISABLED', `连接器 ${connector.name} 已停用`)
+    const port = this.requireMcpPort()
+    const spec = await this.connectorSpec(connector)
+    const result = await port.connect(spec)
+    const now = nowIso(this.clock)
+    const tools = result.ok ? result.tools.map((tool) => ({ ...tool, enabled: true })) : []
+    const updated = await this.store.mutate((state) => {
+      const index = state.connectors.findIndex((item) => item.id === connectorId)
+      if (index === -1) throw new PobuddyError('CONNECTOR_NOT_FOUND', `connector ${connectorId} not found`)
+      const next: McpConnector = {
+        ...state.connectors[index]!,
+        tools: result.ok ? tools : state.connectors[index]!.tools,
+        status: result.ok ? 'connected' : 'error',
+        lastProbeAt: now,
+        lastProbeResult: result.ok ? `ok (${result.tools.length} tools / ${result.durationMs}ms)` : `failed: ${result.message ?? 'unknown'}`,
+        lastError: result.ok ? null : result.message,
+        updatedAt: now,
+      }
+      state.connectors[index] = next
+      this.setConnectorCapabilities(state, next, result.ok, result.ok ? null : '连接器连接失败或已断开')
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'connector.connect',
+      targetType: 'connector',
+      targetId: connectorId,
+      sessionId: null,
+      result: result.ok ? 'success' : 'failure',
+      evidence: 'strong',
+      summary: result.ok
+        ? `连接器 ${updated.name} 已连接（${result.tools.length} 个工具）`
+        : `连接器 ${updated.name} 连接失败：${result.message ?? 'unknown'}`,
+      detail: { ok: result.ok, toolCount: result.tools.length, durationMs: result.durationMs },
+    })
+    if (!result.ok) {
+      throw new PobuddyError('CONNECTOR_NOT_CONNECTED', result.message ?? 'MCP 连接失败', {
+        detail: { connectorId },
+      })
+    }
+    return this.connectorView(updated)
+  }
+
+  async disconnectConnector(ctx: RequestContext, connectorId: string): Promise<ConnectorView> {
+    assertCan(ctx.principal.role, 'connectors:write')
+    const connector = this.requireConnector(connectorId)
+    await this.portDisconnect(connectorId)
+    // 断开只改运行态：工具清单与能力保留，调用由 toolRoute 以 CONNECTOR_NOT_CONNECTED 拒绝（M5 判据）。
+    const updated = await this.store.mutate((state) => {
+      const index = state.connectors.findIndex((item) => item.id === connectorId)
+      if (index === -1) throw new PobuddyError('CONNECTOR_NOT_FOUND', `connector ${connectorId} not found`)
+      const next: McpConnector = {
+        ...state.connectors[index]!,
+        status: 'disconnected',
+        updatedAt: nowIso(this.clock),
+      }
+      state.connectors[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'connector.disconnect',
+      targetType: 'connector',
+      targetId: connectorId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `断开连接器 ${connector.name}`,
+      detail: { toolCount: connector.tools.length },
+    })
+    return this.connectorView(updated)
+  }
+
+  /** 吊销：断开 + 清空凭证 + 停用；重新启用需重新录入凭证。 */
+  async revokeConnector(ctx: RequestContext, connectorId: string): Promise<ConnectorView> {
+    assertCan(ctx.principal.role, 'connectors:write')
+    const connector = this.requireConnector(connectorId)
+    await this.portDisconnect(connectorId)
+    await this.secrets.delete(this.connectorSecretRef(connectorId))
+    const updated = await this.store.mutate((state) => {
+      const index = state.connectors.findIndex((item) => item.id === connectorId)
+      if (index === -1) throw new PobuddyError('CONNECTOR_NOT_FOUND', `connector ${connectorId} not found`)
+      const next: McpConnector = {
+        ...state.connectors[index]!,
+        status: 'disconnected',
+        enabled: false,
+        tools: state.connectors[index]!.tools.map((tool) => ({ ...tool, enabled: false })),
+        credentialRef: null,
+        credentialHint: null,
+        credentialUpdatedAt: null,
+        lastError: '连接器已吊销，需重新录入凭证并启用',
+        updatedAt: nowIso(this.clock),
+      }
+      state.connectors[index] = next
+      this.setConnectorCapabilities(state, next, false, '连接器已吊销')
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'connector.revoke',
+      targetType: 'connector',
+      targetId: connectorId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `吊销连接器 ${connector.name}（凭证已清除）`,
+      detail: { serverName: connector.serverName },
+    })
+    return this.connectorView(updated)
+  }
+
+  async updateConnectorVisibility(
+    ctx: RequestContext,
+    connectorId: string,
+    patch: Partial<ConnectorVisibility>,
+  ): Promise<ConnectorView> {
+    assertCan(ctx.principal.role, 'connectors:write')
+    const connector = this.requireConnector(connectorId)
+    const visibility = this.normalizeConnectorVisibility({ ...connector.visibility, ...patch })
+    const updated = await this.store.mutate((state) => {
+      const index = state.connectors.findIndex((item) => item.id === connectorId)
+      if (index === -1) throw new PobuddyError('CONNECTOR_NOT_FOUND', `connector ${connectorId} not found`)
+      const next: McpConnector = { ...state.connectors[index]!, visibility, updatedAt: nowIso(this.clock) }
+      state.connectors[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'connector.visibility.update',
+      targetType: 'connector',
+      targetId: connectorId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `更新连接器 ${connector.name} 授权范围`,
+      detail: {
+        allMembers: visibility.allMembers,
+        memberIds: [...visibility.memberIds],
+        teamIds: [...visibility.teamIds],
+      },
+    })
+    return this.connectorView(updated)
+  }
+
+  /** 端侧：按成员过滤，未授权按不存在处理；只返回已连接项。 */
+  listMemberConnectors(
+    memberId: string | null,
+    filter: 'all' | 'connected' = 'all',
+  ): { connectors: MemberConnectorView[]; note: string } {
+    const connectors = this.store.state.connectors
+      .filter((connector) => connector.enabled)
+      .filter((connector) => this.connectorConnected(connector))
+      .filter((connector) => memberId !== null && this.isConnectorAuthorized(connector, memberId))
+      .map((connector) => this.memberConnectorView(connector, memberId))
+    const filtered = filter === 'connected' ? connectors.filter((item) => item.status === 'connected') : connectors
+    return {
+      connectors: filtered,
+      note: '只展示已连接且已授权的连接器；断开后立即生效，第三方凭证不在端侧保存。',
+    }
+  }
+
+  /** 端侧：本人断开（成员级），下一次工具受理即拒。 */
+  async disconnectMemberConnector(
+    ctx: RequestContext,
+    connectorId: string,
+  ): Promise<MemberConnectorView> {
+    const memberId = ctx.principal.id
+    const connector = this.store.state.connectors.find(
+      (item) => item.id === connectorId && item.enabled && this.connectorConnected(item) && this.isConnectorAuthorized(item, memberId),
+    )
+    if (connector === undefined) {
+      // 不泄露未授权连接器是否存在。
+      throw new PobuddyError('CONNECTOR_NOT_FOUND', 'connector not found')
+    }
+    const updated = await this.store.mutate((state) => {
+      const index = state.connectors.findIndex((item) => item.id === connectorId)
+      if (index === -1) throw new PobuddyError('CONNECTOR_NOT_FOUND', 'connector not found')
+      const current = state.connectors[index]!
+      const next: McpConnector = {
+        ...current,
+        revokedMemberIds: [...new Set([...current.revokedMemberIds, memberId])],
+        updatedAt: nowIso(this.clock),
+      }
+      state.connectors[index] = next
+      return next
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'connector.member.disconnect',
+      targetType: 'connector',
+      targetId: connectorId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `成员 ${ctx.principal.name} 断开连接器 ${connector.name}`,
+      detail: { memberId },
+    })
+    return this.memberConnectorView(updated, memberId)
+  }
+
+  /** 工具目录（控制面 `toolProvider` 使用）：只暴露已连接且启用的工具描述符。 */
+  connectorToolCatalog(): readonly {
+    readonly name: string
+    readonly description: string
+    readonly parameters: import('@pobuddy/protocol').JsonObject
+    readonly connectorId: string
+    readonly connectorName: string
+  }[] {
+    const out: {
+      name: string
+      description: string
+      parameters: import('@pobuddy/protocol').JsonObject
+      connectorId: string
+      connectorName: string
+    }[] = []
+    for (const connector of this.store.state.connectors) {
+      if (!connector.enabled) continue
+      for (const tool of connector.tools) {
+        if (!tool.enabled) continue
+        out.push({
+          name: tool.name,
+          description: tool.description.length > 0 ? tool.description : `MCP 工具 ${tool.rawName}（${connector.name}）`,
+          parameters: tool.parameters,
+          connectorId: connector.id,
+          connectorName: connector.name,
+        })
+      }
+    }
+    return out
+  }
+
+  /** 运行时状态查询：端侧/管理端展示真实连接态。 */
+  connectorStatus(connectorId: string): ConnectorStatus {
+    return this.options.mcp?.status(connectorId) ?? 'disconnected'
+  }
+
+  /** 工具是否属于某个连接器（控制面据此选择 MCP 执行端）。 */
+  isConnectorTool(tool: string): boolean {
+    return this.connectorForTool(tool) !== undefined
+  }
+
+  /**
+   * 工具级短期令牌（M3）：执行前签发、执行时一次性消费，只在审计留下 tokenId。
+   * 真实凭证始终留在服务端内存，模型与端侧永远看不到。
+   */
+  issueConnectorToolToken(input: { connectorId: string; sessionId: string; tool: string }): {
+    readonly tokenId: string
+    readonly expiresAt: string
+  } {
+    const now = this.clock()
+    for (const [id, entry] of this.connectorToolTokens) {
+      if (Date.parse(entry.expiresAt) <= now) this.connectorToolTokens.delete(id)
+    }
+    const tokenId = newId('mcptok')
+    const expiresAt = new Date(now + 60_000).toISOString()
+    this.connectorToolTokens.set(tokenId, {
+      connectorId: input.connectorId,
+      sessionId: input.sessionId,
+      tool: input.tool,
+      expiresAt,
+    })
+    void this.auditEvent({
+      actor: systemActor(),
+      source: 'pep',
+      action: 'connector.tool.token',
+      targetType: 'connector',
+      targetId: input.connectorId,
+      sessionId: input.sessionId,
+      result: 'allowed',
+      evidence: 'strong',
+      summary: `签发工具级短期令牌（${input.tool}）`,
+      detail: { tokenId, tool: input.tool, expiresAt },
+    })
+    return { tokenId, expiresAt }
+  }
+
+  /** 消费短期令牌：过期/未知/不匹配一律拒绝（fail-closed）。 */
+  consumeConnectorToolToken(tokenId: string, input: { connectorId: string; sessionId: string }): boolean {
+    const entry = this.connectorToolTokens.get(tokenId)
+    if (entry === undefined) return false
+    this.connectorToolTokens.delete(tokenId)
+    if (Date.parse(entry.expiresAt) <= this.clock()) return false
+    return entry.connectorId === input.connectorId && entry.sessionId === input.sessionId
+  }
+
+  private connectorToolTokens = new Map<
+    string,
+    { connectorId: string; sessionId: string; tool: string; expiresAt: string }
+  >()
+
+  private connectorView(connector: McpConnector): ConnectorView {
+    return {
+      ...connector,
+      toolCount: connector.tools.filter((tool) => tool.enabled).length,
+      connected: this.connectorConnected(connector),
+      authorizedMemberCount: connector.visibility.allMembers
+        ? this.store.state.members.filter((member) => member.status === 'active').length
+        : connector.visibility.memberIds.length,
+    }
+  }
+
+  private memberConnectorView(connector: McpConnector, memberId: string | null): MemberConnectorView {
+    return {
+      id: connector.id,
+      name: connector.name,
+      transport: connector.transport,
+      status: connector.status,
+      toolCount: connector.tools.filter((tool) => tool.enabled).length,
+      tools: connector.tools
+        .filter((tool) => tool.enabled)
+        .map((tool) => ({ name: tool.name, title: tool.rawName, description: tool.description })),
+      credentialSet: connector.credentialRef !== null,
+      lastProbeAt: connector.lastProbeAt,
+      authorized: memberId !== null && this.isConnectorAuthorized(connector, memberId),
+      disconnectedByMember: memberId !== null && connector.revokedMemberIds.includes(memberId),
+    }
+  }
+
+  private connectorConnected(connector: McpConnector): boolean {
+    if (connector.status !== 'connected') return false
+    const live = this.options.mcp?.status(connector.id)
+    return live === undefined || live === 'connected'
+  }
+
+  private isConnectorAuthorized(connector: McpConnector, memberId: string): boolean {
+    if (connector.revokedMemberIds.includes(memberId)) return false
+    if (connector.visibility.allMembers) return true
+    if (connector.visibility.memberIds.includes(memberId)) return true
+    // 团队授权：成员 id 形如 `team:<teamId>` 的会话身份或显式团队成员名单（当前无团队实体，保留契约）。
+    return connector.visibility.teamIds.some((teamId) => memberId === `team:${teamId}`)
+  }
+
+  /** 工具名反查连接器：`mcp__<serverName>__<raw>` 前缀唯一。 */
+  private connectorForTool(tool: string): McpConnector | undefined {
+    if (!tool.startsWith('mcp__')) return undefined
+    return this.store.state.connectors.find((connector) => tool.startsWith(`mcp__${connector.serverName}__`))
+  }
+
+  private requireConnector(connectorId: string): McpConnector {
+    const connector = this.store.state.connectors.find((item) => item.id === connectorId)
+    if (connector === undefined) throw new PobuddyError('CONNECTOR_NOT_FOUND', `connector ${connectorId} not found`)
+    return connector
+  }
+
+  private requireMcpPort(): McpConnectorRuntimePort {
+    if (this.options.mcp === undefined) {
+      throw new PobuddyError('NOT_IMPLEMENTED', 'MCP runtime is not configured on this deployment')
+    }
+    return this.options.mcp
+  }
+
+  private async portDisconnect(connectorId: string): Promise<void> {
+    if (this.options.mcp === undefined) return
+    try {
+      await this.options.mcp.disconnect(connectorId)
+    } catch (error) {
+      this.log(`connector.disconnect_failed id=${connectorId} ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private connectorSecretRef(connectorId: string): string {
+    return `mcp-connector/${connectorId}`
+  }
+
+  private async connectorSpec(connector: McpConnector): Promise<McpRunSpec> {
+    let token = ''
+    let headers: Record<string, string> = {}
+    if (connector.credentialRef !== null) {
+      const raw = await this.secrets.get(connector.credentialRef)
+      if (raw === undefined) {
+        throw new PobuddyError('SECRET_STORE_UNAVAILABLE', `connector ${connector.name} 凭证缺失，请重新录入`)
+      }
+      const parsed = JSON.parse(raw) as { token?: unknown; headers?: unknown }
+      token = typeof parsed.token === 'string' ? parsed.token : ''
+      if (parsed.headers !== null && typeof parsed.headers === 'object' && !Array.isArray(parsed.headers)) {
+        for (const [key, value] of Object.entries(parsed.headers as Record<string, unknown>)) {
+          if (typeof value === 'string') headers[key] = value
+        }
+      }
+    }
+    const merged: Record<string, string> = { ...headers }
+    if (token.length > 0) merged['authorization'] = `Bearer ${token}`
+    return {
+      connectorId: connector.id,
+      serverName: connector.serverName,
+      transport: connector.transport,
+      command: connector.command,
+      args: connector.args,
+      cwd: connector.cwd,
+      url: connector.url,
+      headers: merged,
+      env: {},
+      toolCallTimeoutMs: connector.toolCallTimeoutMs,
+    }
+  }
+
+  private normalizeConnectorEndpoint(input: {
+    transport: ConnectorTransport
+    command?: string | null
+    args?: string[]
+    cwd?: string | null
+    url?: string | null
+    headerNames?: string[]
+    toolCallTimeoutMs?: number
+  }): {
+    command: string | null
+    args: string[]
+    cwd: string | null
+    url: string | null
+    headerNames: string[]
+    toolCallTimeoutMs: number
+  } {
+    const timeout = input.toolCallTimeoutMs ?? 30_000
+    if (!Number.isFinite(timeout) || timeout < 1_000 || timeout > 120_000) {
+      throw new PobuddyError('BAD_REQUEST', 'toolCallTimeoutMs must be between 1000 and 120000')
+    }
+    const headerNames = [...new Set((input.headerNames ?? []).map((name) => name.trim()).filter((name) => name.length > 0))]
+    for (const name of headerNames) {
+      if (!/^[A-Za-z0-9-]+$/.test(name)) throw new PobuddyError('BAD_REQUEST', `invalid header name ${name}`)
+    }
+    if (input.transport === 'stdio') {
+      const command = (input.command ?? '').trim()
+      if (command.length === 0) throw new PobuddyError('BAD_REQUEST', 'command is required for stdio transport')
+      if (!this.mcpCommandAllowed(command)) {
+        throw new PobuddyError('BAD_REQUEST', `command ${command} is not allowed by deployment policy`, {
+          detail: { allowed: 'POBUDDY_MCP_ALLOWED_COMMANDS' },
+        })
+      }
+      const cwd = (input.cwd ?? '').trim()
+      if (cwd.length > 0 && !cwd.startsWith('/')) {
+        throw new PobuddyError('BAD_REQUEST', 'cwd must be an absolute path')
+      }
+      return {
+        command,
+        args: (input.args ?? []).map(String),
+        cwd: cwd.length === 0 ? null : cwd,
+        url: null,
+        headerNames,
+        toolCallTimeoutMs: Math.trunc(timeout),
+      }
+    }
+    const url = (input.url ?? '').trim()
+    const parsed = URL.parse(url)
+    if (parsed === null) throw new PobuddyError('BAD_REQUEST', 'url must be a valid absolute URL')
+    const localHttp = parsed.protocol === 'http:' && ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(parsed.hostname)
+    if (parsed.protocol !== 'https:' && !localHttp) {
+      throw new PobuddyError('BAD_REQUEST', 'streamable-http url must use https (http is allowed only for loopback)')
+    }
+    return {
+      command: null,
+      args: [],
+      cwd: null,
+      url: parsed.toString(),
+      headerNames,
+      toolCallTimeoutMs: Math.trunc(timeout),
+    }
+  }
+
+  private normalizeConnectorVisibility(input: Partial<ConnectorVisibility> | undefined): ConnectorVisibility {
+    const allMembers = input?.allMembers === true
+    const memberIds = [...new Set((input?.memberIds ?? []).map(String).filter((id) => id.length > 0))]
+    const teamIds = [...new Set((input?.teamIds ?? []).map(String).filter((id) => id.length > 0))]
+    for (const memberId of memberIds) {
+      const member = this.store.state.members.find((item) => item.id === memberId)
+      if (member === undefined) throw new PobuddyError('BAD_REQUEST', `member ${memberId} not found`)
+    }
+    return { allMembers, memberIds, teamIds }
+  }
+
+  private mcpCommandAllowed(command: string): boolean {
+    if (this.options.isMcpCommandAllowed !== undefined) return this.options.isMcpCommandAllowed(command)
+    const base = command.split('/').pop() ?? command
+    return base === 'node' || command === process.execPath
+  }
+
+  /** 连接成功 → 登记/启用工具能力；断开/停用 → 全部置 disabled（能力页仍可见）。 */
+  private setConnectorCapabilities(
+    state: GovernanceSnapshot,
+    connector: McpConnector,
+    enabled: boolean,
+    denyReason: string | null,
+  ): void {
+    const prefix = `mcp__${connector.serverName}__`
+    const version = connector.updatedAt.slice(0, 19)
+    for (const tool of connector.tools) {
+      if (!tool.name.startsWith(prefix)) continue
+      const index = state.capabilities.findIndex((item) => item.name === tool.name)
+      const capability: Capability = {
+        name: tool.name,
+        version,
+        trustLevel: 'trusted',
+        allowedPools: [],
+        allowDesktop: false,
+        allowSsh: false,
+        defaultPool: null,
+        enabled,
+        denyReason: enabled ? null : denyReason,
+        updatedAt: nowIso(this.clock),
+        origin: 'runtime',
+      }
+      if (index === -1) {
+        if (!enabled) continue
+        state.capabilities.push(capability)
+      } else {
+        state.capabilities[index] = capability
+      }
+    }
+  }
+
   // ── 审批与产物 ────────────────────────────────────────────────────────
 
   listApprovals(status?: string): Record<string, unknown> {
@@ -3223,6 +6228,441 @@ export class GovernanceService {
         expired: state.approvals.filter((approval) => approval.status === 'expired').length,
       },
     }
+  }
+
+  // ── 工具调用运行时（G2/G3）─────────────────────────────────────────────
+
+  /**
+   * 工具放置判定（G2）。
+   *
+   * 运行时调用，不经 RBAC：能力注册表、高合规策略与执行端可用性是唯一依据。
+   * 只有 `trusted` 能力有真实执行端；`code`/`device` 明确 fail-closed，避免"台账放行、实际不执行"。
+   * 拒绝在这里落审计（内核解析路由时就会调用，早于审批判定）。
+   */
+  async toolRoute(input: { sessionId: string; tool: string; mode?: 'managed' | 'local' }): Promise<ToolRouteDecision> {
+    const state = this.store.state
+    const policyVersion = state.policyVersions.length
+    const capability = state.capabilities.find((item) => item.name === input.tool)
+    const deny = async (code: string, reason: string): Promise<ToolRouteDecision> => {
+      await this.auditEvent({
+        actor: systemActor(),
+        source: 'pep',
+        action: 'tool.route',
+        targetType: 'tool',
+        targetId: input.tool,
+        sessionId: input.sessionId,
+        result: 'denied',
+        evidence: input.mode === 'local' ? 'weak' : 'strong',
+        summary: `工具 ${input.tool} 放置拒绝：${reason}`,
+        detail: { code, trustLevel: capability?.trustLevel ?? null },
+      })
+      return {
+        allowed: false,
+        placement: 'none',
+        trustLevel: capability?.trustLevel ?? null,
+        reason,
+        code,
+        policyVersion,
+      }
+    }
+    if (capability === undefined) {
+      return deny('CAPABILITY_NOT_REGISTERED', `能力 ${input.tool} 未注册，fail-closed 拒绝`)
+    }
+    if (!capability.enabled) {
+      return deny('CAPABILITY_DISABLED', capability.denyReason ?? `能力 ${input.tool} 已禁用`)
+    }
+    if (capability.name === 'skill' && this.store.state.system.featureFlags['skills.execute'] === false) {
+      return deny('SKILL_EXECUTION_DISABLED', '技能加载已被全局开关关闭')
+    }
+    if (input.mode === 'local') {
+      return deny('LOCAL_MODE_TOOL_DENIED', 'local 会话不在控制面执行工具（弱审计）')
+    }
+    const connector = this.connectorForTool(input.tool)
+    if (connector !== undefined) {
+      // MCP 工具额外要求：连接器启用、真实连接、会话 owner 在授权范围（M3/M5/M6）。
+      if (!connector.enabled) {
+        return deny('CONNECTOR_DISABLED', connector.lastError ?? `连接器 ${connector.name} 已停用`)
+      }
+      if (!this.connectorConnected(connector)) {
+        return deny(
+          'CONNECTOR_NOT_CONNECTED',
+          `连接器 ${connector.name} 未连接（${connector.lastError ?? '请管理员重新连接'}）`,
+        )
+      }
+      let owner: string | null = null
+      try {
+        owner = (await this.options.sessions.readDocument(asSessionId(input.sessionId))).owner
+      } catch {
+        return deny('CONNECTOR_NOT_AUTHORIZED', '会话不存在，无法确认连接器授权')
+      }
+      if (!this.isConnectorAuthorized(connector, owner)) {
+        return deny(
+          'CONNECTOR_NOT_AUTHORIZED',
+          `成员 ${owner} 未被授权使用连接器 ${connector.name}，或已主动断开`,
+        )
+      }
+    }
+    const annotation = state.annotations[input.sessionId]
+    if (annotation?.complianceTier === 'high' && state.policies.routing.highCompliance.forceContainer) {
+      return deny('HIGH_COMPLIANCE_PLACEMENT', '高合规会话要求容器执行，当前没有可用的容器执行端')
+    }
+    if (capability.trustLevel !== 'trusted') {
+      return deny('EXEC_UNAVAILABLE', `${capability.trustLevel} 能力的执行端尚未接入（T6）`)
+    }
+    return {
+      allowed: true,
+      placement: 'in-process',
+      trustLevel: capability.trustLevel,
+      reason: '可信能力路由到 InProcessExecHost',
+      code: 'OK',
+      policyVersion,
+    }
+  }
+
+  /**
+   * 单次工具调用的受理（G3）：放置 → 审批策略 → 一次性授权命中 → 挂起等待（G3a）。
+   *
+   * 命中已批准且未兑换的审批（同会话、同工具、同参数摘要、未过期）时放行；
+   * 否则登记/复用 pending 审批并返回 `approval-required`，由内核经 `waitApprovalDecision`
+   * 真正挂起当前 turn 等人工决策（不再要求模型重试同一调用）。
+   */
+  async authorizeToolCall(input: {
+    sessionId: string
+    callId: string
+    tool: string
+    trustLevel: TrustLevel
+    placement: string
+    paramsSummary: string
+  }): Promise<ToolCallDecision> {
+    await this.store.refresh().catch(() => undefined)
+    let document: SessionDocument
+    try {
+      document = await this.options.sessions.readDocument(asSessionId(input.sessionId))
+    } catch {
+      return { decision: 'deny', code: 'SESSION_NOT_FOUND', reason: '会话不存在或已被清理' }
+    }
+    const evidence: Evidence = document.executionMode === 'local' ? 'weak' : 'strong'
+    const paramsDigest = sha256(input.paramsSummary).slice(0, 16)
+    const route = await this.toolRoute({ sessionId: input.sessionId, tool: input.tool, mode: document.executionMode })
+    if (!route.allowed) return { decision: 'deny', code: route.code, reason: route.reason }
+
+    const policy = this.store.state.policies.approval
+    const requiresApproval =
+      policy.enabled &&
+      (policy.requireFor.includes(input.trustLevel) || matchToolPattern(input.tool, policy.toolPatterns))
+    if (!requiresApproval) {
+      await this.auditEvent({
+        actor: systemActor(),
+        source: 'pep',
+        action: 'tool.authorize',
+        targetType: 'tool',
+        targetId: input.tool,
+        sessionId: input.sessionId,
+        result: 'allowed',
+        evidence,
+        summary: `工具 ${input.tool} 受理通过（无需审批）`,
+        detail: { callId: input.callId, placement: input.placement, paramsDigest },
+      })
+      return { decision: 'allow' }
+    }
+
+    const now = this.clock()
+    const approvals = this.store.state.approvals
+    const approved = approvals.find(
+      (item) =>
+        item.sessionId === input.sessionId &&
+        item.tool === input.tool &&
+        item.paramsDigest === paramsDigest &&
+        item.status === 'approved' &&
+        (item.redeemedAt ?? null) === null &&
+        Date.parse(item.expiresAt) > now,
+    )
+    if (approved !== undefined) {
+      await this.auditEvent({
+        actor: systemActor(),
+        source: 'pep',
+        action: 'tool.authorize',
+        targetType: 'tool',
+        targetId: input.tool,
+        sessionId: input.sessionId,
+        result: 'allowed',
+        evidence,
+        summary: `工具 ${input.tool} 命中已批准审批 ${approved.id}`,
+        detail: { callId: input.callId, approvalId: approved.id, paramsDigest },
+      })
+      return { decision: 'allow', approvalId: approved.id }
+    }
+
+    const pending = approvals.find(
+      (item) =>
+        item.sessionId === input.sessionId &&
+        item.tool === input.tool &&
+        item.paramsDigest === paramsDigest &&
+        item.status === 'pending' &&
+        Date.parse(item.expiresAt) > now,
+    )
+    const reason = `工具 ${input.tool} 需要人工审批`
+    if (pending !== undefined) {
+      await this.auditEvent({
+        actor: systemActor(),
+        source: 'pep',
+        action: 'tool.authorize',
+        targetType: 'tool',
+        targetId: input.tool,
+        sessionId: input.sessionId,
+        result: 'denied',
+        evidence,
+        summary: `${reason}，已有待审批 ${pending.id}，当前调用挂起等待决策`,
+        detail: { callId: input.callId, approvalId: pending.id, paramsDigest, suspended: true },
+      })
+      return { decision: 'approval-required', code: 'TOOL_APPROVAL_REQUIRED', reason, approvalId: pending.id }
+    }
+
+    const annotation = this.store.state.annotations[input.sessionId]
+    const approval: ApprovalRequest = {
+      id: newId('apr'),
+      sessionId: input.sessionId,
+      callId: input.callId,
+      tool: input.tool,
+      trustLevel: input.trustLevel,
+      paramsDigest,
+      paramsSummary: truncate(maskLocalPaths(input.paramsSummary), 500),
+      requesterId: document.owner,
+      status: 'pending',
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + policy.timeoutSeconds * 1000).toISOString(),
+      decidedAt: null,
+      decidedBy: null,
+      decisionReason: null,
+      resultSummary: null,
+      evidence,
+      highCompliance: annotation?.complianceTier === 'high',
+      executionTarget: input.placement,
+      origin: 'runtime',
+    }
+    await this.store.mutate((state) => {
+      state.approvals.push(approval)
+    })
+    await this.auditEvent({
+      actor: systemActor(),
+      source: 'pep',
+      action: 'approval.report',
+      targetType: 'approval',
+      targetId: approval.id,
+      sessionId: input.sessionId,
+      result: 'success',
+      evidence,
+      summary: `工具调用 ${input.tool} 登记审批：pending`,
+      detail: { callId: input.callId, tool: input.tool, paramsDigest, requiresApproval: true },
+    })
+    await this.auditEvent({
+      actor: systemActor(),
+      source: 'pep',
+      action: 'tool.authorize',
+      targetType: 'tool',
+      targetId: input.tool,
+      sessionId: input.sessionId,
+      result: 'denied',
+      evidence,
+      summary: `${reason}，已登记审批 ${approval.id}，当前调用挂起等待决策`,
+      detail: { callId: input.callId, approvalId: approval.id, paramsDigest, suspended: true },
+    })
+    return { decision: 'approval-required', code: 'TOOL_APPROVAL_REQUIRED', reason, approvalId: approval.id }
+  }
+
+  /**
+   * 审批挂起等待（G3a）：内核 `tools/pre-execute` 返回 ask 后调用，直到人工决策/超时/取消。
+   *
+   * 轮询台账而不是订阅内存事件：file/MySQL 模式下审批可能由另一个控制面实例写入，
+   * 只有 `store.refresh()` 能看到；超时以审批自身的 `expiresAt` 为准（fail-closed）。
+   */
+  async waitApprovalDecision(input: {
+    approvalId: string
+    signal?: AbortSignal
+    pollMs?: number
+  }): Promise<ApprovalWaitResult> {
+    const approvalId = input.approvalId
+    const pollMs = Math.max(25, input.pollMs ?? 250)
+    for (;;) {
+      if (input.signal?.aborted === true) {
+        const reason = '调用已取消，审批请求撤回'
+        const approval = await this.readApproval(approvalId)
+        if (approval !== undefined) {
+          if (approval.status === 'pending') await this.releaseApproval(approval, reason)
+          await this.auditApprovalWait(approval, 'denied', `${reason}（${approval.tool}）`)
+        }
+        return { approvalId, outcome: 'cancelled', reason }
+      }
+      const approval = await this.readApproval(approvalId)
+      if (approval === undefined) {
+        return { approvalId, outcome: 'unavailable', reason: '审批记录不存在或已被清理' }
+      }
+      const expired = Date.parse(approval.expiresAt) <= this.clock()
+      if (approval.status === 'approved' && !expired) {
+        await this.auditApprovalWait(approval, 'allowed', `审批 ${approvalId} 通过，工具 ${approval.tool} 恢复执行`)
+        return { approvalId, outcome: 'approved', reason: approval.decisionReason }
+      }
+      if (approval.status === 'denied') {
+        await this.auditApprovalWait(approval, 'denied', `审批 ${approvalId} 拒绝，工具 ${approval.tool} 不执行`)
+        return { approvalId, outcome: 'denied', reason: approval.decisionReason }
+      }
+      if (approval.status === 'expired' || expired) {
+        const status = approval.status === 'pending' ? await this.expireApproval(approval) : approval.status
+        if (status === 'approved') {
+          await this.auditApprovalWait(approval, 'allowed', `审批 ${approvalId} 超时前通过，工具 ${approval.tool} 恢复执行`)
+          return { approvalId, outcome: 'approved', reason: approval.decisionReason }
+        }
+        await this.auditApprovalWait(approval, 'denied', `审批 ${approvalId} 超时，工具 ${approval.tool} 不执行`)
+        return { approvalId, outcome: 'expired', reason: '审批超时，按 fail-closed 拒绝' }
+      }
+      await waitForPoll(pollMs, input.signal)
+    }
+  }
+
+  /** 每次轮询都从台账重读：多实例下审批可能由另一个进程写入。 */
+  private async readApproval(approvalId: string): Promise<ApprovalRequest | undefined> {
+    await this.store.refresh().catch(() => undefined)
+    return this.store.state.approvals.find((item) => item.id === approvalId)
+  }
+
+  /** 把仍为 pending 的审批落成 expired；返回落库后的真实状态（避免覆盖并发决策）。 */
+  private async expireApproval(approval: ApprovalRequest): Promise<ApprovalStatus> {
+    const now = new Date(this.clock()).toISOString()
+    const status = await this.store.mutate((state) => {
+      const index = state.approvals.findIndex((item) => item.id === approval.id)
+      const current = index === -1 ? undefined : state.approvals[index]
+      if (current === undefined) return 'expired' as ApprovalStatus
+      if (current.status !== 'pending') return current.status
+      state.approvals[index] = {
+        ...current,
+        status: 'expired',
+        decidedAt: now,
+        decidedBy: 'system',
+        decisionReason: '审批超时，按 fail-closed 拒绝',
+      }
+      return 'expired' as ApprovalStatus
+    })
+    if (status === 'expired') {
+      await this.auditEvent({
+        actor: systemActor(),
+        source: 'system',
+        action: 'approval.timeout',
+        targetType: 'approval',
+        targetId: approval.id,
+        sessionId: approval.sessionId,
+        result: 'denied',
+        evidence: approval.evidence,
+        summary: `审批超时未处理，fail-closed 拒绝 ${approval.tool}`,
+        detail: { callId: approval.callId, policy: this.store.state.policies.approval.timeoutSeconds, whileWaiting: true },
+      })
+    }
+    return status
+  }
+
+  /** 调用取消时撤回 pending 审批，避免队列里留下永远不会执行的待办。 */
+  private async releaseApproval(approval: ApprovalRequest, reason: string): Promise<void> {
+    const now = new Date(this.clock()).toISOString()
+    await this.store.mutate((state) => {
+      const index = state.approvals.findIndex((item) => item.id === approval.id)
+      const current = index === -1 ? undefined : state.approvals[index]
+      if (current === undefined || current.status !== 'pending') return
+      state.approvals[index] = {
+        ...current,
+        status: 'denied',
+        decidedAt: now,
+        decidedBy: 'system',
+        decisionReason: reason,
+      }
+    })
+    await this.auditEvent({
+      actor: systemActor(),
+      source: 'pep',
+      action: 'approval.cancelled',
+      targetType: 'approval',
+      targetId: approval.id,
+      sessionId: approval.sessionId,
+      result: 'denied',
+      evidence: approval.evidence,
+      summary: `审批 ${approval.id} 撤回：${reason}`,
+      detail: { callId: approval.callId, tool: approval.tool },
+    })
+  }
+
+  /** 挂起结束时的受理留痕：恢复执行记 allowed，拒绝/超时/撤回记 denied。 */
+  private async auditApprovalWait(approval: ApprovalRequest, result: 'allowed' | 'denied', summary: string): Promise<void> {
+    await this.auditEvent({
+      actor: systemActor(),
+      source: 'pep',
+      action: 'tool.authorize',
+      targetType: 'tool',
+      targetId: approval.tool,
+      sessionId: approval.sessionId,
+      result,
+      evidence: approval.evidence,
+      summary,
+      detail: { callId: approval.callId, approvalId: approval.id, paramsDigest: approval.paramsDigest, suspended: false },
+    })
+  }
+
+  /**
+   * 工具执行结果入账（G3）：写审计，并把命中的一次性审批标记为已兑换。
+   */
+  async recordToolResult(input: {
+    sessionId: string
+    callId: string
+    tool: string
+    paramsSummary: string
+    ok: boolean
+    summary: string
+    errorCode?: string
+    durationMs?: number
+  }): Promise<void> {
+    await this.store.refresh().catch(() => undefined)
+    let evidence: Evidence = 'strong'
+    try {
+      const document = await this.options.sessions.readDocument(asSessionId(input.sessionId))
+      evidence = document.executionMode === 'local' ? 'weak' : 'strong'
+    } catch {
+      evidence = 'weak'
+    }
+    const paramsDigest = sha256(input.paramsSummary).slice(0, 16)
+    if (input.ok) {
+      await this.store.mutate((state) => {
+        const index = state.approvals.findIndex(
+          (item) =>
+            item.sessionId === input.sessionId &&
+            item.tool === input.tool &&
+            item.paramsDigest === paramsDigest &&
+            item.status === 'approved' &&
+            (item.redeemedAt ?? null) === null,
+        )
+        const current = index === -1 ? undefined : state.approvals[index]
+        if (current !== undefined) {
+          state.approvals[index] = { ...current, redeemedAt: new Date(this.clock()).toISOString() }
+        }
+      })
+    }
+    await this.auditEvent({
+      actor: systemActor(),
+      source: 'pep',
+      action: 'tool.result',
+      targetType: 'tool',
+      targetId: input.tool,
+      sessionId: input.sessionId,
+      result: input.ok ? 'allowed' : 'denied',
+      evidence,
+      summary: input.ok
+        ? `工具 ${input.tool} 执行成功`
+        : `工具 ${input.tool} 执行失败${input.errorCode === undefined ? '' : `（${input.errorCode}）`}`,
+      detail: {
+        callId: input.callId,
+        ok: input.ok,
+        errorCode: input.errorCode ?? null,
+        durationMs: input.durationMs ?? null,
+        paramsDigest,
+        summary: truncate(maskLocalPaths(input.summary), 300),
+      },
+    })
   }
 
   async reportApproval(
@@ -4280,6 +7720,179 @@ function assertRegex(pattern: string): void {
 function lastEgressTarget(events: readonly { targetId: string | null }[]): string | null {
   for (const event of events) if (event.targetId !== null) return event.targetId
   return null
+}
+
+/** 可被取消信号提前唤醒的等待：abort 后立即返回，由调用方决定取消语义。 */
+function waitForPoll(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal?.addEventListener('abort', done, { once: true })
+  })
+}
+
+const SKILL_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+
+/** 专家技术名：小写字母/数字/连字符，2–32 字符。 */
+const EXPERT_NAME = /^[a-z0-9][a-z0-9-]{1,31}$/
+
+function normalizeExpertName(raw: string): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 32)
+  if (slug.length >= 2) return slug
+  return `expert-${randomToken().slice(3, 9).toLowerCase()}`
+}
+
+function deriveExpertName(displayName: string): string {
+  return normalizeExpertName(displayName)
+}
+
+function normalizeExpertVersion(raw: string): string {
+  const value = raw.trim()
+  if (!SKILL_VERSION.test(value)) {
+    throw new PobuddyError('BAD_REQUEST', 'version 必须是 x.y.z 形式（可带预发布后缀）')
+  }
+  return value
+}
+
+/** 下一个发布版本：优先在当前发布版本的最后一段 +1。 */
+function nextExpertVersion(profile: AgentProfile): string {
+  // 首次发布直接从 1.0.0 起算；之后每次在已发布版本上递增 patch。
+  const base = profile.publishedVersion ?? profile.versions.at(-1)?.version
+  if (base === undefined) return '1.0.0'
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(base)
+  if (match === null) return '1.0.0'
+  return `${Number(match[1] ?? 0)}.${Number(match[2] ?? 0)}.${Number(match[3] ?? 0) + 1}`
+}
+
+function normalizeExpertVisibility(patch?: Partial<ExpertVisibility>): ExpertVisibility {
+  const memberIds = [...new Set((patch?.memberIds ?? []).map(String).map((id) => id.trim()).filter((id) => id.length > 0))]
+  const teamIds = [...new Set((patch?.teamIds ?? []).map(String).map((id) => id.trim()).filter((id) => id.length > 0))]
+  return { allMembers: patch?.allMembers === true, memberIds, teamIds }
+}
+
+function normalizeSortOrder(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return 100
+  return Math.max(0, Math.min(10_000, Math.trunc(value)))
+}
+
+function normalizeTags(tags: readonly string[] | undefined): readonly string[] {
+  const out: string[] = []
+  for (const tag of tags ?? []) {
+    const text = clampText(String(tag), 20, '')
+    if (text.length === 0 || out.includes(text)) continue
+    out.push(text)
+    if (out.length >= 8) break
+  }
+  return out
+}
+
+function normalizeList(value: unknown, max: number, maxLength: number): readonly string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  for (const item of value) {
+    const text = clampText(item === null || item === undefined ? '' : String(item), maxLength, '')
+    if (text.length === 0 || out.includes(text)) continue
+    out.push(text)
+    if (out.length >= max) break
+  }
+  return out
+}
+
+function clampText(value: string, max: number, fallback: string): string {
+  const text = value.trim()
+  if (text.length === 0) return fallback
+  return text.length <= max ? text : text.slice(0, max)
+}
+
+function stringOf(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+/** 从模型输出中提取第一个 JSON 对象（容忍代码块与前后解释文字）。 */
+function extractJsonObject(text: string): Record<string, unknown> | undefined {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text)
+  const candidate = (fenced?.[1] ?? text).trim()
+  const start = candidate.indexOf('{')
+  const end = candidate.lastIndexOf('}')
+  if (start < 0 || end <= start) return undefined
+  try {
+    const parsed = JSON.parse(candidate.slice(start, end + 1)) as unknown
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function encodeExpertCursor(offset: number): string {
+  return Buffer.from(String(offset), 'utf8').toString('base64url')
+}
+
+function decodeExpertCursor(cursor: string | undefined): number {
+  if (cursor === undefined || cursor.trim().length === 0) return 0
+  let text: string
+  try {
+    text = Buffer.from(cursor, 'base64url').toString('utf8')
+  } catch {
+    throw new PobuddyError('BAD_REQUEST', 'cursor is invalid')
+  }
+  const value = Number(text)
+  if (!Number.isFinite(value) || value < 0) throw new PobuddyError('BAD_REQUEST', 'cursor is invalid')
+  return Math.trunc(value)
+}
+
+function normalizeSkillVersion(raw: string): string {
+  const value = raw.trim()
+  if (!SKILL_VERSION.test(value)) {
+    throw new PobuddyError('BAD_REQUEST', 'version 必须是 x.y.z 形式（可带预发布后缀）')
+  }
+  return value
+}
+
+function normalizeResourceVisibility(patch?: Partial<ResourceVisibility>): ResourceVisibility {
+  const memberIds = [...new Set((patch?.memberIds ?? []).map(String).map((id) => id.trim()).filter((id) => id.length > 0))]
+  const teamIds = [...new Set((patch?.teamIds ?? []).map(String).map((id) => id.trim()).filter((id) => id.length > 0))]
+  return { allMembers: patch?.allMembers === true, memberIds, teamIds }
+}
+
+/** 技能包校验错误 → 统一错误码；脚本类拒绝保留专用码，便于端侧提示。 */
+function parseSkillInput(
+  input: {
+    readonly markdown?: string
+    readonly files?: Readonly<Record<string, string>>
+    readonly displayName?: string
+    readonly category?: string
+    readonly tags?: readonly string[]
+  },
+  allowScripts: boolean,
+): ParsedSkillPackage {
+  const options = {
+    allowScripts,
+    ...(input.displayName === undefined ? {} : { displayName: input.displayName }),
+    ...(input.category === undefined ? {} : { category: input.category }),
+    ...(input.tags === undefined ? {} : { tags: input.tags }),
+  }
+  try {
+    if (input.files !== undefined) return parseSkillPackage({ files: input.files }, options)
+    return parseSkillPackage({ markdown: input.markdown ?? '' }, options)
+  } catch (error) {
+    if (error instanceof SkillPackageError) {
+      const code = error.code === 'SKILL_SCRIPTS_DISABLED' ? 'SKILL_SCRIPTS_DISABLED' : 'BAD_REQUEST'
+      throw new PobuddyError(code, error.message, { detail: { code: error.code } })
+    }
+    throw error
+  }
 }
 
 export { can }

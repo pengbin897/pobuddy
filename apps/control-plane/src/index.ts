@@ -3,9 +3,11 @@ export * from './live.ts'
 export * from './http.ts'
 export * from './attach.ts'
 export * from './client-http.ts'
+export * from './platform-tools.ts'
 export * from './server.ts'
 
 import { mysqlConfigFromEnv, type MysqlConfigInput } from '@pobuddy/mysql'
+import { createEchoTool } from './platform-tools.ts'
 import { startPlatform, type AdminConsoleOptions, type ClientAppConfig, type Platform } from './server.ts'
 
 export type SessionStoreMode = 'memory' | 'file' | 'mysql'
@@ -22,6 +24,10 @@ export interface ControlPlaneEnvConfig {
   readonly mysql?: MysqlConfigInput
   readonly admin: AdminConsoleOptions
   readonly app: ClientAppConfig
+  /** 技能包选项（POBUDDY_SKILL_ALLOW_SCRIPTS）；默认拒绝包内脚本。 */
+  readonly skills?: { readonly allowScripts?: boolean }
+  /** 启用的内置工具名（POBUDDY_TOOLS，逗号分隔）；默认空。 */
+  readonly toolNames: readonly string[]
 }
 
 function envFlag(value: string | undefined): boolean | undefined {
@@ -40,8 +46,16 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ControlPlan
   const adminEnabled = envFlag(env['POBUDDY_ADMIN_ENABLED'])
   const adminDevTokens = envFlag(env['POBUDDY_ADMIN_DEV_TOKENS'])
   const appEnabled = envFlag(env['POBUDDY_APP_UI_ENABLED'])
+  const allowSkillScripts = envFlag(env['POBUDDY_SKILL_ALLOW_SCRIPTS'])
   const mode = sessionStoreMode(env['POBUDDY_SESSION_STORE'])
   const mysql = mysqlConfigFromEnv(env)
+  const toolNames = (env['POBUDDY_TOOLS'] ?? '')
+    .split(',')
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0)
+  for (const name of toolNames) {
+    if (name !== 'echo') throw new Error(`POBUDDY_TOOLS contains unknown tool "${name}" (supported: echo)`)
+  }
   return {
     port: Number(env['PORT'] ?? 8787),
     host: env['POBUDDY_HOST'] ?? '0.0.0.0',
@@ -69,12 +83,15 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ControlPlan
       ...(env['POBUDDY_APP_WORKSPACE'] === undefined ? {} : { workspace: env['POBUDDY_APP_WORKSPACE'] }),
       ...(env['POBUDDY_APP_VERSION'] === undefined ? {} : { version: env['POBUDDY_APP_VERSION'] }),
     },
+    ...(allowSkillScripts === undefined ? {} : { skills: { allowScripts: allowSkillScripts } }),
+    toolNames,
   }
 }
 
 /** 独立进程启动（`pnpm dev:control`）。 */
 export async function main(env: NodeJS.ProcessEnv = process.env): Promise<Platform> {
   const config = configFromEnv(env)
+  const tools = config.toolNames.map((name) => (name === 'echo' ? createEchoTool() : undefined)).filter((tool) => tool !== undefined)
   const platform = await startPlatform({
     port: config.port,
     host: config.host,
@@ -84,8 +101,10 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<Platfo
     ...(config.dataDir === undefined ? {} : { dataDir: config.dataDir }),
     ...(config.sessionStore === undefined ? {} : { sessionStore: config.sessionStore }),
     ...(config.mysql === undefined ? {} : { mysql: config.mysql }),
+    ...(tools.length === 0 ? {} : { tools }),
     admin: config.admin,
     clientApp: config.app,
+    ...(config.skills === undefined ? {} : { skills: config.skills }),
     logger: (line) => process.stderr.write(`${line}\n`),
   })
   const wildcard = config.host === '0.0.0.0' || config.host === '::' || config.host === '[::]'

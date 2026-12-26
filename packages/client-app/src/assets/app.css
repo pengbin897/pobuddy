@@ -2821,3 +2821,75 @@ select {
     width: 160px;
   }
 }
+
+/* ── 专家：创建向导 ──────────────────────────────────────────────────── */
+
+.expert-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(640px, 100%);
+  max-height: min(720px, 100%);
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: #fff;
+  box-shadow: 0 24px 60px -20px rgba(15, 23, 42, 0.5);
+}
+
+.expert-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 20px 12px;
+  border-bottom: 1px solid var(--slate-100);
+}
+
+.expert-modal-head h2 {
+  margin: 0 0 4px;
+  font-size: var(--text-lg);
+  font-weight: 600;
+  color: var(--slate-800);
+}
+
+.expert-modal-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.expert-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px;
+  overflow-y: auto;
+}
+
+.expert-textarea {
+  height: auto;
+  min-height: 84px;
+  padding: 10px 12px;
+  line-height: 1.6;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.expert-modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--slate-100);
+  background: var(--slate-50);
+}
+
+.expert-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 14px;
+}
+
+.expert-more:empty {
+  display: none;
+}

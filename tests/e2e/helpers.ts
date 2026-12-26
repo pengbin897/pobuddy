@@ -6,7 +6,7 @@ import {
   type GatewayModelRoute,
   type RunningGateway,
 } from '@pobuddy/model-gateway'
-import { startPlatform, type Platform } from '@pobuddy/control-plane'
+import { startPlatform, type Platform, type PlatformTool } from '@pobuddy/control-plane'
 import { ScriptedUpstream } from '@pobuddy/test-support'
 import type { AttachClientFrame, AttachServerFrame } from '@pobuddy/protocol'
 
@@ -75,6 +75,8 @@ export async function startTestPlatform(options: {
   leaseTtlMs?: number
   admin?: { enabled?: boolean; token?: string; devTokens?: boolean; dshVersion?: string; secretKey?: string }
   clientApp?: { enabled?: boolean; envLabel?: string; workspace?: string; version?: string }
+  tools?: readonly PlatformTool[]
+  mcp?: { allowedCommands?: readonly string[]; defaultToolCallTimeoutMs?: number }
 }): Promise<TestPlatform> {
   const script = new ScriptedUpstream({
     turns: options.turns,
@@ -94,6 +96,8 @@ export async function startTestPlatform(options: {
     ...(options.leaseTtlMs === undefined ? {} : { leaseTtlMs: options.leaseTtlMs }),
     ...(options.admin === undefined ? {} : { admin: options.admin }),
     ...(options.clientApp === undefined ? {} : { clientApp: options.clientApp }),
+    ...(options.tools === undefined ? {} : { tools: options.tools }),
+    ...(options.mcp === undefined ? {} : { mcp: options.mcp }),
   })
   if (options.admin?.enabled !== false) {
     const token = options.admin?.token ?? 'dev-owner-token'

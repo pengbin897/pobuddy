@@ -198,9 +198,9 @@ export function streamFromSnapshot(snapshot) {
   }
 }
 
-/** 工具卡片状态：没有结果时如实标注“本版本不执行工具”，不伪造成功。 */
+/** 工具卡片状态：没有结果时表示仍在执行或等待审批，不伪造成功。 */
 export function toolStatus(result) {
-  if (result === null) return { tone: 'pending', label: '已请求 · 本版本未执行工具' }
+  if (result === null) return { tone: 'pending', label: '已请求 · 等待执行结果' }
   if (result.data?.ok === true) return { tone: 'ok', label: '成功' }
   return { tone: 'failed', label: `失败${typeof result.data?.errorCode === 'string' ? `（${result.data.errorCode}）` : ''}` }
 }

@@ -189,6 +189,26 @@ export function statusFor(code: string): number {
   if (code === 'ADMIN_FORBIDDEN' || code === 'ADMIN_POLICY_DENIED' || code === 'MODEL_NOT_VISIBLE') return 403
   if (code === 'ADMIN_NOT_FOUND' || code === 'MODEL_NOT_FOUND') return 404
   if (code === 'ADMIN_CONFLICT') return 409
+  if (code === 'RESOURCE_NOT_FOUND' || code === 'SKILL_NOT_FOUND' || code === 'EXPERT_NOT_FOUND') return 404
+  if (
+    code === 'RESOURCE_NOT_AUTHORIZED' ||
+    code === 'SKILL_NOT_AUTHORIZED' ||
+    code === 'SKILL_NOT_MOUNTED' ||
+    code === 'EXPERT_NOT_AUTHORIZED'
+  ) {
+    return 403
+  }
+  if (
+    code === 'RESOURCE_OFFLINE' ||
+    code === 'SKILL_DISABLED' ||
+    code === 'SKILL_INTEGRITY_FAILED' ||
+    code === 'EXPERT_OFFLINE' ||
+    code === 'EXPERT_NOT_READY'
+  ) {
+    return 409
+  }
+  if (code === 'EXPERT_GENERATE_FAILED') return 502
+  if (code === 'SKILL_SCRIPTS_DISABLED' || code === 'SKILL_EXECUTION_DISABLED') return 403
   if (code === 'ADMIN_READ_ONLY' || code === 'KERNEL_UNAVAILABLE' || code === 'GATEWAY_CONFIG_STALE') return 503
   if (code === 'MODEL_DISABLED' || code === 'PROVIDER_UNAUTHORIZED') return 409
   if (code === 'QUOTA_EXCEEDED') return 429

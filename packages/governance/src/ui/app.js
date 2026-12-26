@@ -9,6 +9,8 @@
     { id: 'org', label: '组织与设备', short: 'OR', group: '平台', title: '组织、成员与设备', sub: '角色与启停用、OIDC 登录策略、设备准入与吊销' },
     { id: 'workers', label: '执行端与 Worker', short: 'WK', group: '执行面', title: '执行端与 Worker 池', sub: '注册表、池容量与排队、drain 与契约闸门' },
     { id: 'capabilities', label: '能力与路由', short: 'RT', group: '执行面', title: '能力注册表与路由', sub: 'trustLevel × 放置标签，未注册能力 fail-closed' },
+    { id: 'connectors', label: '连接器 / MCP', short: 'MC', group: '执行面', title: '连接器 / MCP', sub: 'MCP 命名空间、凭证只写不读、连接生命周期与成员授权' },
+    { id: 'experts', label: '专家 / Agent', short: 'EX', group: '执行面', title: '专家 / 自定义 Agent', sub: '发布不可变版本快照，会话锁定版本；授权、使用量与下架' },
     { id: 'policies', label: '策略与 PEP', short: 'PL', group: '治理', title: '策略与 PEP', sub: 'DLP、工具审批、路由、出网、个人模式与版本回滚' },
     { id: 'gateway', label: '模型网关与配额', short: 'GW', group: '治理', title: '模型网关与配额', sub: '模型配置（含 Provider 接入）、配额、用量对账与留档分 Tab 呈现' },
     { id: 'sessions', label: '会话监管', short: 'SS', group: '治理', title: '会话监管', sub: 'managed 强审计与 local 弱投影，租约、强制停止、归档' },
@@ -549,6 +551,8 @@
     if (route === 'org') return { members: await api('/members'), devices: await api('/devices') }
     if (route === 'workers') return api('/workers')
     if (route === 'capabilities') return api('/capabilities')
+    if (route === 'connectors') return api('/connectors')
+    if (route === 'experts') return api('/experts')
     if (route === 'policies') return api('/policies')
     if (route === 'gateway') {
       var gateway = await api('/gateway')
@@ -562,7 +566,11 @@
       var exportsList = await api('/audit/exports')
       return { audit: audit, compliance: compliance, exports: exportsList.exports, filters: state.auditFilters }
     }
-    if (route === 'resources') return api('/resources')
+    if (route === 'resources') {
+      var resourceData = await api('/resources')
+      var skillCatalog = await api('/skills')
+      return Object.assign({}, resourceData, { skillCatalog: skillCatalog })
+    }
     if (route === 'approvals') return { approvals: await api('/approvals'), artifacts: await api('/artifacts') }
     if (route === 'system') return api('/system')
     if (route === 'boundary') return api('/boundary')
@@ -584,6 +592,8 @@
     if (route === 'org') return viewOrg(data)
     if (route === 'workers') return viewWorkers(data)
     if (route === 'capabilities') return viewCapabilities(data)
+    if (route === 'connectors') return viewConnectors(data)
+    if (route === 'experts') return viewExperts(data)
     if (route === 'policies') return viewPolicies(data)
     if (route === 'gateway') return viewGateway(data)
     if (route === 'sessions') return viewSessions(data)
@@ -942,6 +952,204 @@
       card('模拟结果', '策略版本与逐条检查', simHtml) +
       '</div>' +
       '<div class="banner weak" style="margin-top:14px">高合规：device 能力不允许桌面/SSH/local 承接；code 强制容器 + egress 白名单；trusted 在控制面进程内执行并保留强审计。</div>'
+    )
+  }
+
+  // ── 连接器 / MCP ────────────────────────────────────────────────────────
+
+  function connectorStatusBadge(connected, status) {
+    if (connected) return badge('已连接', 'ok')
+    if (status === 'error') return badge('连接错误', 'danger')
+    return badge('未连接', 'neutral')
+  }
+
+  function connectorScope(connector) {
+    var visibility = connector.visibility || {}
+    if (visibility.allMembers) return badge('全员', 'info')
+    var names = (visibility.memberIds || []).map(function (id) { return connectorMemberName(id) })
+    var teams = (visibility.teamIds || []).length
+    var parts = []
+    if (names.length) parts.push(names.slice(0, 3).join('、') + (names.length > 3 ? ' 等 ' + names.length + ' 人' : ''))
+    if (teams) parts.push(teams + ' 个团队')
+    return parts.length ? '<span class="small">' + esc(parts.join(' · ')) + '</span>' : badge('未授权', 'warn')
+  }
+
+  function viewConnectors(d) {
+    var connectors = d.connectors || []
+    var connectedCount = 0
+    var toolCount = 0
+    var disabledCount = 0
+    connectors.forEach(function (connector) {
+      if (connector.connected) connectedCount += 1
+      if (!connector.enabled) disabledCount += 1
+      toolCount += connector.toolCount || 0
+    })
+    var canWrite = connectorWritable()
+    var createButton = '<button class="btn primary" data-action="connector-create">登记连接器</button>'
+    var rows = connectors.map(function (connector) {
+      var toggle = connector.connected
+        ? '<button class="btn sm" data-action="connector-disconnect" data-id="' + esc(connector.id) + '" data-name="' + esc(connector.name) + '">断开</button>'
+        : '<button class="btn sm" data-action="connector-connect" data-id="' + esc(connector.id) + '" data-name="' + esc(connector.name) + '">连接</button>'
+      var secretButton = canWrite
+        ? '<button class="btn sm" data-action="connector-secret" data-id="' + esc(connector.id) + '">凭证</button>'
+        : ''
+      var probeTone = String(connector.lastProbeResult || '').indexOf('ok') === 0
+      return {
+        cells: [
+          '<div class="cell-main">' + esc(connector.name) + (connector.enabled ? '' : ' ' + badge('停用', 'danger')) + '</div>' +
+            '<div class="cell-sub mono">' + esc(connector.serverName) + ' · ' + esc(connector.id) + '</div>',
+          (connector.transport === 'stdio' ? badge('stdio', 'neutral') : badge('HTTP', 'info')) +
+            '<div class="cell-sub mono">' + esc(mid(connector.transport === 'stdio' ? connector.command || '—' : connector.url || '—', 30)) + '</div>',
+          connectorStatusBadge(connector.connected, connector.status),
+          '<span class="num">' + n(connector.toolCount) + '</span><div class="cell-sub muted">共 ' + n((connector.tools || []).length) + '</div>',
+          connectorScope(connector),
+          connector.credentialHint
+            ? '<span class="mono small">' + esc(connector.credentialHint) + '</span><div class="cell-sub muted">' + (connector.credentialUpdatedAt ? ago(connector.credentialUpdatedAt) : '') + '</div>'
+            : badge('未配置', 'warn'),
+          connector.lastProbeAt
+            ? (probeTone ? badge('通过', 'ok') : badge('失败', 'danger')) + '<div class="cell-sub muted">' + ago(connector.lastProbeAt) + '</div>'
+            : '<span class="muted">—</span>',
+          '<div class="btn-group">' +
+            '<button class="btn sm" data-action="connector-probe" data-id="' + esc(connector.id) + '">测试</button>' +
+            toggle +
+            secretButton +
+            '<button class="btn sm" data-action="connector-detail" data-id="' + esc(connector.id) + '">详情</button>' +
+            '</div>'
+        ]
+      }
+    })
+    return (
+      pageHead(
+        '连接器 / MCP',
+        '外部工具经 MCP 接入：命名空间映射、凭证只写不读、连接生命周期与成员授权都由服务端执法。',
+        (canWrite ? createButton : '') + '<button class="btn" data-action="refresh">刷新</button>'
+      ) +
+      '<div class="grid grid-4" style="margin-bottom:14px">' +
+      stat('连接器', n(connectors.length), 'stdio 与 streamable-http') +
+      stat('已连接', n(connectedCount), '断开后调用返回结构化失败') +
+      stat('可用工具', n(toolCount), '模型可见名 mcp__&lt;server&gt;__&lt;tool&gt;') +
+      stat('已停用', n(disabledCount), '停用即 fail-closed') +
+      '</div>' +
+      cardPlain('连接器清单', '状态、工具数、授权范围与最近探测；凭证明文不出服务端', table(['连接器', '传输', '状态', '工具', '授权', '凭证', '最近探测', ''], rows, {
+        emptyTitle: '暂无连接器',
+        emptyText: '登记 MCP server 后先录入凭证、测试连接，再连接以登记工具能力。',
+        emptyAction: canWrite ? '<div style="margin-top:12px"><button class="btn primary sm" data-action="connector-create">登记连接器</button></div>' : ''
+      })) +
+      '<div style="height:14px"></div>' +
+      card(
+        '安全边界',
+        '凭证明文只存在于 SecretStore；管理台、端侧与审计只出现末 4 位提示。',
+        '<div class="small muted" style="line-height:1.8">stdio 命令必须命中部署白名单 <span class="mono">POBUDDY_MCP_ALLOWED_COMMANDS</span>（逗号分隔，缺省只允许 <span class="mono">node</span>），<span class="mono">cwd</span> 必须是绝对路径；streamable-http 只接受 <span class="mono">https://</span> 或本机回环地址。停用、吊销或删除连接器会先断开底层连接，再把对应工具能力置为禁用。</div>'
+      ) +
+      '<div class="banner weak" style="margin-top:14px">工具级令牌按调用签发、60 秒内一次性消费；审计只记录 tokenId，不记录令牌本身。成员在端侧断开只影响本人，下一次工具受理即按 CONNECTOR_NOT_AUTHORIZED 拒绝。</div>'
+    )
+  }
+
+  // ── 专家 / 自定义 Agent ─────────────────────────────────────────────────
+
+  function expertStatusBadge(status) {
+    if (status === 'published') return badge('已发布', 'ok')
+    if (status === 'draft') return badge('草稿', 'warn')
+    return badge('已下架', 'neutral')
+  }
+
+  function expertScope(expert, members) {
+    var visibility = expert.visibility || {}
+    if (visibility.allMembers) return badge('全员', 'info')
+    var names = (visibility.memberIds || []).map(function (id) {
+      var found = findById(members, id)
+      return found ? found.name : id
+    })
+    var teams = (visibility.teamIds || []).length
+    var parts = []
+    if (names.length) parts.push(names.slice(0, 3).join('、') + (names.length > 3 ? ' 等 ' + names.length + ' 人' : ''))
+    if (teams) parts.push(teams + ' 个团队')
+    return parts.length ? '<span class="small">' + esc(parts.join(' · ')) + '</span>' : badge('未授权', 'warn')
+  }
+
+  function expertWritable() {
+    var permissions = (state.me && state.me.permissions) || []
+    return permissions.indexOf('experts:write') !== -1
+  }
+
+  function expertPublishable() {
+    var permissions = (state.me && state.me.permissions) || []
+    return permissions.indexOf('experts:publish') !== -1
+  }
+
+  function viewExperts(d) {
+    var experts = d.experts || []
+    var members = d.members || []
+    var stats = d.stats || {}
+    var canWrite = expertWritable()
+    var canPublish = expertPublishable()
+    var createButton = canWrite
+      ? '<button class="btn primary" data-action="expert-create">创建专家</button>'
+      : ''
+    var rows = experts.map(function (expert) {
+      var config = expert.config || {}
+      var versions = expert.versions || []
+      var actions =
+        '<div class="btn-group">' +
+        '<button class="btn sm" data-action="expert-detail" data-id="' + esc(expert.id) + '">详情</button>' +
+        (canPublish && expert.status !== 'offline'
+          ? '<button class="btn sm" data-action="expert-publish" data-id="' + esc(expert.id) + '">发布</button>'
+          : '') +
+        (canWrite && expert.status === 'draft'
+          ? '<button class="btn sm" data-action="expert-edit" data-id="' + esc(expert.id) + '">编辑</button>'
+          : '') +
+        (canPublish && expert.status === 'published'
+          ? '<button class="btn sm danger" data-action="expert-offline" data-id="' + esc(expert.id) + '" data-name="' + esc(expert.displayName) + '">下架</button>'
+          : '') +
+        (canWrite
+          ? '<button class="btn sm" data-action="expert-visibility" data-id="' + esc(expert.id) + '">授权</button>' +
+            '<button class="btn sm" data-action="expert-order" data-id="' + esc(expert.id) + '">排序</button>'
+          : '') +
+        (canWrite && expert.status === 'draft' && versions.length === 0
+          ? '<button class="btn sm danger" data-action="expert-delete" data-id="' + esc(expert.id) + '" data-name="' + esc(expert.displayName) + '">删除</button>'
+          : '') +
+        '</div>'
+      return {
+        cells: [
+          '<div class="cell-main">' + esc(expert.displayName) + (expert.featured ? ' ' + badge('推荐', 'info') : '') + '</div>' +
+            '<div class="cell-sub mono">' + esc(expert.name) + ' · ' + esc(expert.id) + '</div>',
+          esc(expert.category || '—') +
+            '<div class="cell-sub small">' + esc((expert.tags || []).join(' · ') || '无标签') + '</div>',
+          expertStatusBadge(expert.status) + '<div class="cell-sub small">' + esc(expert.ownerName || expert.ownerId) + '</div>',
+          '<span class="mono">v' + esc(expert.publishedVersion || expert.version) + '</span>' +
+            '<div class="cell-sub small">历史 ' + n(versions.length) + ' 个</div>',
+          esc(expert.modelDisplayName || config.modelId || '—') +
+            '<div class="cell-sub small">技能 ' + n((config.skills || []).length) + ' · 工具 ' + n((config.tools || []).length) + ' · 知识 ' + n((config.knowledge || []).length) + '</div>',
+          expertScope(expert, members),
+          '<span class="num">' + n(expert.sessionCount) + '</span><div class="cell-sub small">' + n(expert.uniqueMemberCount) + ' 人用过</div>',
+          actions
+        ]
+      }
+    })
+    return (
+      pageHead(
+        '专家 / 自定义 Agent',
+        '专家 = 系统提示 + 模型 + 工具/技能/知识绑定；发布生成不可变版本，会话创建时锁定版本。',
+        createButton + '<button class="btn" data-action="refresh">刷新</button>'
+      ) +
+      '<div class="grid grid-4" style="margin-bottom:14px">' +
+      stat('专家', n(stats.total || experts.length), '草稿 ' + n(stats.draft) + ' · 已下架 ' + n(stats.offline)) +
+      stat('已发布', n(stats.published), '仅已发布且授权的专家进入广场') +
+      stat('会话绑定', n(stats.sessions), '每次创建会话累加') +
+      stat('领域', n((d.categories || []).length), (d.categories || []).slice(0, 3).join(' · ') || '—') +
+      '</div>' +
+      cardPlain('专家清单', '版本快照、绑定资源、授权范围与使用量', table(['专家', '领域', '状态', '版本', '绑定', '授权', '使用', ''], rows, {
+        emptyTitle: '暂无专家',
+        emptyText: '创建专家后先保存草稿，再发布并授权；未发布或未授权的专家不会进入端侧广场。',
+        emptyAction: canWrite ? '<div style="margin-top:12px"><button class="btn primary sm" data-action="expert-create">创建专家</button></div>' : ''
+      })) +
+      '<div style="height:14px"></div>' +
+      card(
+        '生命周期与安全边界',
+        '发布即冻结；下架只影响新会话；端侧不返回他人系统提示与授权名单。',
+        '<div class="small muted" style="line-height:1.8">草稿可自由编辑，已发布专家修改配置必须发布新版本（原地覆盖会返回 <span class="mono">ADMIN_CONFLICT</span>）。会话 Document 记录 <span class="mono">expert.id + version</span>，升级与下架不改变已有会话。绑定技能必须是已发布且成员被授权的技能；绑定工具必须命中部署工具目录。删除只允许从未发布过的草稿。</div>'
+      ) +
+      '<div class="banner weak" style="margin-top:14px">使用统计按会话创建累加（<span class="mono">expert.bind</span> 审计）；越权使用、下架后创建等拒绝都会写 <span class="mono">expert.use</span> denied 审计。</div>'
     )
   }
 
@@ -1496,11 +1704,33 @@
     var resources = d.resources || []
     var mounts = d.mounts || []
     var policy = d.mountPolicy || {}
-    var rows = resources.map(function (resource) {
+    var catalog = d.skillCatalog || {}
+    var skills = catalog.skills || []
+    var skillStats = catalog.stats || {}
+    var otherResources = resources.filter(function (resource) { return resource.kind !== 'skill' })
+
+    var skillRows = skills.map(function (skill) {
+      var latest = skill.latestVersion || skill.version
+      var loads = skill.stats && skill.stats.loads ? skill.stats.loads : 0
+      return {
+        cells: [
+          '<div class="cell-main">' + esc(skill.displayName || skill.name) + '</div><div class="cell-sub mono">' + esc(skill.name) + ' · ' + esc(skill.id) + '</div>',
+          '<span class="mono">v' + esc(skill.version) + '</span>' + (latest !== skill.version ? '<div class="cell-sub">最新 v' + esc(latest) + '</div>' : ''),
+          skill.status === 'published' ? badge('已发布', 'ok') : skill.status === 'draft' ? badge('草稿', 'warn') : badge('已下线', 'neutral'),
+          (skill.verified === true ? badge('已验证', 'ok') : badge('待校验', 'warn')) + '<div class="cell-sub mono" title="' + esc(skill.checksum) + '">' + esc(String(skill.checksum || '').slice(0, 12)) + '</div>',
+          n(skill.authorizedMemberCount) + '<div class="cell-sub">' + n(skill.contentBytes) + ' B</div>',
+          n(skill.mountCount),
+          n(loads),
+          '<div class="btn-group"><button class="btn sm" data-action="skill-detail" data-id="' + esc(skill.id) + '">详情</button><button class="btn sm" data-action="verify-skill" data-id="' + esc(skill.id) + '">校验</button><button class="btn sm" data-action="publish-skill-version" data-id="' + esc(skill.id) + '">发版</button><button class="btn sm" data-action="rollback-skill" data-id="' + esc(skill.id) + '">回滚</button><button class="btn sm" data-action="edit-skill" data-id="' + esc(skill.id) + '">编辑</button></div>'
+        ]
+      }
+    })
+
+    var rows = otherResources.map(function (resource) {
       return {
         cells: [
           '<div class="cell-main">' + esc(resource.name) + '</div><div class="cell-sub mono">' + esc(resource.id) + '</div>',
-          resource.kind === 'skill' ? badge('技能包', 'info') : resource.kind === 'knowledge' ? badge('知识库', 'neutral') : badge('提示词', 'warn'),
+          resource.kind === 'knowledge' ? badge('知识库', 'neutral') : badge('提示词', 'warn'),
           '<span class="mono">v' + esc(resource.version) + '</span>',
           resource.status === 'published' ? badge('已发布', 'ok') : badge('已下线', 'neutral'),
           '<span class="mono small">' + esc(resource.checksum) + '</span>',
@@ -1522,16 +1752,21 @@
     })
 
     return (
-      pageHead('共享资源治理', '默认锁定版本；升级不静默热生效，受影响会话必须先确认。', '<button class="btn" data-action="report-mount">登记会话挂载</button><button class="btn primary" data-action="add-resource">登记资源</button>') +
+      pageHead('共享资源治理', '默认锁定版本；升级不静默热生效，受影响会话必须先确认。', '<button class="btn" data-action="report-mount">登记会话挂载</button><button class="btn" data-action="add-resource">登记知识库/提示词</button><button class="btn primary" data-action="add-skill">登记技能包</button>') +
       '<div class="grid grid-4" style="margin-bottom:14px">' +
-      stat('资源', n(resources.length), '技能包 / 知识库 / 提示词') +
-      stat('已发布', n(resources.filter(function (r) { return r.status === 'published' }).length), '下线资源不可挂载') +
+      stat('资源', n(skills.length + otherResources.length), '技能包 ' + n(skills.length) + ' / 其他 ' + n(otherResources.length)) +
+      stat('技能已验证', n(skillStats.verified || 0) + ' / ' + n(skills.length), '内容存储 ' + (catalog.contentStoreKind || '—')) +
       stat('挂载引用', n(mounts.length), '锁定 ' + n(mounts.filter(function (m) { return m.mode === 'locked' }).length)) +
-      stat('挂载策略', policy.lockVersionByDefault ? badge('默认锁定', 'ok') : badge('默认最新', 'warn'), policy.allowFollowLatest ? '允许 follow-latest' : '禁止 follow-latest') +
+      stat('技能加载', n(skillStats.loads || 0), '累计模型加载次数') +
       '</div>' +
-      cardPlain('资源注册表', '版本、校验和、发布状态', table(['资源', '类型', '版本', '状态', '校验和', '引用', ''], rows, {
-        emptyTitle: '暂无资源',
-        emptyText: '资源必须登记后才能被会话挂载。'
+      cardPlain('技能包台账', '正文按内容寻址存储；加载时重算校验和并验签，篡改不会静默通过。', table(['技能', '版本', '状态', '校验', '授权/内容', '挂载', '加载', ''], skillRows, {
+        emptyTitle: '暂无技能包',
+        emptyText: '登记 SKILL.md 后才能挂载到会话；脚本类技能默认拒绝发布。'
+      }), '<button class="btn sm" data-action="add-skill">登记技能包</button>') +
+      '<div style="height:14px"></div>' +
+      cardPlain('其他资源', '知识库与提示词沿用通用升级流程', table(['资源', '类型', '版本', '状态', '校验和', '引用', ''], rows, {
+        emptyTitle: '暂无其他资源',
+        emptyText: '知识库与提示词按通用资源登记。'
       }), '<button class="btn sm" data-action="add-resource">登记</button>') +
       '<div style="height:14px"></div>' +
       '<div class="grid grid-main">' +
@@ -2228,6 +2463,694 @@
     await api('/capabilities', { method: 'POST', body: values })
     toast('能力已更新')
     return renderRoute()
+  }
+
+  // 连接器 / MCP
+  function connectorList() {
+    var data = state.cache.connectors || {}
+    return data.connectors || []
+  }
+
+  function connectorById(id) {
+    return findById(connectorList(), id)
+  }
+
+  function connectorMemberName(id) {
+    var data = state.cache.connectors || {}
+    var member = findById(data.members || [], id)
+    return member ? member.name : id
+  }
+
+  function connectorWritable() {
+    var permissions = (state.me && state.me.permissions) || []
+    return permissions.indexOf('connectors:write') !== -1
+  }
+
+  function connectorFormFields(connector) {
+    var visibility = (connector && connector.visibility) || { allMembers: false, memberIds: [] }
+    var members = (state.cache.connectors || {}).members || []
+    return [
+      { name: 'name', label: '展示名', required: true, value: connector ? connector.name : '', placeholder: '例如：内部文档 MCP' },
+      {
+        name: 'serverName',
+        label: 'MCP 命名空间',
+        required: true,
+        disabled: connector !== null,
+        value: connector ? connector.serverName : '',
+        help: connector ? '创建后不可修改；模型可见名为 mcp__命名空间__工具名。' : '[A-Za-z0-9_-]，1–32 字符；模型可见名为 mcp__命名空间__工具名。'
+      },
+      {
+        name: 'transport',
+        label: '传输方式',
+        type: 'select',
+        options: [{ value: 'stdio', label: 'stdio（本机子进程）' }, { value: 'streamable-http', label: 'streamable-http（远程）' }],
+        value: connector ? connector.transport : 'stdio',
+        disabled: connector !== null,
+        help: connector ? '传输方式不可修改；端点变更会先断开当前连接。' : ''
+      },
+      { name: 'command', label: '启动命令', required: true, value: connector ? connector.command || '' : '', when: { field: 'transport', equals: 'stdio' }, help: '必须命中部署白名单（POBUDDY_MCP_ALLOWED_COMMANDS，缺省仅 node）。' },
+      { name: 'args', label: '启动参数（逗号分隔）', type: 'comma', value: connector ? (connector.args || []).join(',') : '', when: { field: 'transport', equals: 'stdio' } },
+      { name: 'cwd', label: '工作目录', value: connector ? connector.cwd || '' : '', when: { field: 'transport', equals: 'stdio' }, help: '可选；必须是绝对路径。' },
+      { name: 'url', label: '端点 URL', required: true, value: connector ? connector.url || '' : '', when: { field: 'transport', equals: 'streamable-http' }, help: '只接受 https:// 或本机 http://127.0.0.1|localhost。' },
+      {
+        name: 'headerNames',
+        label: '附加请求头名字（逗号分隔）',
+        type: 'comma',
+        value: connector ? (connector.headerNames || []).join(',') : '',
+        when: { field: 'transport', equals: 'streamable-http' },
+        help: '值在「凭证」里录入，只存 SecretStore，快照不落明文。'
+      },
+      { name: 'toolCallTimeoutMs', label: '单次调用预算（毫秒）', type: 'number', min: 1000, max: 120000, step: 500, value: connector ? connector.toolCallTimeoutMs : 30000, help: '1 000–120 000；超时返回 MCP_TIMEOUT 并取消底层请求。' },
+      { name: 'enabled', label: '启用（停用后工具一律 fail-closed）', type: 'checkbox', value: connector ? connector.enabled : true, span: true },
+      { name: 'allMembers', label: '全员可用（勾选后忽略下面的成员列表）', type: 'checkbox', value: visibility.allMembers, span: true },
+      {
+        name: 'memberIds',
+        label: '指定成员',
+        type: 'checks',
+        value: visibility.memberIds || [],
+        options: members.map(function (member) { return { value: member.id, label: member.name + ' · ' + member.role } })
+      }
+    ]
+  }
+
+  function connectorBody(connector, values) {
+    var body = {
+      name: String(values.name || '').trim(),
+      toolCallTimeoutMs: values.toolCallTimeoutMs,
+      enabled: values.enabled,
+      visibility: { allMembers: values.allMembers === true, memberIds: values.memberIds || [], teamIds: [] }
+    }
+    if (connector.transport === 'stdio') {
+      body.command = String(values.command || '').trim()
+      body.args = values.args || []
+      body.cwd = String(values.cwd || '').trim() || null
+      return body
+    }
+    body.url = String(values.url || '').trim()
+    body.headerNames = values.headerNames || []
+    return body
+  }
+
+  ACTIONS['connector-create'] = async function () {
+    var values = await openForm({
+      title: '登记连接器',
+      description: '创建后先录入凭证，「测试」只探测工具，「连接」才会登记工具能力。',
+      size: 'lg',
+      two: true,
+      fields: connectorFormFields(null)
+    })
+    if (!values) return
+    var createBody = {
+      name: String(values.name || '').trim(),
+      serverName: String(values.serverName || '').trim(),
+      transport: values.transport,
+      toolCallTimeoutMs: values.toolCallTimeoutMs,
+      visibility: { allMembers: values.allMembers === true, memberIds: values.memberIds || [], teamIds: [] }
+    }
+    if (values.transport === 'stdio') {
+      createBody.command = String(values.command || '').trim()
+      createBody.args = values.args || []
+      createBody.cwd = String(values.cwd || '').trim() || null
+    } else {
+      createBody.url = String(values.url || '').trim()
+      createBody.headerNames = values.headerNames || []
+    }
+    var created = await api('/connectors', { method: 'POST', body: createBody })
+    detailPanel('连接器已登记', '下一步：录入凭证 → 测试连接 → 连接；未授权状态不会向成员暴露。', kv([
+      ['连接器', esc(created.name) + ' <span class="mono small">' + esc(created.serverName) + '</span>'],
+      ['传输', esc(created.transport)],
+      ['状态', connectorStatusBadge(created.connected, created.status)],
+      ['授权', connectorScope(created)]
+    ]), 'lg')
+    return renderRoute()
+  }
+
+  ACTIONS['connector-edit'] = async function (element) {
+    var connector = connectorById(element.dataset.id)
+    if (!connector) return
+    var values = await openForm({
+      title: '编辑连接器 ' + connector.name,
+      description: '命名空间与传输方式不可改；端点、参数或启用状态变更会先断开旧连接。',
+      size: 'lg',
+      two: true,
+      fields: connectorFormFields(connector)
+    })
+    if (!values) return
+    await api('/connectors/' + encodeURIComponent(connector.id), { method: 'PATCH', body: connectorBody(connector, values) })
+    closeTopModal()
+    toast('连接器已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['connector-secret'] = async function (element) {
+    var connector = connectorById(element.dataset.id)
+    if (!connector) return
+    var headersHelp = (connector.headerNames || []).length
+      ? '按 JSON 录入请求头值，只保存已声明的名字：' + connector.headerNames.join('、') + '。'
+      : '可附加请求头值（JSON 对象）；未声明的请求头名字不会保存。'
+    var values = await openForm({
+      title: '凭证 · ' + connector.name,
+      description: '只写不读：保存后只显示末 4 位提示，明文不进入审计、日志或任何响应。',
+      size: 'lg',
+      fields: [
+        { name: 'token', label: '访问令牌 / 密钥', type: 'password', span: true, placeholder: connector.credentialHint ? '已配置 ' + connector.credentialHint + '，留空表示不变' : '尚未配置' },
+        { name: 'headers', label: '请求头值（JSON）', type: 'json', rows: 4, span: true, help: headersHelp }
+      ]
+    })
+    if (!values) return
+    var secretBody = {}
+    if (values.token) secretBody.token = values.token
+    if (values.headers) secretBody.headers = values.headers
+    if (Object.keys(secretBody).length === 0) return toast('没有可保存的凭证内容', 'err')
+    var result = await api('/connectors/' + encodeURIComponent(connector.id) + '/secret', { method: 'PUT', body: secretBody })
+    closeTopModal()
+    toast('凭证已保存 ' + (result.credentialHint || ''))
+    return renderRoute()
+  }
+
+  ACTIONS['connector-probe'] = async function (element) {
+    var connector = connectorById(element.dataset.id)
+    if (!connector) return
+    var result = await api('/connectors/' + encodeURIComponent(connector.id) + '/probe', { method: 'POST' })
+    var tools = (result.tools || [])
+      .map(function (tool) { return '<span class="chip mono">' + esc(tool.name) + '</span>' })
+      .join('')
+    detailPanel(
+      result.ok ? '测试连接通过' : '测试连接失败',
+      result.message || '探测不改变连接状态；确认无误后再点「连接」。',
+      kv([
+        ['工具数', n(result.toolCount)],
+        ['耗时', n(result.durationMs) + ' ms'],
+        ['server', result.serverInfo ? esc(result.serverInfo.name + ' v' + result.serverInfo.version) : '—']
+      ]) +
+        '<div class="small muted" style="margin:12px 0 6px">工具命名（mcp__' + esc(connector.serverName) + '__…）</div>' +
+        '<div class="chips">' + (tools || '<span class="muted">无</span>') + '</div>',
+      'lg'
+    )
+    return renderRoute()
+  }
+
+  ACTIONS['connector-connect'] = async function (element) {
+    var connector = connectorById(element.dataset.id)
+    if (!connector) return
+    var result = await api('/connectors/' + encodeURIComponent(connector.id) + '/connect', { method: 'POST' })
+    toast('已连接：' + n(result.toolCount) + ' 个工具登记为 trusted 能力')
+    return renderRoute()
+  }
+
+  ACTIONS['connector-disconnect'] = async function (element) {
+    var connector = connectorById(element.dataset.id)
+    if (!connector) return
+    var ok = await confirmDialog({
+      title: '断开连接器',
+      description: connector.name + ' · ' + connector.serverName,
+      message: '断开后工具仍在模型工具集内，但下一次调用立即返回 CONNECTOR_NOT_CONNECTED 并写审计。',
+      confirmLabel: '断开'
+    })
+    if (!ok) return
+    await api('/connectors/' + encodeURIComponent(connector.id) + '/disconnect', { method: 'POST' })
+    toast('连接器已断开')
+    return renderRoute()
+  }
+
+  ACTIONS['connector-visibility'] = async function (element) {
+    var connector = connectorById(element.dataset.id)
+    if (!connector) return
+    var visibility = connector.visibility || { allMembers: false, memberIds: [] }
+    var members = (state.cache.connectors || {}).members || []
+    var values = await openForm({
+      title: '授权范围 · ' + connector.name,
+      description: '未授权成员既看不到连接器，也无法调用其工具；成员在端侧主动断开后同样立即失效。',
+      size: 'lg',
+      fields: [
+        { name: 'allMembers', label: '全员可用（勾选后忽略下面的成员列表）', type: 'checkbox', value: visibility.allMembers, span: true },
+        {
+          name: 'memberIds',
+          label: '指定成员',
+          type: 'checks',
+          value: visibility.memberIds || [],
+          options: members.map(function (member) { return { value: member.id, label: member.name + ' · ' + member.role } })
+        }
+      ]
+    })
+    if (!values) return
+    if (!values.allMembers && values.memberIds.length === 0) {
+      var ok = await confirmDialog({
+        title: '取消所有授权',
+        message: '保存后该连接器对所有人不可见；已连接的工具调用会返回 CONNECTOR_NOT_AUTHORIZED。',
+        warning: '如只是暂停使用，建议改用「编辑 → 停用」。',
+        danger: true,
+        confirmLabel: '仍然保存'
+      })
+      if (!ok) return
+    }
+    await api('/connectors/' + encodeURIComponent(connector.id) + '/visibility', {
+      method: 'PUT',
+      body: { allMembers: values.allMembers, memberIds: values.memberIds, teamIds: visibility.teamIds || [] }
+    })
+    closeTopModal()
+    toast('授权范围已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['connector-revoke'] = async function (element) {
+    var connector = connectorById(element.dataset.id)
+    if (!connector) return
+    var ok = await confirmDialog({
+      title: '吊销连接器',
+      description: connector.name + ' · ' + connector.serverName,
+      message: '立即断开底层连接、清空凭证并停用连接器；对应工具能力全部下线。',
+      warning: '吊销不可恢复：需要重新录入凭证并重新启用后，再连接才会恢复工具。',
+      danger: true,
+      confirmLabel: '确认吊销'
+    })
+    if (!ok) return
+    await api('/connectors/' + encodeURIComponent(connector.id) + '/revoke', { method: 'POST' })
+    closeTopModal()
+    toast('连接器已吊销')
+    return renderRoute()
+  }
+
+  ACTIONS['connector-delete'] = async function (element) {
+    var connector = connectorById(element.dataset.id)
+    if (!connector) return
+    var ok = await confirmDialog({
+      title: '删除连接器',
+      description: connector.name + ' · ' + connector.serverName,
+      message: '先断开连接、撤销工具能力并清空凭证，再删除记录；审计事件保留。',
+      warning: '删除后模型可见的 mcp__' + connector.serverName + '__* 工具不再可用，相关会话下一次调用会失败。',
+      danger: true,
+      confirmLabel: '确认删除'
+    })
+    if (!ok) return
+    await api('/connectors/' + encodeURIComponent(connector.id), { method: 'DELETE' })
+    closeTopModal()
+    toast('连接器已删除')
+    return renderRoute()
+  }
+
+  ACTIONS['connector-detail'] = function (element) {
+    var connector = connectorById(element.dataset.id)
+    if (!connector) return
+    var canWrite = connectorWritable()
+    var tools = connector.tools || []
+    var rows = tools.map(function (tool) {
+      return {
+        cells: [
+          '<div class="cell-main mono small">' + esc(tool.name) + '</div>',
+          '<span class="mono small">' + esc(tool.rawName) + '</span>',
+          tool.enabled ? badge('启用', 'ok') : badge('停用', 'danger'),
+          esc(mid(tool.description || '—', 90))
+        ]
+      }
+    })
+    var actions = canWrite
+      ? '<div class="btn-group" style="margin-bottom:12px">' +
+        '<button class="btn sm" data-action="connector-edit" data-id="' + esc(connector.id) + '">编辑</button>' +
+        '<button class="btn sm" data-action="connector-visibility" data-id="' + esc(connector.id) + '">授权</button>' +
+        '<button class="btn sm danger" data-action="connector-revoke" data-id="' + esc(connector.id) + '" data-name="' + esc(connector.name) + '">吊销</button>' +
+        '<button class="btn sm danger" data-action="connector-delete" data-id="' + esc(connector.id) + '" data-name="' + esc(connector.name) + '">删除</button>' +
+        '</div>'
+      : ''
+    detailPanel(
+      connector.name,
+      connector.lastError ? '最近错误：' + connector.lastError : '只读详情；凭证明文不出服务端。',
+      actions +
+        kv([
+          ['命名空间', '<span class="mono">' + esc(connector.serverName) + '</span> · <span class="mono small">' + esc(connector.id) + '</span>'],
+          ['传输', esc(connector.transport)],
+          ['端点', '<span class="mono small">' + esc(connector.transport === 'stdio' ? [connector.command].concat(connector.args || []).join(' ') : connector.url || '—') + '</span>'],
+          ['工作目录', connector.cwd ? '<span class="mono small">' + esc(connector.cwd) + '</span>' : '—'],
+          ['请求头', (connector.headerNames || []).length ? '<span class="mono small">' + esc(connector.headerNames.join(', ')) + '</span>' : '—'],
+          ['状态', connectorStatusBadge(connector.connected, connector.status) + (connector.enabled ? '' : ' ' + badge('停用', 'danger'))],
+          ['调用预算', n(connector.toolCallTimeoutMs) + ' ms'],
+          ['凭证', connector.credentialHint ? '<span class="mono small">' + esc(connector.credentialHint) + '</span> · ' + ago(connector.credentialUpdatedAt) : badge('未配置', 'warn')],
+          ['授权', connectorScope(connector) + '<span class="muted small"> · ' + n(connector.authorizedMemberCount) + ' 名成员</span>'],
+          ['最近探测', connector.lastProbeAt ? esc(fmt(connector.lastProbeAt) + ' · ' + (connector.lastProbeResult || '')) : '—'],
+          ['已断开成员', (connector.revokedMemberIds || []).length ? esc((connector.revokedMemberIds || []).map(connectorMemberName).join('、')) : '无']
+        ]) +
+        '<div class="small muted" style="margin:14px 0 6px">工具清单（' + n(tools.length) + '）</div>' +
+        table(['模型可见名', '原始名', '状态', '说明'], rows, {
+          emptyTitle: '尚无工具',
+          emptyText: '先「测试」或「连接」以探测工具清单；探测成功不会登记能力。'
+        }),
+      'xl'
+    )
+  }
+
+  // 专家 / 自定义 Agent
+  function expertList() {
+    var data = state.cache.experts || {}
+    return data.experts || []
+  }
+
+  function expertById(id) {
+    return findById(expertList(), id)
+  }
+
+  function expertFormFields(expert, options) {
+    options = options || {}
+    var data = state.cache.experts || {}
+    var config = (expert && expert.config) || {}
+    var visibility = (expert && expert.visibility) || { allMembers: false, memberIds: [] }
+    var withConfig = options.withConfig !== false
+    var fields = [
+      { name: 'displayName', label: '展示名', required: true, value: expert ? expert.displayName : '', placeholder: '例如：治安态势分析' },
+      {
+        name: 'name',
+        label: '技术名',
+        value: expert ? expert.name : '',
+        disabled: expert !== null && expert !== undefined,
+        help: '英文 kebab-case；创建后不可修改，留空自动生成。'
+      },
+      { name: 'category', label: '领域', value: expert ? expert.category : '通用', placeholder: '治安管理 / 案件办理 / 公文文稿' },
+      { name: 'tags', label: '标签（逗号分隔）', type: 'comma', value: expert ? (expert.tags || []).join(',') : '' },
+      { name: 'description', label: '一句话说明', type: 'textarea', rows: 2, span: true, value: expert ? expert.description : '' },
+      { name: 'whenToUse', label: '何时使用', type: 'textarea', rows: 2, span: true, value: expert ? expert.whenToUse : '' }
+    ]
+    if (expert === null || expert === undefined) {
+      fields.push({
+        name: 'ownerId',
+        label: '归属人',
+        type: 'select',
+        options: (data.members || []).map(function (member) { return { value: member.id, label: member.name + ' · ' + member.role } }),
+        value: (data.members || []).length ? data.members[0].id : ''
+      })
+    }
+    fields.push(
+      { name: 'sortOrder', label: '排序（越小越靠前）', type: 'number', min: 0, max: 10000, step: 10, value: expert ? expert.sortOrder : 100 },
+      { name: 'featured', label: '广场推荐', type: 'checkbox', value: expert ? expert.featured : false, span: true },
+      { name: 'allMembers', label: '全员可用（勾选后忽略下面的成员列表）', type: 'checkbox', value: visibility.allMembers, span: true },
+      {
+        name: 'memberIds',
+        label: '指定成员',
+        type: 'checks',
+        value: visibility.memberIds || [],
+        options: (data.members || []).map(function (member) { return { value: member.id, label: member.name + ' · ' + member.role } })
+      },
+      {
+        name: 'teamIds',
+        label: '指定团队',
+        type: 'checks',
+        value: visibility.teamIds || [],
+        options: (data.teams || []).map(function (team) { return { value: team, label: team } })
+      }
+    )
+    if (!withConfig) return fields
+    fields.push(
+      { name: 'configSection', label: '运行配置（发布时冻结为版本快照）', type: 'section' },
+      {
+        name: 'modelId',
+        label: '绑定模型',
+        type: 'select',
+        options: (data.models || []).map(function (model) {
+          return { value: model.id, label: model.displayName + (model.status === 'enabled' ? '' : '（已停用）') }
+        }),
+        value: config.modelId || ((data.models || [])[0] ? data.models[0].id : '')
+      },
+      { name: 'reasoningEffort', label: '推理强度（可选）', value: config.reasoningEffort || '', placeholder: 'low / medium / high' },
+      { name: 'systemPrompt', label: '系统提示', type: 'textarea', rows: 6, span: true, required: true, value: config.systemPrompt || '' },
+      {
+        name: 'tools',
+        label: '绑定工具（逗号分隔）',
+        type: 'comma',
+        value: (config.tools || []).join(','),
+        help: '必须命中部署工具目录：' + ((data.toolNames || []).join(', ') || '（当前目录为空）')
+      },
+      {
+        name: 'skills',
+        label: '绑定技能（ID，逗号分隔）',
+        type: 'comma',
+        value: (config.skills || []).join(','),
+        help: '只允许已发布技能：' + ((data.skills || []).map(function (skill) { return skill.name + '=' + skill.id }).join(', ') || '（暂无）')
+      },
+      {
+        name: 'knowledge',
+        label: '绑定知识库（ID，逗号分隔）',
+        type: 'comma',
+        value: (config.knowledge || []).join(','),
+        help: '只允许已发布资源：' + ((data.knowledge || []).map(function (item) { return item.name + '=' + item.id }).join(', ') || '（暂无）')
+      },
+      { name: 'greeting', label: '问候语', value: config.greeting || '' },
+      { name: 'starters', label: '开场提问（逗号分隔）', type: 'comma', value: (config.starters || []).join(',') }
+    )
+    return fields
+  }
+
+  function expertConfigPayload(values) {
+    return {
+      modelId: String(values.modelId || ''),
+      systemPrompt: String(values.systemPrompt || ''),
+      tools: values.tools || [],
+      skills: values.skills || [],
+      knowledge: values.knowledge || [],
+      reasoningEffort: String(values.reasoningEffort || '').trim() || null,
+      greeting: String(values.greeting || ''),
+      starters: values.starters || []
+    }
+  }
+
+  ACTIONS['expert-create'] = async function () {
+    var values = await openForm({
+      title: '创建专家',
+      description: '创建后为草稿；发布生成不可变版本，授权后才进入端侧专家广场。',
+      size: 'lg',
+      two: true,
+      fields: expertFormFields(null)
+    })
+    if (!values) return
+    var body = {
+      displayName: String(values.displayName || '').trim(),
+      category: String(values.category || '').trim() || '通用',
+      description: String(values.description || '').trim(),
+      whenToUse: String(values.whenToUse || '').trim(),
+      tags: values.tags || [],
+      sortOrder: values.sortOrder,
+      featured: values.featured === true,
+      visibility: { allMembers: values.allMembers === true, memberIds: values.memberIds || [], teamIds: values.teamIds || [] },
+      ownerId: values.ownerId,
+      config: expertConfigPayload(values)
+    }
+    if (String(values.name || '').trim().length > 0) body.name = String(values.name).trim()
+    var created = await api('/experts', { method: 'POST', body: body })
+    detailPanel(
+      '专家已创建（草稿）',
+      '下一步：确认配置后「发布」，再按需授权成员；未发布不会进入广场。',
+      kv([
+        ['专家', esc(created.displayName) + ' <span class="mono small">' + esc(created.name) + '</span>'],
+        ['状态', expertStatusBadge(created.status)],
+        ['模型', esc(created.modelDisplayName || created.config.modelId)],
+        ['版本', '<span class="mono">v' + esc(created.version) + '</span> · 尚未发布']
+      ]),
+      'lg'
+    )
+    return renderRoute()
+  }
+
+  ACTIONS['expert-edit'] = async function (element) {
+    var expert = expertById(element.dataset.id)
+    if (!expert) return
+    var draft = expert.status === 'draft'
+    var values = await openForm({
+      title: '编辑专家 ' + expert.displayName,
+      description: draft ? '草稿可自由修改配置；发布后修改配置必须发布新版本。' : '已发布专家只允许改元数据与授权。',
+      size: 'lg',
+      two: true,
+      fields: expertFormFields(expert, { withConfig: draft })
+    })
+    if (!values) return
+    var body = {
+      displayName: String(values.displayName || '').trim(),
+      category: String(values.category || '').trim() || '通用',
+      description: String(values.description || '').trim(),
+      whenToUse: String(values.whenToUse || '').trim(),
+      tags: values.tags || [],
+      sortOrder: values.sortOrder,
+      featured: values.featured === true,
+      visibility: { allMembers: values.allMembers === true, memberIds: values.memberIds || [], teamIds: values.teamIds || [] }
+    }
+    if (draft) body.config = expertConfigPayload(values)
+    await api('/experts/' + encodeURIComponent(expert.id), { method: 'PATCH', body: body })
+    closeTopModal()
+    toast('专家已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['expert-publish'] = async function (element) {
+    var expert = expertById(element.dataset.id)
+    if (!expert) return
+    var config = expert.config || {}
+    var values = await openForm({
+      title: '发布专家 ' + expert.displayName,
+      description: '发布冻结当前配置为不可变版本；已有会话继续使用旧版本，新会话使用本次版本。',
+      size: 'lg',
+      two: true,
+      submitLabel: '发布',
+      fields: [
+        { name: 'version', label: '版本号（留空自动递增）', value: '', placeholder: '1.0.0' },
+        { name: 'message', label: '变更说明', value: '', placeholder: '例如：收紧定性口径' },
+        { name: 'configSection', label: '本次发布配置', type: 'section' },
+        {
+          name: 'modelId',
+          label: '绑定模型',
+          type: 'select',
+          options: ((state.cache.experts || {}).models || []).map(function (model) {
+            return { value: model.id, label: model.displayName + (model.status === 'enabled' ? '' : '（已停用）') }
+          }),
+          value: config.modelId || ''
+        },
+        { name: 'systemPrompt', label: '系统提示', type: 'textarea', rows: 6, span: true, required: true, value: config.systemPrompt || '' },
+        { name: 'tools', label: '绑定工具（逗号分隔）', type: 'comma', value: (config.tools || []).join(',') },
+        { name: 'skills', label: '绑定技能（ID，逗号分隔）', type: 'comma', value: (config.skills || []).join(',') },
+        { name: 'knowledge', label: '绑定知识库（ID，逗号分隔）', type: 'comma', value: (config.knowledge || []).join(',') },
+        { name: 'reasoningEffort', label: '推理强度（可选）', value: config.reasoningEffort || '' },
+        { name: 'greeting', label: '问候语', value: config.greeting || '' },
+        { name: 'starters', label: '开场提问（逗号分隔）', type: 'comma', value: (config.starters || []).join(',') }
+      ]
+    })
+    if (!values) return
+    var body = { message: String(values.message || '').trim(), config: expertConfigPayload(values) }
+    var version = String(values.version || '').trim()
+    if (version.length > 0) body.version = version
+    var published = await api('/experts/' + encodeURIComponent(expert.id) + '/publish', { method: 'POST', body: body })
+    toast('已发布 v' + published.publishedVersion)
+    return renderRoute()
+  }
+
+  ACTIONS['expert-offline'] = async function (element) {
+    var expert = expertById(element.dataset.id)
+    if (!expert) return
+    var ok = await confirmDialog({
+      title: '下架专家',
+      message: '下架后新会话不能选择该专家；已绑定会话继续使用锁定的历史版本。',
+      warning: '重新发布会产生新版本号。',
+      confirmLabel: '下架',
+      danger: true
+    })
+    if (!ok) return
+    await api('/experts/' + encodeURIComponent(expert.id) + '/offline', { method: 'POST' })
+    toast('专家已下架')
+    return renderRoute()
+  }
+
+  ACTIONS['expert-visibility'] = async function (element) {
+    var expert = expertById(element.dataset.id)
+    if (!expert) return
+    var data = state.cache.experts || {}
+    var visibility = expert.visibility || {}
+    var values = await openForm({
+      title: '专家授权 ' + expert.displayName,
+      description: '未授权成员在端侧看不到该专家；创建会话会被拒绝并审计。',
+      fields: [
+        { name: 'allMembers', label: '全员可用', type: 'checkbox', value: visibility.allMembers === true },
+        {
+          name: 'memberIds',
+          label: '指定成员',
+          type: 'checks',
+          value: visibility.memberIds || [],
+          options: (data.members || []).map(function (member) { return { value: member.id, label: member.name + ' · ' + member.role } })
+        },
+        {
+          name: 'teamIds',
+          label: '指定团队',
+          type: 'checks',
+          value: visibility.teamIds || [],
+          options: (data.teams || []).map(function (team) { return { value: team, label: team } })
+        }
+      ]
+    })
+    if (!values) return
+    await api('/experts/' + encodeURIComponent(expert.id) + '/visibility', {
+      method: 'PUT',
+      body: { allMembers: values.allMembers === true, memberIds: values.memberIds || [], teamIds: values.teamIds || [] }
+    })
+    toast('授权已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['expert-order'] = async function (element) {
+    var expert = expertById(element.dataset.id)
+    if (!expert) return
+    var values = await openForm({
+      title: '排序与推荐 ' + expert.displayName,
+      description: '广场按推荐优先、排序值升序展示。',
+      fields: [
+        { name: 'sortOrder', label: '排序值', type: 'number', min: 0, max: 10000, step: 10, value: expert.sortOrder },
+        { name: 'featured', label: '广场推荐', type: 'checkbox', value: expert.featured === true }
+      ]
+    })
+    if (!values) return
+    await api('/experts/' + encodeURIComponent(expert.id) + '/order', {
+      method: 'PUT',
+      body: { sortOrder: values.sortOrder, featured: values.featured === true }
+    })
+    toast('排序已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['expert-delete'] = async function (element) {
+    var expert = expertById(element.dataset.id)
+    if (!expert) return
+    var ok = await confirmDialog({
+      title: '删除专家草稿',
+      message: '只允许删除从未发布过的草稿；删除后不可恢复。',
+      confirmLabel: '删除',
+      danger: true
+    })
+    if (!ok) return
+    await api('/experts/' + encodeURIComponent(expert.id), { method: 'DELETE' })
+    toast('草稿已删除')
+    return renderRoute()
+  }
+
+  ACTIONS['expert-detail'] = function (element) {
+    var expert = expertById(element.dataset.id)
+    if (!expert) return
+    var config = expert.config || {}
+    var versions = expert.versionHistory || []
+    var versionRows = versions.map(function (version) {
+      return {
+        cells: [
+          '<span class="mono">v' + esc(version.version) + '</span>' + (version.current ? ' ' + badge('当前', 'ok') : ''),
+          esc(version.message || '—'),
+          esc(version.modelId),
+          n(version.toolCount) + ' 工具 / ' + n(version.skillCount) + ' 技能',
+          esc(version.createdBy),
+          esc(fmt(version.createdAt))
+        ]
+      }
+    })
+    var skillRows = (expert.boundSkills || []).map(function (skill) {
+      return { cells: [esc(skill.displayName), '<span class="mono small">' + esc(skill.name) + '</span>', '<span class="mono">v' + esc(skill.version) + '</span>', esc(skill.status || '—')] }
+    })
+    var knowledgeRows = (expert.boundKnowledge || []).map(function (item) {
+      return { cells: [esc(item.displayName), '<span class="mono small">' + esc(item.name) + '</span>', '<span class="mono">v' + esc(item.version) + '</span>', esc(item.status || '—')] }
+    })
+    detailPanel(
+      expert.displayName,
+      expert.whenToUse || expert.description || '专家详情；系统提示仅管理端与创建人可见。',
+      kv([
+        ['技术名', '<span class="mono">' + esc(expert.name) + '</span> · <span class="mono small">' + esc(expert.id) + '</span>'],
+        ['状态', expertStatusBadge(expert.status) + ' · 归属 ' + esc(expert.ownerName || expert.ownerId)],
+        ['领域 / 标签', esc(expert.category) + ' · ' + esc((expert.tags || []).join('、') || '无标签')],
+        ['版本', '<span class="mono">v' + esc(expert.publishedVersion || expert.version) + '</span> · 历史上共 ' + n((expert.versions || []).length) + ' 个'],
+        ['模型', esc(expert.modelDisplayName || config.modelId) + (config.reasoningEffort ? ' · ' + esc(config.reasoningEffort) : '')],
+        ['授权', expertScope(expert, (state.cache.experts || {}).members || []) + '<span class="muted small"> · ' + n(expert.authorizedMemberCount) + ' 名成员</span>'],
+        ['使用', n(expert.sessionCount) + ' 次会话 · ' + n(expert.uniqueMemberCount) + ' 名成员'],
+        ['问候语', esc(config.greeting || '—')]
+      ]) +
+        '<div class="small muted" style="margin:14px 0 6px">系统提示（发布快照）</div>' +
+        '<pre class="code-block small" style="white-space:pre-wrap">' + esc(config.systemPrompt || '') + '</pre>' +
+        '<div class="small muted" style="margin:14px 0 6px">开场提问</div>' +
+        '<div class="chips">' + ((config.starters || []).map(function (text) { return '<span class="chip">' + esc(text) + '</span>' }).join('') || '<span class="muted small">无</span>') + '</div>' +
+        '<div class="small muted" style="margin:14px 0 6px">绑定技能（' + n((expert.boundSkills || []).length) + '）</div>' +
+        table(['技能', '技术名', '版本', '状态'], skillRows, { emptyTitle: '未绑定技能' }) +
+        '<div class="small muted" style="margin:14px 0 6px">绑定知识库（' + n((expert.boundKnowledge || []).length) + '）</div>' +
+        table(['资源', '技术名', '版本', '状态'], knowledgeRows, { emptyTitle: '未绑定知识库' }) +
+        '<div class="small muted" style="margin:14px 0 6px">版本历史</div>' +
+        table(['版本', '说明', '模型', '绑定', '操作人', '时间'], versionRows, { emptyTitle: '尚未发布' }),
+      'xl'
+    )
   }
 
   // 策略
@@ -3022,10 +3945,10 @@
   ACTIONS['add-resource'] = async function () {
     var values = await openForm({
       title: '登记共享资源',
-      description: '技能包、知识库、提示词资产统一注册、版本化。',
+      description: '知识库、提示词资产注册与版本化；技能包请用「登记技能包」走内容校验。',
       fields: [
         { name: 'name', label: '名称', required: true },
-        { name: 'kind', label: '类型', type: 'select', options: [{ value: 'skill', label: '技能包' }, { value: 'knowledge', label: '知识库' }, { value: 'prompt', label: '提示词' }] },
+        { name: 'kind', label: '类型', type: 'select', options: [{ value: 'knowledge', label: '知识库' }, { value: 'prompt', label: '提示词' }] },
         { name: 'version', label: '版本', required: true, value: '1.0.0' }
       ]
     })
@@ -3043,7 +3966,7 @@
       title: '编辑资源 ' + resource.name,
       fields: [
         { name: 'name', label: '名称', value: resource.name, required: true },
-        { name: 'kind', label: '类型', type: 'select', options: [{ value: 'skill', label: '技能包' }, { value: 'knowledge', label: '知识库' }, { value: 'prompt', label: '提示词' }], value: resource.kind },
+        { name: 'kind', label: '类型', type: 'select', options: [{ value: 'knowledge', label: '知识库' }, { value: 'prompt', label: '提示词' }], value: resource.kind },
         { name: 'version', label: '版本', value: resource.version, required: true },
         { name: 'status', label: '状态', type: 'select', options: [{ value: 'published', label: '已发布' }, { value: 'offline', label: '已下线' }], value: resource.status }
       ]
@@ -3107,6 +4030,215 @@
     delete values.resourceId
     await api('/resources/' + encodeURIComponent(resourceId) + '/mounts', { method: 'POST', body: values })
     toast('挂载已登记')
+    return renderRoute()
+  }
+
+  // 技能包（S1–S7）
+  ACTIONS['add-skill'] = async function () {
+    var values = await openForm({
+      title: '登记技能包',
+      description: 'SKILL.md 必须包含 name 与 description frontmatter；正文按内容寻址存储并签名。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'markdown', label: 'SKILL.md 正文', type: 'textarea', rows: 12, required: true, span: true, placeholder: '---\nname: weekly-report\ndescription: 汇总一周警情并生成周报\n---\n\n# 步骤', help: '不允许脚本文件；文件路径只允许字母、数字、点、下划线与连字符。' },
+        { name: 'version', label: '版本', required: true, value: '1.0.0' },
+        { name: 'message', label: '版本说明' },
+        { name: 'displayName', label: '显示名', help: '留空则使用 frontmatter 的 name' },
+        { name: 'category', label: '分类' },
+        { name: 'tags', label: '标签', type: 'comma', help: '逗号分隔，最多 8 个' },
+        { name: 'files', label: '附加文件（JSON）', type: 'json', rows: 4, span: true, placeholder: '{"references/checklist.md": "..."}' },
+        { name: 'published', label: '登记后直接发布', type: 'checkbox', value: true }
+      ]
+    })
+    if (!values) return
+    var body = { version: values.version, markdown: values.markdown }
+    if (values.message) body.message = values.message
+    if (values.displayName) body.displayName = values.displayName
+    if (values.category) body.category = values.category
+    if (values.tags && values.tags.length > 0) body.tags = values.tags
+    if (values.files && Object.keys(values.files).length > 0) body.files = values.files
+    if (values.published === true) body.status = 'published'
+    await api('/skills', { method: 'POST', body: body })
+    toast('技能包已登记')
+    return renderRoute()
+  }
+
+  ACTIONS['edit-skill'] = async function (element) {
+    var catalog = (state.cache[state.route] || {}).skillCatalog || {}
+    var skill = findById(catalog.skills || [], element.dataset.id)
+    if (!skill) return
+    var visibility = skill.visibility || {}
+    var invocation = skill.invocation || {}
+    var values = await openForm({
+      title: '编辑技能 ' + (skill.displayName || skill.name),
+      description: '版本内容不可原地修改；改变正文请发布新版本，切换历史版本请回滚。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'displayName', label: '显示名', required: true, value: skill.displayName || skill.name },
+        { name: 'category', label: '分类', value: skill.category || '' },
+        { name: 'description', label: '说明', type: 'textarea', rows: 3, span: true, value: skill.description || '' },
+        { name: 'whenToUse', label: '适用场景', type: 'textarea', rows: 3, span: true, value: skill.whenToUse || '' },
+        { name: 'tags', label: '标签', type: 'comma', value: (skill.tags || []).join(','), help: '逗号分隔，最多 8 个' },
+        { name: 'status', label: '状态', type: 'select', options: [{ value: 'draft', label: '草稿' }, { value: 'published', label: '已发布' }, { value: 'offline', label: '已下线' }], value: skill.status },
+        { name: 'allMembers', label: '授权全体成员', type: 'checkbox', value: visibility.allMembers === true },
+        { name: 'memberIds', label: '授权成员 ID', type: 'comma', value: (visibility.memberIds || []).join(','), help: '未授权成员看不到该技能，也不会占位' },
+        { name: 'teamIds', label: '授权团队 ID', type: 'comma', value: (visibility.teamIds || []).join(',') },
+        { name: 'modelInvocable', label: '模型可主动加载', type: 'checkbox', value: invocation.modelInvocable !== false },
+        { name: 'userInvocable', label: '用户可显式选择', type: 'checkbox', value: invocation.userInvocable !== false }
+      ]
+    })
+    if (!values) return
+    var body = {
+      displayName: values.displayName,
+      description: values.description,
+      whenToUse: values.whenToUse || null,
+      category: values.category || null,
+      tags: values.tags || [],
+      status: values.status,
+      visibility: { allMembers: values.allMembers === true, memberIds: values.memberIds || [], teamIds: values.teamIds || [] },
+      invocation: { modelInvocable: values.modelInvocable === true, userInvocable: values.userInvocable === true }
+    }
+    await api('/skills/' + encodeURIComponent(skill.id), { method: 'PATCH', body: body })
+    toast('技能已更新')
+    return renderRoute()
+  }
+
+  ACTIONS['skill-detail'] = async function (element) {
+    var catalog = (state.cache[state.route] || {}).skillCatalog || {}
+    var skill = findById(catalog.skills || [], element.dataset.id)
+    if (!skill) return
+    var versions = (skill.versions || []).slice().reverse()
+    var versionRows = versions.map(function (version) {
+      return {
+        cells: [
+          '<span class="mono">v' + esc(version.version) + '</span>',
+          esc(fmt(version.createdAt)),
+          esc(version.message || '—'),
+          n(version.size || 0) + ' B',
+          n((version.files || []).length)
+        ]
+      }
+    })
+    var content = null
+    try {
+      content = await api('/skills/' + encodeURIComponent(skill.id) + '/versions/' + encodeURIComponent(skill.version) + '/content')
+    } catch (error) {
+      content = null
+    }
+    var entryFile = null
+    if (content && content.files) {
+      content.files.forEach(function (file) {
+        if (file.path === content.entry) entryFile = file
+      })
+    }
+    var visibility = skill.visibility || {}
+    var invocation = skill.invocation || {}
+    var scope = visibility.allMembers === true
+      ? '全体成员'
+      : (visibility.memberIds || []).length + ' 成员 / ' + (visibility.teamIds || []).length + ' 团队'
+    detailPanel(
+      '技能 ' + (skill.displayName || skill.name),
+      catalog.note || '',
+      '<div class="stack" style="gap:12px">' +
+        kv([
+          ['资源 ID', '<span class="mono">' + esc(skill.id) + '</span>'],
+          ['当前版本', '<span class="mono">v' + esc(skill.version) + '</span>'],
+          ['校验和', '<span class="mono small">' + esc(skill.checksum) + '</span>'],
+          ['校验状态', skill.verified === true ? badge('已验证', 'ok') : badge('待校验', 'warn')],
+          ['授权范围', esc(scope)],
+          ['调用方式', esc((invocation.modelInvocable === false ? '仅用户选择' : '模型可加载') + ' · ' + (invocation.userInvocable === false ? '不暴露给用户' : '用户可选'))],
+          ['加载次数', n((skill.stats && skill.stats.loads) || 0)],
+          ['内容大小', n(skill.contentBytes) + ' B']
+        ]) +
+        (entryFile
+          ? '<div><div class="cell-sub" style="margin-bottom:6px">' + esc(entryFile.path) + '</div><pre class="code">' + esc(entryFile.content) + '</pre></div>'
+          : '<div class="muted small">未取到内容：可能内容存储缺失或校验未通过；加载会 fail-closed。</div>') +
+        '<div>' + table(['版本', '时间', '说明', '大小', '文件'], versionRows, { emptyTitle: '暂无版本' }) + '</div>' +
+      '</div>'
+    )
+  }
+
+  ACTIONS['verify-skill'] = async function (element) {
+    var result = await api('/skills/' + encodeURIComponent(element.dataset.id) + '/verify')
+    var issues = result.issues || []
+    detailPanel(
+      result.ok ? '技能校验通过' : '技能校验失败',
+      result.ok ? '重算校验和与签名一致；每次加载仍会再校验。' : '内容与登记信息不一致，加载会 fail-closed。',
+      '<div class="stack" style="gap:12px">' +
+        (result.ok
+          ? '<div class="banner strong">v' + esc(result.version) + ' 校验通过</div>'
+          : '<div class="alert critical"><span class="icon">!</span><div class="body"><p>' + esc(issues.join('；') || '校验和不一致') + '</p></div></div>') +
+        kv([
+          ['版本', 'v' + esc(result.version)],
+          ['登记校验和', '<span class="mono small">' + esc(result.checksum) + '</span>'],
+          ['重算校验和', '<span class="mono small">' + esc(result.recomputed || '—') + '</span>'],
+          ['签名', result.signatureValid ? badge('有效', 'ok') : badge('无效', 'warn')],
+          ['文件数', n(result.fileCount)],
+          ['内容大小', n(result.size) + ' B']
+        ]) +
+      '</div>'
+    )
+  }
+
+  ACTIONS['publish-skill-version'] = async function (element) {
+    var catalog = (state.cache[state.route] || {}).skillCatalog || {}
+    var skill = findById(catalog.skills || [], element.dataset.id)
+    if (!skill) return
+    var baseMarkdown = ''
+    var baseFiles = {}
+    try {
+      var current = await api('/skills/' + encodeURIComponent(skill.id) + '/versions/' + encodeURIComponent(skill.version) + '/content')
+      ;(current.files || []).forEach(function (file) {
+        if (file.path === current.entry) baseMarkdown = file.content
+        else baseFiles[file.path] = file.content
+      })
+    } catch (error) {
+      baseMarkdown = ''
+    }
+    var values = await openForm({
+      title: '发布新版本 ' + (skill.displayName || skill.name),
+      description: '当前 v' + skill.version + '；锁定版本的挂载不随升级变化，只有 follow-latest 跟随。',
+      size: 'lg',
+      two: true,
+      fields: [
+        { name: 'version', label: '新版本', required: true, help: '不能与历史版本重复' },
+        { name: 'message', label: '版本说明' },
+        { name: 'markdown', label: 'SKILL.md 正文', type: 'textarea', rows: 14, required: true, span: true, value: baseMarkdown, help: '已带入当前版本内容；技能名必须与登记名一致。' },
+        { name: 'files', label: '附加文件（JSON）', type: 'json', rows: 4, span: true, value: Object.keys(baseFiles).length > 0 ? JSON.stringify(baseFiles, null, 2) : '' },
+        { name: 'acknowledge', label: '我已确认升级影响', type: 'checkbox', value: false, span: true, help: '存在受影响会话时必须勾选；确认后只影响新请求' }
+      ]
+    })
+    if (!values) return
+    var body = { version: values.version, markdown: values.markdown }
+    if (values.message) body.message = values.message
+    if (values.files && Object.keys(values.files).length > 0) body.files = values.files
+    if (values.acknowledge === true) body.acknowledge = true
+    await api('/skills/' + encodeURIComponent(skill.id) + '/versions', { method: 'POST', body: body })
+    toast('新版本已发布')
+    return renderRoute()
+  }
+
+  ACTIONS['rollback-skill'] = async function (element) {
+    var catalog = (state.cache[state.route] || {}).skillCatalog || {}
+    var skill = findById(catalog.skills || [], element.dataset.id)
+    if (!skill) return
+    var versions = (skill.versions || []).slice().reverse()
+    if (versions.length < 2) return toast('没有可回滚的历史版本', 'err')
+    var values = await openForm({
+      title: '回滚技能 ' + (skill.displayName || skill.name),
+      description: '回滚只切换当前版本；锁定版本的挂载不变，follow-latest 跟随。',
+      fields: [
+        { name: 'version', label: '目标版本', type: 'select', options: versions.map(function (version) { return { value: version.version, label: 'v' + version.version + (version.version === skill.version ? '（当前）' : '') } }), value: versions[1].version },
+        { name: 'acknowledge', label: '我已确认回滚影响', type: 'checkbox', value: false, span: true, help: '存在受影响会话时必须勾选' }
+      ]
+    })
+    if (!values) return
+    var body = { version: values.version }
+    if (values.acknowledge === true) body.acknowledge = true
+    await api('/skills/' + encodeURIComponent(skill.id) + '/rollback', { method: 'POST', body: body })
+    toast('技能已回滚')
     return renderRoute()
   }
 

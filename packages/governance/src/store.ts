@@ -923,7 +923,7 @@ function readSnapshot(
   if (!isRecord(value)) return undefined
   const version = value['schemaVersion']
   if (version === 2) {
-    return isSnapshotV2(value) ? { state: normalizeV2Models(value), migrated: false } : undefined
+    return isSnapshotV2(value) ? { state: normalizeV2(value), migrated: false } : undefined
   }
   if (version === 1) {
     return isSnapshotV1(value) ? { state: migrateV1(value, now), migrated: true } : undefined
@@ -954,16 +954,26 @@ function isSnapshotV1(record: Record<string, unknown>): boolean {
 }
 
 /**
- * 兼容 v2 早期快照：`modelId`（上游模型 ID）字段是后加的，旧数据缺省时回退为目录 ID，
- * 保证网关快照与编辑表单始终有值；下一次写入会自然补齐。
+ * 兼容 v2 早期快照：
+ * - `modelId`（上游模型 ID）字段是后加的，旧数据缺省时回退为目录 ID；
+ * - `connectors`（M2 连接器）缺失时补空数组，避免旧台账升级即失效；
+ * - `experts`（E2 专家）缺失时补空数组，同理不升 `schemaVersion`。
+ * 这些字段都由下一次写入自然补齐。
  */
-function normalizeV2Models(record: Record<string, unknown>): GovernanceSnapshot {
+function normalizeV2(record: Record<string, unknown>): GovernanceSnapshot {
   const models = (record['models'] as Record<string, unknown>[]).map((model) => {
     const modelId = model['modelId']
     if (typeof modelId === 'string' && modelId.length > 0) return model
     return { ...model, modelId: typeof model['id'] === 'string' ? model['id'] : '' }
   })
-  return { ...(record as unknown as GovernanceSnapshot), models: models as unknown as ModelEntry[] }
+  const connectors = Array.isArray(record['connectors']) ? record['connectors'] : []
+  const experts = Array.isArray(record['experts']) ? record['experts'] : []
+  return {
+    ...(record as unknown as GovernanceSnapshot),
+    models: models as unknown as ModelEntry[],
+    connectors: connectors as unknown as GovernanceSnapshot['connectors'],
+    experts: experts as unknown as GovernanceSnapshot['experts'],
+  }
 }
 
 /**

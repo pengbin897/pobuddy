@@ -1,3 +1,4 @@
+import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   PobuddyError,
@@ -11,6 +12,16 @@ import {
 } from '@pobuddy/protocol'
 import { composeKernel, services, type KernelAgentHandle, type KernelContext } from './composition.ts'
 import { GatewayLlmAdapter, type ModelContextInfo } from './gateway-adapter.ts'
+import { McpRuntime } from './mcp.ts'
+import { createSkillRuntime, type KernelSkillPort, type KernelSkillRuntime } from './skills.ts'
+import {
+  createKernelToolRuntime,
+  type KernelApprovalOutcome,
+  type KernelToolDescriptor,
+  type KernelToolPolicy,
+  type KernelToolRouteResolver,
+  type KernelToolRuntime,
+} from './tools.ts'
 
 export interface KernelHostOptions {
   /** DSH 会话日志目录。 */
@@ -32,6 +43,23 @@ export interface KernelHostOptions {
   readonly logger?: (line: string) => void
   /** 允许注入自定义适配器（测试用）。 */
   readonly adapter?: GatewayLlmAdapter
+  /**
+   * 工具目录：按会话声明的 `AgentConfig.tools` 返回描述符（G1/G4）。
+   * 省略即本部署没有工具；声明了目录外的工具不会暴露给模型。
+   */
+  readonly toolProvider?: (input: {
+    readonly sessionId: SessionId
+    readonly agent: AgentConfig
+  }) => readonly KernelToolDescriptor[] | undefined | Promise<readonly KernelToolDescriptor[] | undefined>
+  /** 工具名 → 执行端；返回 undefined 表示放置拒绝（fail-closed，G2）。 */
+  readonly resolveToolRoute?: KernelToolRouteResolver
+  /** 受理策略（放置/审批/审计，G3）；省略时工具调用直接放行。 */
+  readonly toolPolicy?: KernelToolPolicy
+  /**
+   * 技能目录端口（S2/S3）：只暴露本会话挂载的技能。
+   * 省略时内核不挂载 `dsh-skill` 的会话 provider，`skill` 工具也无法加载。
+   */
+  readonly skillPort?: KernelSkillPort
 }
 
 export interface KernelEntryEmission {
@@ -71,6 +99,8 @@ export interface KernelSessionSpec {
 interface ActiveKernel {
   handle: KernelAgentHandle
   readonly dispose: () => unknown
+  readonly toolRuntime?: KernelToolRuntime
+  readonly skillRuntime?: KernelSkillRuntime
   lastUsedAt: number
 }
 
@@ -90,8 +120,11 @@ export class DshKernelHost {
   private readonly listeners = new Set<(emission: KernelEntryEmission) => void>()
   private readonly streamListeners = new Set<(delta: KernelStreamDelta) => void>()
   private readonly active = new Map<SessionId, ActiveKernel>()
+  /** `tool/call` 先到、`tool/result` 后到：用 callId 回填工具名，避免投影丢失。 */
+  private readonly toolNames = new Map<string, string>()
   private kernel: KernelContext | undefined
   private booting: Promise<KernelContext> | undefined
+  private mcpInstance: McpRuntime | undefined
   private readonly inflight = new Set<Promise<unknown>>()
 
   constructor(options: KernelHostOptions) {
@@ -117,6 +150,18 @@ export class DshKernelHost {
     await this.ensureKernel()
   }
 
+  /**
+   * MCP 连接器运行时（M1/M5）：与内核共享同一 context，`dsh-mcp-client` 的配置校验与
+   * 探测依赖它；连接池由控制面按治理域台账驱动。
+   */
+  async mcp(): Promise<McpRuntime> {
+    const kernel = await this.ensureKernel()
+    if (this.mcpInstance === undefined) {
+      this.mcpInstance = new McpRuntime({ ctx: kernel.ctx, logger: this.log })
+    }
+    return this.mcpInstance
+  }
+
   get activeCount(): number {
     return this.active.size
   }
@@ -133,6 +178,24 @@ export class DshKernelHost {
     }
     const ctx = await this.ensureKernel()
     const registry = services(ctx.ctx)['agents'] as AnyAgents
+    const toolRuntime = await this.createToolRuntime(spec)
+    // 技能 provider 必须注册在 agent 作用域：只对本会话可见，逐出时随作用域回收。
+    let skillRuntime: KernelSkillRuntime | undefined
+    const toolSetup =
+      toolRuntime !== undefined && toolRuntime.definitions.length > 0 ? toolRuntime : undefined
+    const hasSystemPrompt = (spec.agent.systemPrompt ?? '').trim().length > 0
+    const setup =
+      toolSetup === undefined && !hasSystemPrompt
+        ? {}
+        : {
+            setup: (agentCtx: unknown): void => {
+              if (toolSetup !== undefined) {
+                skillRuntime = this.installSkills(agentCtx, toolSetup, spec)
+                this.installTools(agentCtx, toolSetup)
+              }
+              this.installSystemPrompt(agentCtx, spec.agent.systemPrompt)
+            },
+          }
     const created = await registry.create({
       sessionId: spec.sessionId,
       meta: { cwd: spec.agent.cwd },
@@ -141,13 +204,16 @@ export class DshKernelHost {
         model: spec.agent.model,
         ...(spec.agent.reasoningEffort === undefined ? {} : { reasoningEffort: spec.agent.reasoningEffort }),
       },
+      ...setup,
     })
     this.active.set(spec.sessionId, {
       handle: created.agent as KernelAgentHandle,
       dispose: created.dispose,
+      ...(toolRuntime === undefined ? {} : { toolRuntime }),
+      ...(skillRuntime === undefined ? {} : { skillRuntime }),
       lastUsedAt: Date.now(),
     })
-    this.log(`kernel.activate session=${spec.sessionId} active=${this.active.size}`)
+    this.log(`kernel.activate session=${spec.sessionId} active=${this.active.size} tools=${toolRuntime?.definitions.length ?? 0}`)
     await this.evictIfNeeded()
   }
 
@@ -185,6 +251,11 @@ export class DshKernelHost {
     const entry = this.active.get(sessionId)
     if (entry === undefined) return
     this.active.delete(sessionId)
+    entry.toolRuntime?.dispose()
+    entry.skillRuntime?.dispose()
+    for (const key of this.toolNames.keys()) {
+      if (key.startsWith(`${sessionId}\u0000`)) this.toolNames.delete(key)
+    }
     await disposeAgent(entry.dispose)
     this.log(`kernel.evict session=${sessionId} active=${this.active.size}`)
   }
@@ -192,6 +263,12 @@ export class DshKernelHost {
   async shutdown(): Promise<void> {
     await Promise.allSettled([...this.inflight])
     for (const sessionId of [...this.active.keys()]) await this.evict(sessionId)
+    if (this.mcpInstance !== undefined) {
+      await this.mcpInstance.close().catch((error: unknown) => {
+        this.log(`mcp.shutdown_failed ${describe(error)}`)
+      })
+      this.mcpInstance = undefined
+    }
     if (this.kernel !== undefined) {
       await this.kernel.dispose()
       this.kernel = undefined
@@ -199,6 +276,107 @@ export class DshKernelHost {
   }
 
   // ── 内部 ──────────────────────────────────────────────────────────────
+
+  /** 只为「本会话声明的工具」建运行时；同名描述符以第一条为准。 */
+  private async createToolRuntime(spec: KernelSessionSpec): Promise<KernelToolRuntime | undefined> {
+    const provider = this.options.toolProvider
+    const resolveRoute = this.options.resolveToolRoute
+    if (provider === undefined || resolveRoute === undefined) return undefined
+    const declared = new Set(spec.agent.tools)
+    const seen = new Set<string>()
+    const descriptors: KernelToolDescriptor[] = []
+    const provided = await provider({ sessionId: spec.sessionId, agent: spec.agent })
+    for (const descriptor of provided ?? []) {
+      if (!declared.has(descriptor.name)) continue
+      if (seen.has(descriptor.name)) continue
+      seen.add(descriptor.name)
+      descriptors.push(descriptor)
+    }
+    for (const name of declared) {
+      if (!seen.has(name)) this.log(`kernel.tool_missing session=${spec.sessionId} tool=${name}`)
+    }
+    if (descriptors.length === 0) return undefined
+    return createKernelToolRuntime({
+      sessionId: spec.sessionId,
+      cwd: spec.agent.cwd,
+      descriptors,
+      resolveRoute,
+      ...(this.options.toolPolicy === undefined ? {} : { policy: this.options.toolPolicy }),
+      logger: this.log,
+    })
+  }
+
+  /**
+   * 会话技能 provider（S2/S3）：注册在 agent 作用域，只暴露本会话挂载的技能。
+   *
+   * 失败不阻塞会话启动：`skill` 工具照常可见，但加载会以结构化失败返回，
+   * 避免一个技能目录故障把整个会话拖死。
+   */
+  private installSkills(
+    agentCtx: unknown,
+    runtime: KernelToolRuntime,
+    spec: KernelSessionSpec,
+  ): KernelSkillRuntime | undefined {
+    if (this.options.skillPort === undefined) return undefined
+    if (!runtime.definitions.some((definition) => definition.name === 'skill')) return undefined
+    try {
+      return createSkillRuntime({
+        ctx: agentCtx as Context,
+        port: this.options.skillPort,
+        sessionId: spec.sessionId,
+        logger: this.log,
+      })
+    } catch (error) {
+      this.log(`skill.runtime_failed session=${spec.sessionId} ${describe(error)}`)
+      return undefined
+    }
+  }
+
+  /**
+   * 在 agent 作用域内注册工具并挂 `tools/pre-execute` 拦截。
+   *
+   * 注册在 agentCtx 上而不是全局：模型只看到本会话声明的工具，逐出时随作用域回收。
+   * 审批挂起走 DSH 的 `approval/request` 接缝：`pre-execute` 返回 `ask` 后由本监听器
+   * 等待控制面决策，批准（`allowed-once`）才继续执行同一个 call。
+   */
+  /**
+   * 专家系统提示（E3/E7）：注册为 agent 作用域的 system section。
+   *
+   * 与部署 persona 分开命名；逐出时随作用域回收，不影响其他会话。
+   * `interpolate: false` 避免专家提示里的 `{{...}}` 被当成模板变量而解析失败。
+   */
+  private installSystemPrompt(agentCtx: unknown, prompt: string | undefined): void {
+    const text = prompt?.trim() ?? ''
+    if (text.length === 0) return
+    const scoped = agentCtx as AnyAgentScope
+    scoped.systemPrompt.section({ name: 'pobuddy:expert', order: 100, text, interpolate: false })
+  }
+
+  private installTools(agentCtx: unknown, runtime: KernelToolRuntime): void {    const scoped = agentCtx as AnyAgentScope
+    for (const definition of runtime.definitions) scoped.tools.register(definition)
+    scoped.on('tools/pre-execute', async (execution: unknown, next: () => Promise<unknown>) => {
+      const typed = execution as { callId?: unknown; name?: unknown; arguments?: unknown }
+      const decision = await runtime.decide({
+        callId: String(typed.callId ?? ''),
+        name: String(typed.name ?? ''),
+        args: typed.arguments,
+      })
+      if (decision.kind === 'allow') return next()
+      if (decision.kind === 'ask') return { kind: 'ask', reason: decision.reason }
+      return { kind: 'deny', reason: decision.reason, info: decision.info }
+    })
+    scoped.on('approval/request', async (request: unknown, next: () => Promise<unknown>) => {
+      const typed = request as { callId?: unknown; signal?: AbortSignal } | undefined
+      const callId = typeof typed?.callId === 'string' ? typed.callId : ''
+      // 不是本运行时挂起的审批：交给后续 answerer。
+      if (!runtime.hasPendingApproval(callId)) return next()
+      const outcome = await runtime.resolveApproval({
+        callId,
+        ...(typed?.signal === undefined ? {} : { signal: typed.signal }),
+      })
+      return toDshApprovalOutcome(outcome)
+    })
+  }
 
   private async ensureKernel(): Promise<KernelContext> {
     if (this.kernel !== undefined) return this.kernel
@@ -235,8 +413,16 @@ export class DshKernelHost {
     on('session/event', (session: unknown, event: unknown) => {
       const sessionId = (session as { id?: string } | undefined)?.id
       if (typeof sessionId !== 'string') return
-      const projected = projectKernelEvent(sessionId as SessionId, event as DshSessionEvent)
+      const typed = event as DshSessionEvent
+      this.rememberToolCall(sessionId as SessionId, typed)
+      const projected = projectKernelEvent(sessionId as SessionId, typed, (callId) =>
+        this.toolNames.get(`${sessionId}\u0000${callId}`),
+      )
       if (projected !== undefined) this.emit(projected)
+      if (typed.type === 'tool/result') {
+        const callId = (typed.data ?? {})['callId']
+        if (typeof callId === 'string') this.toolNames.delete(`${sessionId}\u0000${callId}`)
+      }
     })
     // agent/error 带 agent 主体；driver 随后会吞掉异常，这里必须先转发。
     on('agent/error', (payload: unknown) => {
@@ -259,6 +445,16 @@ export class DshKernelHost {
     const entry = this.active.get(sessionId)
     if (entry === undefined) throw new Error(`session ${sessionId} has no active kernel; call ensureSession first`)
     return entry
+  }
+
+  /** `tool/call` 携带工具名，`tool/result` 只带 callId：先记下再配对。 */
+  private rememberToolCall(sessionId: SessionId, event: DshSessionEvent): void {
+    if (event.type !== 'tool/call') return
+    const data = event.data ?? {}
+    const callId = typeof data['callId'] === 'string' ? data['callId'] : undefined
+    const name = typeof data['name'] === 'string' ? data['name'] : undefined
+    if (callId === undefined || name === undefined) return
+    this.toolNames.set(`${sessionId}\u0000${callId}`, name)
   }
 
   private touch(sessionId: SessionId): void {
@@ -304,10 +500,37 @@ interface AnyAgents {
   create(options: Record<string, unknown>): Promise<{ agent: unknown; dispose: () => unknown }>
 }
 
+/** `agents.create({ setup })` 收到的 agent 作用域（只取本模块用到的能力）。 */
+interface AnyAgentScope {
+  readonly tools: { register(tool: unknown): () => void }
+  readonly systemPrompt: {
+    section(section: { name: string; order: number; text: string; interpolate?: boolean }): unknown
+  }
+  on(name: string, listener: (...args: any[]) => unknown): unknown
+}
+
 interface DshSessionEvent {
   readonly type?: string
   readonly seq?: number
   readonly data?: Record<string, unknown>
+}
+
+/** 治理域的审批结果 → DSH 审批接缝的封闭词汇（只有 `allowed-once` 是授权）。 */
+function toDshApprovalOutcome(
+  outcome: KernelApprovalOutcome,
+): 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable' {
+  switch (outcome) {
+    case 'approved':
+      return 'allowed-once'
+    case 'denied':
+      return 'rejected'
+    case 'expired':
+      return 'rejected'
+    case 'cancelled':
+      return 'cancelled'
+    case 'unavailable':
+      return 'unavailable'
+  }
 }
 
 /** DSH `agent/assistant-stream` 的帧形状（只取投影需要的字段）。 */
@@ -342,13 +565,19 @@ export function projectStreamFrame(sessionId: SessionId, frame: DshStreamFrame):
 }
 
 /** 把 DSH 会话事件投影成控制面的 Entry（模型可见的事实 → 不可变 transcript）。 */
-export function projectKernelEvent(sessionId: SessionId, event: DshSessionEvent): KernelEntryEmission | undefined {
+export function projectKernelEvent(
+  sessionId: SessionId,
+  event: DshSessionEvent,
+  resolveToolName?: (callId: string) => string | undefined,
+): KernelEntryEmission | undefined {
   const type = event.type
   if (type === undefined) return undefined
   const data = event.data ?? {}
 
   if (type === 'user/message') {
-    const message = data as { content?: unknown }
+    const message = data as { content?: unknown; source?: { kind?: unknown } }
+    // 运行时上下文快照/审批策略切换也是 user 角色消息，但不是用户输入：不进 transcript。
+    if (typeof message.source?.kind === 'string' && message.source.kind !== 'user') return undefined
     const text = extractText(message.content)
     if (text.length === 0) return undefined
     return entryOf<'user.message'>(sessionId, 'user.message', { role: 'user', text, source: 'user' })
@@ -380,17 +609,28 @@ export function projectKernelEvent(sessionId: SessionId, event: DshSessionEvent)
   }
 
   if (type === 'tool/result') {
-    const message = (data['message'] ?? data) as { toolCallId?: string; name?: string; content?: unknown; isError?: boolean }
+    const message = (data['message'] ?? data) as {
+      callId?: string
+      toolCallId?: string
+      name?: string
+      content?: unknown
+      isError?: boolean
+    }
+    const callId = String(message.callId ?? message.toolCallId ?? 'unknown')
+    const tool = message.name ?? resolveToolName?.(callId) ?? 'unknown'
     const summary = extractText(message.content)
+    const error = data['error'] as { code?: unknown } | undefined
+    const errorCode = typeof error?.code === 'string' ? error.code : undefined
     return {
       sessionId,
       entry: {
         type: 'tool.result',
         data: {
-          callId: String(message.toolCallId ?? 'unknown'),
-          tool: String(message.name ?? 'unknown'),
+          callId,
+          tool,
           ok: message.isError !== true,
           summary: summary.slice(0, 2000),
+          ...(errorCode === undefined ? {} : { errorCode }),
         } as JsonObject,
       },
     }

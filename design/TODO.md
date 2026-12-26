@@ -114,10 +114,14 @@ attach 首屏已是「游标 + 尾部窗口 + 超窗 resync」，禁止全量重
 
 ## T6 执行面与治理执行链路未实现（范围外）
 
+> 2026-12-25 更新：工具审批已内联到内核 `tools/pre-execute`（仅 `trusted` / 进程内能力，见 `TODO-agent-capabilities.md` G3）；
+> 2026-12-26 增补：审批命中时挂起当前 turn、决策后恢复同一调用（G3a）已交付。
+> 下列条目仍未收敛，其中 MCP / worker 工具级短期令牌归入 G3/M3 跟踪。
+
 以下属于设计文档阶段 2/3 的**执行链路**，是未开工而非欠账，列在此处只为避免被误读为"已交付"：
 
 - Capability Registry 的实际调度落地、`ContainerExecHost` / `ManagedWorkerExecHost`、容器池与镜像策略
-- PEP 内联：把 DLP 规则与工具审批真正挂到内核工具调用链（当前只有策略台账与在线测试/预演接口，需由执行端调用 `reportApproval`）
+- PEP 内联：把 DLP 规则挂到内核工具调用链（工具审批已内联，见 G3/G3a；DLP 目前只有策略台账与在线测试/预演接口）
 - MCP / worker 工具级短期令牌签发（Provider 密钥已改为加密文件存储，见 `packages/governance/src/secrets.ts`；Vault/KMS 适配属后续）
 - Artifact Store 的真实对象存储与预签名/鉴权代理（当前只有台账、保留策略与清理预演）
 

@@ -2,8 +2,16 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { PobuddyError, toErrorShape } from '@pobuddy/protocol'
 import { ADMIN_BOUNDARIES, permissionsFor } from './rbac.ts'
-import type { GovernanceService } from './service.ts'
-import type { AdminRole, RequestContext, TrustLevel } from './types.ts'
+import type { GovernanceService, ExpertConfigInput } from './service.ts'
+import type {
+  AdminRole,
+  ConnectorVisibility,
+  ExpertVisibility,
+  RequestContext,
+  ResourceVisibility,
+  SkillInvocation,
+  TrustLevel,
+} from './types.ts'
 
 export interface AdminAssets {
   readonly index: string
@@ -641,6 +649,256 @@ async function handleApi(
     }))
   }
 
+  // ── 技能包（S1–S7）────────────────────────────────────────────────────
+  if (method === 'GET' && subpath === '/skills') return json(res, 200, service.listSkills())
+  if (method === 'POST' && subpath === '/skills') {
+    const data = await body()
+    return json(
+      res,
+      201,
+      await service.createSkill(ctx, {
+        version: str(data['version']),
+        ...(typeof data['markdown'] === 'string' ? { markdown: data['markdown'] } : {}),
+        ...(isRecord(data['files']) ? { files: stringRecord(data['files']) } : {}),
+        ...(typeof data['displayName'] === 'string' ? { displayName: data['displayName'] } : {}),
+        ...(typeof data['category'] === 'string' ? { category: data['category'] } : {}),
+        ...(Array.isArray(data['tags']) ? { tags: data['tags'].map(String) } : {}),
+        ...(data['status'] === 'published' ? { status: 'published' as const } : {}),
+        ...(isRecord(data['visibility']) ? { visibility: resourceVisibility(data['visibility']) } : {}),
+        ...(isRecord(data['invocation']) ? { invocation: skillInvocation(data['invocation']) } : {}),
+        ...(typeof data['message'] === 'string' ? { message: data['message'] } : {}),
+      }),
+    )
+  }
+  const skillMatch = /^\/skills\/([^/]+)$/.exec(subpath)
+  if (skillMatch !== null && method === 'PATCH') {
+    const data = await body()
+    return json(
+      res,
+      200,
+      await service.updateSkill(ctx, decodeURIComponent(skillMatch[1] as string), {
+        ...(typeof data['displayName'] === 'string' ? { displayName: data['displayName'] } : {}),
+        ...(typeof data['description'] === 'string' ? { description: data['description'] } : {}),
+        ...(data['whenToUse'] === null || typeof data['whenToUse'] === 'string' ? { whenToUse: data['whenToUse'] } : {}),
+        ...(data['category'] === null || typeof data['category'] === 'string' ? { category: data['category'] } : {}),
+        ...(Array.isArray(data['tags']) ? { tags: data['tags'].map(String) } : {}),
+        ...(data['status'] === 'draft' || data['status'] === 'published' || data['status'] === 'offline'
+          ? { status: data['status'] }
+          : {}),
+        ...(isRecord(data['visibility']) ? { visibility: resourceVisibility(data['visibility']) } : {}),
+        ...(isRecord(data['invocation']) ? { invocation: skillInvocation(data['invocation']) } : {}),
+      }),
+    )
+  }
+  const skillVersionsMatch = /^\/skills\/([^/]+)\/versions$/.exec(subpath)
+  if (skillVersionsMatch !== null && method === 'POST') {
+    const data = await body()
+    return json(
+      res,
+      201,
+      await service.publishSkillVersion(ctx, decodeURIComponent(skillVersionsMatch[1] as string), {
+        version: str(data['version']),
+        ...(typeof data['markdown'] === 'string' ? { markdown: data['markdown'] } : {}),
+        ...(isRecord(data['files']) ? { files: stringRecord(data['files']) } : {}),
+        ...(typeof data['message'] === 'string' ? { message: data['message'] } : {}),
+        ...(data['acknowledge'] === true ? { acknowledge: true } : {}),
+      }),
+    )
+  }
+  const skillRollbackMatch = /^\/skills\/([^/]+)\/rollback$/.exec(subpath)
+  if (skillRollbackMatch !== null && method === 'POST') {
+    const data = await body()
+    return json(
+      res,
+      200,
+      await service.rollbackSkill(ctx, decodeURIComponent(skillRollbackMatch[1] as string), {
+        version: str(data['version']),
+        ...(data['acknowledge'] === true ? { acknowledge: true } : {}),
+      }),
+    )
+  }
+  const skillVerifyMatch = /^\/skills\/([^/]+)\/verify$/.exec(subpath)
+  if (skillVerifyMatch !== null && method === 'GET') {
+    return json(
+      res,
+      200,
+      await service.verifySkill(
+        ctx,
+        decodeURIComponent(skillVerifyMatch[1] as string),
+        query('version') === undefined ? undefined : String(query('version')),
+      ),
+    )
+  }
+  const skillContentMatch = /^\/skills\/([^/]+)\/versions\/([^/]+)\/content$/.exec(subpath)
+  if (skillContentMatch !== null && method === 'GET') {
+    return json(
+      res,
+      200,
+      await service.skillVersionContent(
+        ctx,
+        decodeURIComponent(skillContentMatch[1] as string),
+        decodeURIComponent(skillContentMatch[2] as string),
+      ),
+    )
+  }
+
+  // ── 专家 / 自定义 Agent（E2/E6）──────────────────────────────────────
+  if (method === 'GET' && subpath === '/experts') return json(res, 200, service.listExperts())
+  if (method === 'POST' && subpath === '/experts') {
+    const data = await body()
+    return json(
+      res,
+      201,
+      await service.createExpert(ctx, {
+        displayName: str(data['displayName']),
+        ...(typeof data['name'] === 'string' ? { name: data['name'] } : {}),
+        ...(typeof data['description'] === 'string' ? { description: data['description'] } : {}),
+        ...(typeof data['whenToUse'] === 'string' ? { whenToUse: data['whenToUse'] } : {}),
+        ...(typeof data['category'] === 'string' ? { category: data['category'] } : {}),
+        ...(Array.isArray(data['tags']) ? { tags: data['tags'].map(String) } : {}),
+        ...(typeof data['ownerId'] === 'string' ? { ownerId: data['ownerId'] } : {}),
+        ...(isRecord(data['visibility']) ? { visibility: expertVisibility(data['visibility']) } : {}),
+        ...(typeof data['sortOrder'] === 'number' ? { sortOrder: data['sortOrder'] } : {}),
+        ...(typeof data['featured'] === 'boolean' ? { featured: data['featured'] } : {}),
+        config: expertConfig(data['config']),
+      }),
+    )
+  }
+  const expertMatch = /^\/experts\/([^/]+)$/.exec(subpath)
+  if (expertMatch !== null && method === 'PATCH') {
+    const data = await body()
+    return json(
+      res,
+      200,
+      await service.updateExpert(ctx, decodeURIComponent(expertMatch[1] as string), {
+        ...(typeof data['displayName'] === 'string' ? { displayName: data['displayName'] } : {}),
+        ...(typeof data['description'] === 'string' ? { description: data['description'] } : {}),
+        ...(typeof data['whenToUse'] === 'string' ? { whenToUse: data['whenToUse'] } : {}),
+        ...(typeof data['category'] === 'string' ? { category: data['category'] } : {}),
+        ...(Array.isArray(data['tags']) ? { tags: data['tags'].map(String) } : {}),
+        ...(isRecord(data['visibility']) ? { visibility: expertVisibility(data['visibility']) } : {}),
+        ...(typeof data['sortOrder'] === 'number' ? { sortOrder: data['sortOrder'] } : {}),
+        ...(typeof data['featured'] === 'boolean' ? { featured: data['featured'] } : {}),
+        ...(isRecord(data['config']) ? { config: expertConfig(data['config']) } : {}),
+      }),
+    )
+  }
+  if (expertMatch !== null && method === 'DELETE') {
+    return json(res, 200, await service.deleteExpert(ctx, decodeURIComponent(expertMatch[1] as string)))
+  }
+  const expertPublishMatch = /^\/experts\/([^/]+)\/publish$/.exec(subpath)
+  if (expertPublishMatch !== null && method === 'POST') {
+    const data = await body()
+    return json(
+      res,
+      200,
+      await service.publishExpert(ctx, decodeURIComponent(expertPublishMatch[1] as string), {
+        ...(typeof data['version'] === 'string' ? { version: data['version'] } : {}),
+        ...(typeof data['message'] === 'string' ? { message: data['message'] } : {}),
+        ...(isRecord(data['config']) ? { config: expertConfig(data['config']) } : {}),
+        ...(isRecord(data['visibility']) ? { visibility: expertVisibility(data['visibility']) } : {}),
+      }),
+    )
+  }
+  const expertOfflineMatch = /^\/experts\/([^/]+)\/offline$/.exec(subpath)
+  if (expertOfflineMatch !== null && method === 'POST') {
+    return json(res, 200, await service.offlineExpert(ctx, decodeURIComponent(expertOfflineMatch[1] as string)))
+  }
+  const expertVisibilityMatch = /^\/experts\/([^/]+)\/visibility$/.exec(subpath)
+  if (expertVisibilityMatch !== null && method === 'PUT') {
+    const data = await body()
+    return json(
+      res,
+      200,
+      await service.setExpertVisibility(
+        ctx,
+        decodeURIComponent(expertVisibilityMatch[1] as string),
+        isRecord(data) ? expertVisibility(data) : { allMembers: false, memberIds: [], teamIds: [] },
+      ),
+    )
+  }
+  const expertOrderMatch = /^\/experts\/([^/]+)\/order$/.exec(subpath)
+  if (expertOrderMatch !== null && method === 'PUT') {
+    const data = await body()
+    return json(
+      res,
+      200,
+      await service.setExpertOrder(ctx, decodeURIComponent(expertOrderMatch[1] as string), {
+        ...(typeof data['sortOrder'] === 'number' ? { sortOrder: data['sortOrder'] } : {}),
+        ...(typeof data['featured'] === 'boolean' ? { featured: data['featured'] } : {}),
+      }),
+    )
+  }
+
+  // ── 连接器 / MCP（M2–M7）─────────────────────────────────────────────
+  if (method === 'GET' && subpath === '/connectors') return json(res, 200, service.listConnectors())
+  if (method === 'POST' && subpath === '/connectors') {
+    const data = await body()
+    return json(res, 201, await service.createConnector(ctx, {
+      name: str(data['name']),
+      serverName: str(data['serverName']),
+      transport: connectorTransport(data['transport']),
+      ...(data['command'] === null || typeof data['command'] === 'string' ? { command: data['command'] } : {}),
+      ...(Array.isArray(data['args']) ? { args: data['args'].map(String) } : {}),
+      ...(data['cwd'] === null || typeof data['cwd'] === 'string' ? { cwd: data['cwd'] } : {}),
+      ...(data['url'] === null || typeof data['url'] === 'string' ? { url: data['url'] } : {}),
+      ...(Array.isArray(data['headerNames']) ? { headerNames: data['headerNames'].map(String) } : {}),
+      ...(typeof data['toolCallTimeoutMs'] === 'number' ? { toolCallTimeoutMs: data['toolCallTimeoutMs'] } : {}),
+      ...(isRecord(data['visibility']) ? { visibility: connectorVisibility(data['visibility']) } : {}),
+    }))
+  }
+  const connectorMatch = /^\/connectors\/([^/]+)$/.exec(subpath)
+  if (connectorMatch !== null && method === 'PATCH') {
+    const data = await body()
+    return json(res, 200, await service.updateConnector(ctx, decodeURIComponent(connectorMatch[1] as string), {
+      ...(typeof data['name'] === 'string' ? { name: data['name'] } : {}),
+      ...(data['command'] === null || typeof data['command'] === 'string' ? { command: data['command'] } : {}),
+      ...(Array.isArray(data['args']) ? { args: data['args'].map(String) } : {}),
+      ...(data['cwd'] === null || typeof data['cwd'] === 'string' ? { cwd: data['cwd'] } : {}),
+      ...(data['url'] === null || typeof data['url'] === 'string' ? { url: data['url'] } : {}),
+      ...(Array.isArray(data['headerNames']) ? { headerNames: data['headerNames'].map(String) } : {}),
+      ...(typeof data['toolCallTimeoutMs'] === 'number' ? { toolCallTimeoutMs: data['toolCallTimeoutMs'] } : {}),
+      ...(typeof data['enabled'] === 'boolean' ? { enabled: data['enabled'] } : {}),
+      ...(isRecord(data['visibility']) ? { visibility: connectorVisibility(data['visibility']) } : {}),
+    }))
+  }
+  if (connectorMatch !== null && method === 'DELETE') {
+    return json(res, 200, await service.deleteConnector(ctx, decodeURIComponent(connectorMatch[1] as string)))
+  }
+  const connectorSecretMatch = /^\/connectors\/([^/]+)\/secret$/.exec(subpath)
+  if (connectorSecretMatch !== null && method === 'PUT') {
+    const data = await body()
+    return json(res, 200, await service.setConnectorSecret(ctx, decodeURIComponent(connectorSecretMatch[1] as string), {
+      ...(typeof data['token'] === 'string' ? { token: data['token'] } : {}),
+      ...(isRecord(data['headers']) ? { headers: Object.fromEntries(Object.entries(data['headers']).map(([k, v]) => [k, String(v)])) } : {}),
+    }))
+  }
+  const connectorProbeMatch = /^\/connectors\/([^/]+)\/probe$/.exec(subpath)
+  if (connectorProbeMatch !== null && method === 'POST') {
+    return json(res, 200, await service.probeConnector(ctx, decodeURIComponent(connectorProbeMatch[1] as string)))
+  }
+  const connectorConnectMatch = /^\/connectors\/([^/]+)\/connect$/.exec(subpath)
+  if (connectorConnectMatch !== null && method === 'POST') {
+    return json(res, 200, await service.connectConnector(ctx, decodeURIComponent(connectorConnectMatch[1] as string)))
+  }
+  const connectorDisconnectMatch = /^\/connectors\/([^/]+)\/disconnect$/.exec(subpath)
+  if (connectorDisconnectMatch !== null && method === 'POST') {
+    return json(res, 200, await service.disconnectConnector(ctx, decodeURIComponent(connectorDisconnectMatch[1] as string)))
+  }
+  const connectorRevokeMatch = /^\/connectors\/([^/]+)\/revoke$/.exec(subpath)
+  if (connectorRevokeMatch !== null && method === 'POST') {
+    return json(res, 200, await service.revokeConnector(ctx, decodeURIComponent(connectorRevokeMatch[1] as string)))
+  }
+  const connectorVisibilityMatch = /^\/connectors\/([^/]+)\/visibility$/.exec(subpath)
+  if (connectorVisibilityMatch !== null && method === 'PUT') {
+    const data = await body()
+    return json(res, 200, await service.updateConnectorVisibility(
+      ctx,
+      decodeURIComponent(connectorVisibilityMatch[1] as string),
+      connectorVisibility(data),
+    ))
+  }
+
   // ── 审批与产物 ────────────────────────────────────────────────────────
   if (method === 'GET' && subpath === '/approvals') return json(res, 200, service.listApprovals(query('status')))
   if (method === 'POST' && subpath === '/approvals') {
@@ -796,7 +1054,23 @@ function statusFor(code: string): number {
       return 403
     case 'ADMIN_NOT_FOUND':
     case 'STORE_SESSION_NOT_FOUND':
+    case 'RESOURCE_NOT_FOUND':
+    case 'SKILL_NOT_FOUND':
+    case 'EXPERT_NOT_FOUND':
       return 404
+    case 'RESOURCE_NOT_AUTHORIZED':
+    case 'SKILL_NOT_AUTHORIZED':
+    case 'SKILL_NOT_MOUNTED':
+    case 'SKILL_SCRIPTS_DISABLED':
+    case 'SKILL_EXECUTION_DISABLED':
+    case 'EXPERT_NOT_AUTHORIZED':
+      return 403
+    case 'RESOURCE_OFFLINE':
+    case 'SKILL_DISABLED':
+    case 'SKILL_INTEGRITY_FAILED':
+    case 'EXPERT_OFFLINE':
+    case 'EXPERT_NOT_READY':
+      return 409
     case 'ADMIN_CONFLICT':
       return 409
     case 'ADMIN_READ_ONLY':
@@ -882,6 +1156,72 @@ function modelStatus(value: unknown): 'enabled' | 'deprecated' | 'disabled' {
 
 function resourceKind(value: unknown): 'skill' | 'knowledge' | 'prompt' {
   return value === 'knowledge' || value === 'prompt' ? value : 'skill'
+}
+
+function resourceVisibility(value: Record<string, unknown>): Partial<ResourceVisibility> {
+  return {
+    allMembers: value['allMembers'] === true,
+    ...(Array.isArray(value['memberIds']) ? { memberIds: value['memberIds'].map(String) } : {}),
+    ...(Array.isArray(value['teamIds']) ? { teamIds: value['teamIds'].map(String) } : {}),
+  }
+}
+
+function skillInvocation(value: Record<string, unknown>): Partial<SkillInvocation> {
+  return {
+    ...(typeof value['modelInvocable'] === 'boolean' ? { modelInvocable: value['modelInvocable'] } : {}),
+    ...(typeof value['userInvocable'] === 'boolean' ? { userInvocable: value['userInvocable'] } : {}),
+  }
+}
+
+function stringRecord(value: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string') out[key] = item
+  }
+  return out
+}
+
+function connectorTransport(value: unknown): 'stdio' | 'streamable-http' {
+  return value === 'streamable-http' ? 'streamable-http' : 'stdio'
+}
+
+function connectorVisibility(value: unknown): Partial<ConnectorVisibility> {
+  const record = isRecord(value) ? value : {}
+  return {
+    ...(typeof record['allMembers'] === 'boolean' ? { allMembers: record['allMembers'] } : {}),
+    ...(Array.isArray(record['memberIds']) ? { memberIds: record['memberIds'].map(String) } : {}),
+    ...(Array.isArray(record['teamIds']) ? { teamIds: record['teamIds'].map(String) } : {}),
+  }
+}
+
+function expertVisibility(value: unknown): Partial<ExpertVisibility> {
+  const record = isRecord(value) ? value : {}
+  return {
+    ...(typeof record['allMembers'] === 'boolean' ? { allMembers: record['allMembers'] } : {}),
+    ...(Array.isArray(record['memberIds']) ? { memberIds: record['memberIds'].map(String) } : {}),
+    ...(Array.isArray(record['teamIds']) ? { teamIds: record['teamIds'].map(String) } : {}),
+  }
+}
+
+/** 专家配置只做键白名单裁剪；模型/工具/技能的真实性由 service 校验。 */
+function expertConfig(value: unknown): ExpertConfigInput {
+  const record = isRecord(value) ? value : {}
+  return {
+    ...(typeof record['modelId'] === 'string' ? { modelId: record['modelId'] } : {}),
+    ...(typeof record['systemPrompt'] === 'string' ? { systemPrompt: record['systemPrompt'] } : {}),
+    ...(Array.isArray(record['tools']) ? { tools: record['tools'].map(String) } : {}),
+    ...(Array.isArray(record['skills']) ? { skills: record['skills'].map(String) } : {}),
+    ...(Array.isArray(record['knowledge']) ? { knowledge: record['knowledge'].map(String) } : {}),
+    ...(record['reasoningEffort'] === null || typeof record['reasoningEffort'] === 'string'
+      ? { reasoningEffort: record['reasoningEffort'] }
+      : {}),
+    ...(typeof record['greeting'] === 'string' ? { greeting: record['greeting'] } : {}),
+    ...(Array.isArray(record['starters']) ? { starters: record['starters'].map(String) } : {}),
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
 function clientIp(req: IncomingMessage): string {

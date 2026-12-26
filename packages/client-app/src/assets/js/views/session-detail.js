@@ -4,7 +4,7 @@ import { describeError, isAuthError, isModelError } from '../core/errors.js'
 import { formatTime, formatTokens, relativeTime } from '../core/format.js'
 import { applyCommitEvent, applyStreamDelta, buildItems, endsTurn, streamFromSnapshot, thinkingLabel, toolStatus } from '../core/projection.js'
 import { createComposer } from '../ui/composer.js'
-import { button, el, spinner, statusDot } from '../ui/dom.js'
+import { badge, button, el, spinner, statusDot } from '../ui/dom.js'
 import { brandMark, icon } from '../ui/icons.js'
 import { confirmAction } from '../ui/menu.js'
 
@@ -670,6 +670,30 @@ export function createSessionDetailView(ctx, sessionId) {
     }
   }
 
+  /** 已挂载资源：只读展示，挂载/卸载入口在技能页，避免端侧出现两处写操作。 */
+  function resourceBlock(summary) {
+    const refs = Array.isArray(summary?.resources) ? summary.resources : []
+    if (refs.length === 0) {
+      return el('div', { class: 'drawer-block' }, [
+        el('h3', { class: 'drawer-title' }, '已挂载资源'),
+        el('p', { class: 'drawer-note' }, '本会话未挂载技能；可到「技能」页挂载。'),
+      ])
+    }
+    return el('div', { class: 'drawer-block' }, [
+      el('h3', { class: 'drawer-title' }, '已挂载资源'),
+      ...refs.map((ref) =>
+        el('div', { class: 'kv' }, [
+          el('span', { class: 'kv-key' }, ref.displayName ?? ref.name),
+          el('span', { class: 'kv-value mono' }, [
+            `v${ref.version} · ${ref.mountPolicy === 'follow-latest' ? '跟随最新' : '锁定版本'}`,
+            ref.upgradeAvailable === true ? badge('有新版本', 'warning') : null,
+          ]),
+        ]),
+      ),
+      el('p', { class: 'drawer-note' }, '锁定版本的挂载不随升级变化；升级与回滚在管理端确认影响面后生效。'),
+    ])
+  }
+
   function renderDrawer() {
     drawer.classList.toggle('is-hidden', !state.drawerOpen)
     drawer.replaceChildren()
@@ -716,6 +740,7 @@ export function createSessionDetailView(ctx, sessionId) {
         ]),
         el('p', { class: 'drawer-note' }, '用量由服务端记账，端侧只展示不计算配额；模型在创建后不可修改。'),
       ]),
+      resourceBlock(summary),
       el('div', { class: 'drawer-foot' }, [
         button('刷新', () => void refreshSummary(), { class: 'btn btn-quiet btn-sm' }),
         summary === null || summary.role === 'viewer'

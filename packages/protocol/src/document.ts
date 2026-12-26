@@ -16,6 +16,17 @@ export interface AgentConfig {
   readonly systemPrompt?: string
 }
 
+/**
+ * 专家（AgentProfile）绑定（E3）。
+ *
+ * 创建会话时把专家与发布版本写进 Document：系统提示、模型与工具集都已固化在
+ * `agent` 里，后续管理端发布新版本不会改变本会话；`version` 只用于展示与追溯。
+ */
+export interface ExpertBinding {
+  readonly id: string
+  readonly version: string
+}
+
 export type SessionStatus = 'active' | 'idle' | 'closed' | 'archived'
 
 /**
@@ -58,6 +69,8 @@ export interface SessionDocument {
   readonly title?: string
   readonly placement?: Placement
   readonly provider?: ProviderBinding
+  /** 绑定专家（E3）；创建后不可改，版本随 Document 固化。 */
+  readonly expert?: ExpertBinding
   readonly usage: UsageCounter
   readonly createdAt: string
   readonly updatedAt: string
@@ -72,6 +85,7 @@ export function createDocument(input: {
   now: string
   executionMode?: ExecutionMode
   title?: string
+  expert?: ExpertBinding
 }): SessionDocument {
   return {
     sessionId: input.sessionId,
@@ -81,6 +95,7 @@ export function createDocument(input: {
     executionMode: input.executionMode ?? 'managed',
     owner: input.owner,
     ...(input.title === undefined ? {} : { title: input.title }),
+    ...(input.expert === undefined ? {} : { expert: input.expert }),
     usage: EMPTY_USAGE,
     createdAt: input.now,
     updatedAt: input.now,

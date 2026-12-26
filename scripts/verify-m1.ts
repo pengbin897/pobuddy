@@ -23,11 +23,27 @@ const ITEMS: readonly AcceptanceItem[] = [
   { id: '1.4b', title: '凭证隔离：密钥不出网关', file: 'tests/e2e/credential-isolation.test.ts' },
   { id: '1.5', title: 'Attach：断线续传、只读拒写、resync', file: 'tests/e2e/attach-resume.test.ts' },
   { id: '1.6', title: '分叉与 reset', file: 'tests/e2e/fork-reset.test.ts' },
+  { id: '1.7', title: '工具执行与审批挂起：声明→执行→审计、挂起→批准/拒绝', file: 'tests/e2e/tool-execution.test.ts' },
   { id: '2.1', title: '端侧工作台：测试形态、隔离、续传、只读、恢复', file: 'tests/e2e/client-app.test.ts' },
   { id: '3.3', title: '治理台账：RBAC、策略版本、审批链、配额、弱投影、审计导出', file: 'packages/governance/src/service.test.ts' },
   { id: '3.6', title: '管理台 HTTP：CSP、登录、边界留痕、只读 503、配额 429', file: 'tests/e2e/admin-console.test.ts' },
   { id: '3.7', title: 'Provider/模型目录：密钥只写不读、可见性门禁、网关按目录路由与超限拒绝', file: 'tests/e2e/model-gateway-provider.test.ts' },
   { id: '3.8', title: '治理台账 schema v1→v2 迁移与审计落盘', file: 'packages/governance/src/store.test.ts' },
+  {
+    id: 'M1–M7',
+    title: '连接器 / MCP：工具可见与执行、断连/超时、越权、凭证隔离',
+    file: 'tests/e2e/mcp-connector.test.ts',
+  },
+  {
+    id: 'S1–S7',
+    title: '技能包：登记→发布→挂载→加载、授权、升级确认、脚本拒绝',
+    file: 'tests/e2e/skills.test.ts',
+  },
+  {
+    id: 'E1–E8',
+    title: '专家 / Agent：发布→授权→会话绑定与版本锁定、下架、草稿生成',
+    file: 'tests/e2e/experts.test.ts',
+  },
 ]
 
 function run(file: string): boolean {

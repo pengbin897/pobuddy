@@ -1,15 +1,30 @@
 import { createServer, type Server } from 'node:http'
 import { mkdir, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { MysqlDatabase, type MysqlConfigInput } from '@pobuddy/mysql'
 import { FileJournalBackend, CommitLineStore, MemoryBackend, MysqlJournalBackend, type StoreBackend } from '@pobuddy/session-store'
-import type { SessionStore } from '@pobuddy/protocol'
-import { DshKernelHost } from '@pobuddy/dsh-kernel'
+import { type SessionId, type SessionStore } from '@pobuddy/protocol'
+import { PobuddyError } from '@pobuddy/protocol'
+import {
+  DshKernelHost,
+  McpToolExecHost,
+  SkillToolExecHost,
+  summarizeToolArgs,
+  type KernelApprovalWait,
+  type KernelToolAuthorization,
+  type KernelToolDescriptor,
+  type KernelToolResult,
+  type KernelSkillPort,
+  type McpRuntime,
+} from '@pobuddy/dsh-kernel'
+import { InProcessExecHost } from '@pobuddy/exec-host'
 import { handleClientRequest } from '@pobuddy/client-app'
 import {
+  FileSkillContentStore,
   GovernanceService,
   GovernanceStore,
+  MemorySkillContentStore,
   createSecretStore,
   handleAdminRequest,
   loadAdminAssets,
@@ -19,6 +34,7 @@ import {
 import { AttachHub } from './attach.ts'
 import { handleClientApi, type ClientHttpOptions } from './client-http.ts'
 import { handleHttp } from './http.ts'
+import { toToolDescriptor, type PlatformTool } from './platform-tools.ts'
 import { ControlPlane } from './runtime.ts'
 
 export interface AdminConsoleOptions {
@@ -61,6 +77,26 @@ export interface PlatformOptions {
   readonly logger?: (line: string) => void
   readonly admin?: AdminConsoleOptions
   readonly clientApp?: ClientAppConfig
+  /**
+   * 本部署登记的工具（G1）。默认空：没有工具可声明，行为与 M1 一致。
+   * 工具必须同时在治理域能力注册表登记为 `trusted` 才会被路由执行（G2）。
+   */
+  readonly tools?: readonly PlatformTool[]
+  /**
+   * MCP 连接器（M1–M5）。
+   * `allowedCommands` 为 stdio 启动命令白名单；缺省读 `POBUDDY_MCP_ALLOWED_COMMANDS`，再缺省只允许 node。
+   */
+  readonly mcp?: {
+    readonly allowedCommands?: readonly string[]
+    readonly defaultToolCallTimeoutMs?: number
+  }
+  /**
+   * 技能包（S1–S7）。
+   * `allowScripts` 默认 false：没有容器沙箱时不接受可执行脚本类技能。
+   */
+  readonly skills?: {
+    readonly allowScripts?: boolean
+  }
 }
 
 export interface Platform {
@@ -101,8 +137,68 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
     options.admin?.dataDir ?? (options.dataDir === undefined ? undefined : join(options.dataDir, 'admin'))
   const devTokens = options.admin?.devTokens ?? options.admin?.token === undefined
 
-  // 前向引用：内核在治理服务构造前就要装配，模型上下文通过闭包在启动后解析。
+  // 前向引用：内核在治理服务构造前就要装配，模型上下文 / MCP 工具 / 执行端通过闭包在启动后解析。
   const adminRef: { current: GovernanceService | null } = { current: null }
+  const platformTools = options.tools ?? []
+  const execHost =
+    platformTools.length === 0
+      ? undefined
+      : new InProcessExecHost({
+          handlers: Object.fromEntries(platformTools.map((tool) => [tool.name, tool.execute])),
+        })
+  // MCP 工具与平台工具共用同一条 PEP/审批/审计链，但执行端不同（连接池 vs 进程内 handler）。
+  const mcpRef: { current: McpRuntime | undefined } = { current: undefined }
+  const resolveMcpRuntime = async (): Promise<McpRuntime> => {
+    if (mcpRef.current === undefined) mcpRef.current = await kernel.mcp()
+    return mcpRef.current
+  }
+  let mcpExecHost: McpToolExecHost | undefined
+  // 技能目录端口（S2）：内核 provider 与执行端共用同一份「本会话可见」判定。
+  const skillPort: KernelSkillPort = {
+    catalog: async ({ sessionId }) => {
+      const admin = adminRef.current
+      if (admin === null) return []
+      return (await admin.sessionSkillCatalog(sessionId)).map((entry) => ({
+        resourceId: entry.resourceId,
+        name: entry.name,
+        description: entry.description,
+        whenToUse: entry.whenToUse,
+        version: entry.version,
+        checksum: entry.checksum,
+      }))
+    },
+    load: async ({ sessionId, name }) => {
+      const admin = adminRef.current
+      if (admin === null) throw new PobuddyError('SKILL_NOT_FOUND', '治理域未启用，技能不可用')
+      const content = await admin.loadSessionSkill(sessionId, name)
+      return {
+        resourceId: content.resourceId,
+        name: content.name,
+        description: content.description,
+        whenToUse: content.whenToUse,
+        version: content.version,
+        checksum: content.checksum,
+        body: content.body,
+        files: content.files.map((file) => ({ path: file.path, size: file.size })),
+      }
+    },
+  }
+  // 技能加载执行端：正文读取、完整性与统计都由治理域完成，这里只做适配。
+  const skillExecHost = new SkillToolExecHost({ port: skillPort, logger: log })
+  const toolCatalog = {
+    has: (name: string): boolean =>
+      name === 'skill' ||
+      platformTools.some((tool) => tool.name === name) ||
+      adminRef.current?.isConnectorTool(name) === true,
+    /** 管理端专家表单的工具候选：平台工具 + 已登记连接器工具 + skill。 */
+    names: (): readonly string[] => [
+      ...new Set([
+        ...platformTools.map((tool) => tool.name),
+        ...(adminRef.current?.connectorToolCatalog().map((tool) => tool.name) ?? []),
+        'skill',
+      ]),
+    ],
+  }
   const kernel = new DshKernelHost({
     sessionRoot: join(dataDir, 'kernel-sessions'),
     gatewayUrl: options.gatewayUrl,
@@ -112,7 +208,116 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
     ...(adminEnabled
       ? { resolveModelContext: (model: string) => adminRef.current?.modelContext(model) }
       : {}),
+    ...(adminEnabled
+      ? {
+          toolProvider: async ({ sessionId }: { sessionId: SessionId }): Promise<readonly KernelToolDescriptor[]> => {
+            const descriptors: KernelToolDescriptor[] = platformTools.map(toToolDescriptor)
+            const admin = adminRef.current
+            if (admin === null) return descriptors
+            for (const tool of admin.connectorToolCatalog()) {
+              descriptors.push({
+                name: tool.name,
+                description: tool.description,
+                trust: 'trusted' as const,
+                parameters: tool.parameters,
+              })
+            }
+            // 技能清单按会话解析（S3）：未挂载的会话根本看不到 `skill` 工具。
+            const skill = await admin.skillToolDescriptor(sessionId)
+            if (skill !== undefined) {
+              descriptors.push({
+                name: skill.name,
+                description: skill.description,
+                trust: 'trusted' as const,
+                parameters: skill.parameters,
+              })
+            }
+            return descriptors
+          },
+          resolveToolRoute: async ({ sessionId, tool }: { sessionId: SessionId; tool: string }) => {
+            const admin = adminRef.current
+            if (admin === null) return undefined
+            let mode: 'managed' | 'local' = 'managed'
+            try {
+              mode = (await store.readDocument(sessionId)).executionMode
+            } catch {
+              return undefined
+            }
+            const route = await admin.toolRoute({ sessionId, tool, mode })
+            if (!route.allowed) return { allowed: false as const, code: route.code, reason: route.reason }
+            if (route.placement !== 'in-process') {
+              return { allowed: false as const, code: 'EXEC_UNAVAILABLE', reason: '放置结果没有可用执行端' }
+            }
+            if (tool === 'skill') return { allowed: true as const, host: skillExecHost }
+            if (admin.isConnectorTool(tool)) {
+              if (mcpExecHost === undefined) {
+                return { allowed: false as const, code: 'EXEC_UNAVAILABLE', reason: 'MCP 执行端未装配' }
+              }
+              return { allowed: true as const, host: mcpExecHost }
+            }
+            if (execHost === undefined) {
+              return { allowed: false as const, code: 'EXEC_UNAVAILABLE', reason: '没有匹配的进程内执行端' }
+            }
+            return { allowed: true as const, host: execHost }
+          },
+          toolPolicy: {
+            authorize: async (input: KernelToolAuthorization) => {
+              const admin = adminRef.current
+              if (admin === null) {
+                return { decision: 'deny' as const, code: 'ADMIN_DISABLED', reason: '治理域未启用，工具调用不可用' }
+              }
+              return admin.authorizeToolCall({
+                sessionId: input.sessionId,
+                callId: input.callId,
+                tool: input.tool,
+                trustLevel: input.trust,
+                placement: input.placement,
+                paramsSummary: summarizeToolArgs(input.args),
+              })
+            },
+            // 审批挂起（G3a）：真正 suspend 当前 turn，人工决策后恢复同一个调用。
+            awaitDecision: async (input: KernelApprovalWait) => {
+              const admin = adminRef.current
+              if (admin === null) return 'unavailable' as const
+              const result = await admin.waitApprovalDecision({
+                approvalId: input.approvalId,
+                ...(input.signal === undefined ? {} : { signal: input.signal }),
+              })
+              return result.outcome
+            },
+            record: async (input: KernelToolResult) => {
+              const admin = adminRef.current
+              if (admin === null) return
+              await admin.recordToolResult({
+                sessionId: input.sessionId,
+                callId: input.callId,
+                tool: input.tool,
+                ok: input.ok,
+                summary: input.summary,
+                paramsSummary: input.paramsSummary,
+                ...(input.errorCode === undefined ? {} : { errorCode: input.errorCode }),
+                durationMs: input.durationMs,
+              })
+            },
+          },
+        }
+      : {}),
+    ...(adminEnabled ? { skillPort } : {}),
     logger: log,
+  })
+
+  // MCP 执行端：治理域签发/消费工具级短期令牌，调用转发到内核连接池。
+  mcpExecHost = new McpToolExecHost({
+    resolve: (tool) => {
+      const entry = adminRef.current?.connectorToolCatalog().find((item) => item.name === tool)
+      return entry === undefined ? undefined : { connectorId: entry.connectorId }
+    },
+    call: async ({ connectorId, tool, args, signal }) => {
+      const runtime = await resolveMcpRuntime()
+      return runtime.invoke(connectorId, tool, args, signal)
+    },
+    issueToken: (input) => adminRef.current?.issueConnectorToolToken(input),
+    consumeToken: (tokenId, input) => adminRef.current?.consumeConnectorToolToken(tokenId, input) ?? false,
   })
 
   const governance = adminEnabled
@@ -133,6 +338,7 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
     ...(options.leaseTtlMs === undefined ? {} : { leaseTtlMs: options.leaseTtlMs }),
     logger: log,
     readOnly: () => adminRef.current?.isReadOnly() === true,
+    ...(toolCatalog === undefined ? {} : { toolCatalog }),
     ...(adminEnabled
       ? {
           guard: {
@@ -159,6 +365,12 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
       ...(options.admin?.secretKey === undefined ? {} : { secretKey: options.admin.secretKey }),
       logger: log,
     })
+    // stdio 命令白名单：显式配置 > 环境变量 > 只允许 node（MCP 生态默认启动器）。
+    const allowedCommands = new Set(
+      (options.mcp?.allowedCommands ?? (process.env['POBUDDY_MCP_ALLOWED_COMMANDS'] ?? 'node').split(','))
+        .map((item) => basename(item.trim()))
+        .filter((item) => item.length > 0),
+    )
     admin = new GovernanceService({
       store: governance,
       sessions: {
@@ -172,15 +384,47 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
       commands: {
         cancel: (sessionId) => plane.cancel(sessionId),
         archive: (sessionId) => plane.archiveSession(sessionId),
+        declareTool: (sessionId, tool) => plane.declareTool(sessionId, tool),
       },
       kernel: { activeCount: kernel.activeCount, maxActiveSessions: kernel.maxActiveSessions },
       gatewayUrl: options.gatewayUrl,
+      ...(options.gatewayToken === undefined ? {} : { gatewayToken: options.gatewayToken }),
+      ...(options.upstreamProvider === undefined ? {} : { upstreamProvider: options.upstreamProvider }),
       devTokens,
       secrets,
+      // 专家绑定校验（E7）：发布时要求绑定工具真实存在于部署目录。
+      toolCatalog,
+      // MCP 端口：治理域只依赖接口，真实连接由内核连接池执行。
+      mcp: {
+        probe: async (spec) => (await resolveMcpRuntime()).probe(spec),
+        connect: async (spec) => (await resolveMcpRuntime()).connect(spec),
+        disconnect: async (connectorId) => {
+          if (mcpRef.current === undefined) return
+          await mcpRef.current.disconnect(connectorId)
+        },
+        status: (connectorId) => mcpRef.current?.status(connectorId) ?? 'disconnected',
+      },
+      isMcpCommandAllowed: (command) => allowedCommands.has(basename(command)) || command === process.execPath,
+      // 技能内容存储（S1）：与管理台账同目录，按内容寻址；无 dataDir 时退化内存。
+      skillContent:
+        adminDir === undefined
+          ? new MemorySkillContentStore()
+          : new FileSkillContentStore({ dir: join(adminDir, 'skills'), logger: log }),
+      ...(options.skills?.allowScripts === undefined ? {} : { allowSkillScripts: options.skills.allowScripts }),
+      // 挂载/升级后需要重新激活内核：下一次请求才会带上新的技能目录（S3）。
+      onSessionsInvalidated: (sessionIds) => {
+        for (const sessionId of sessionIds) {
+          void kernel.evict(sessionId as SessionId).catch((error: unknown) => {
+            log(`skill.invalidate_failed session=${sessionId} ${error instanceof Error ? error.message : String(error)}`)
+          })
+        }
+      },
       ...(options.admin?.token === undefined ? {} : { breakGlassTokenHash: sha256(options.admin.token) }),
       logger: log,
     })
     adminRef.current = admin
+    // 内置演示技能写入内容存储；失败只记录日志，不阻塞启动。
+    await admin.bootstrapSkills()
   }
 
   // 端侧测试形态依赖治理域（成员/只读/模型可见性）；管理台关闭时不挂载。

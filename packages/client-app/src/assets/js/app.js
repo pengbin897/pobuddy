@@ -20,17 +20,19 @@ import { button, el } from './ui/dom.js'
 import { brandMark, icon } from './ui/icons.js'
 import { closePopover, confirmAction, menuDivider, menuItem, openPopover } from './ui/menu.js'
 import { createHomeView } from './views/home.js'
+import { createConnectorsView } from './views/connectors.js'
+import { createExpertsView } from './views/experts.js'
 import { createIdentityView } from './views/identity.js'
-import { PLACEHOLDER_PAGES, createPlaceholderView } from './views/placeholder.js'
 import { createSessionDetailView } from './views/session-detail.js'
 import { createSettingsModal } from './views/settings.js'
+import { createSkillsView } from './views/skills.js'
 
 const BASE_TITLE = '警伴 · 个人控制台'
 const ROLE_LABELS = { owner: '所有者', admin: '管理员', member: '成员', viewer: '只读' }
 const NAV_ITEMS = [
-  { key: 'expert', label: '专家', icon: 'cap' },
-  { key: 'skills', label: '技能', icon: 'sparkles' },
-  { key: 'connectors', label: '连接器', icon: 'plug' },
+  { key: 'expert', label: '专家', icon: 'cap', hash: '#/expert' },
+  { key: 'skills', label: '技能', icon: 'sparkles', hash: '#/skills' },
+  { key: 'connectors', label: '连接器', icon: 'plug', hash: '#/connectors' },
 ]
 
 const root = document.getElementById('root')
@@ -732,7 +734,7 @@ function openSearch() {
       .slice(0, 8)
     const pages = [
       { label: '新建会话', hash: '#/', icon: 'squarePlus' },
-      ...NAV_ITEMS.map((item) => ({ label: item.label, hash: PLACEHOLDER_PAGES[item.key].hash, icon: item.icon })),
+      ...NAV_ITEMS.map((item) => ({ label: item.label, hash: item.hash, icon: item.icon })),
       { label: '设置', hash: '#/settings', icon: 'gear' },
     ].filter((item) => query.length === 0 || item.label.toLowerCase().includes(query))
 
@@ -854,10 +856,15 @@ function renderRoute(route) {
   if (route.name === 'detail' && route.sessionId !== null) {
     view = createSessionDetailView(ctx, route.sessionId)
     setHeader({ title: '会话', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
-  } else if (route.name === 'expert' || route.name === 'skills' || route.name === 'connectors') {
-    const config = PLACEHOLDER_PAGES[route.name]
-    view = createPlaceholderView(ctx, config)
-    setHeader({ title: config.title, readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
+  } else if (route.name === 'connectors') {
+    view = createConnectorsView(ctx)
+    setHeader({ title: '连接器', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
+  } else if (route.name === 'skills') {
+    view = createSkillsView(ctx)
+    setHeader({ title: '技能', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
+  } else if (route.name === 'expert') {
+    view = createExpertsView(ctx)
+    setHeader({ title: '专家', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
   } else {
     view = createHomeView(ctx)
     setHeader({ title: '', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })

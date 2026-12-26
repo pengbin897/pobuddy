@@ -29,10 +29,17 @@ const EXPECTATIONS: readonly Expectation[] = [
   { pkg: '@deepseek-ai/dsh-session-store', hasDefault: true, why: '提供 ctx.sessions' },
   { pkg: '@deepseek-ai/dsh-session-projection', hasDefault: true, why: '会话投影（system-prompt/agent 依赖）' },
   { pkg: '@deepseek-ai/dsh-system-prompt', hasDefault: true, why: 'system prompt 组装' },
+  // 技能包：只用注册表与渲染，不挂 dsh-tool-skill，避免工具绕过治理域挂载。
+  { pkg: '@deepseek-ai/dsh-skill', named: ['SkillRegistry', 'SkillError', 'isSkillName', 'renderSkillContent'], why: '技能注册表与正文渲染' },
   { pkg: '@deepseek-ai/dsh-tools', named: ['ToolsService'], hasDefault: true, why: '工具注册表' },
+  { pkg: '@deepseek-ai/dsh-user-approval', named: ['ApprovalService'], hasDefault: true, why: '审批接缝（G3a 挂起/恢复）' },
   { pkg: '@deepseek-ai/dsh-tool-registry-native', named: ['apply'], why: 'native 工具根注册表' },
   { pkg: '@deepseek-ai/dsh-agent', named: ['AgentRegistry'], hasDefault: true, why: 'agent 注册与作用域' },
   { pkg: '@deepseek-ai/dsh-agent-loop', hasDefault: true, why: 'agent loop' },
+  // M1：MCP 连接器只借用 McpClientHost 做配置校验与命名契约；
+  // 传输与连接池由 packages/dsh-kernel/src/mcp.ts 直连 @modelcontextprotocol/client 管理，
+  // 避免 dsh-mcp-client 的注册逻辑绕过治理域的工具登记。
+  { pkg: '@deepseek-ai/dsh-mcp-client', named: ['McpClientHost'], hasDefault: false, why: 'MCP 连接器配置校验' },
 ]
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)))

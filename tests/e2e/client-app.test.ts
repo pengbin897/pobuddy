@@ -1,3 +1,5 @@
+import { readdirSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import {
   asSessionId,
@@ -61,6 +63,18 @@ async function adminFetch(
     json = undefined
   }
   return { status: response.status, headers: response.headers, text, json }
+}
+
+/** 端侧静态资源是字面量白名单：列出目录内全部非测试脚本，用于校验无漏登记。 */
+function listClientScripts(dir: string, prefix = ''): string[] {
+  const out: string[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.endsWith('.test.js')) continue
+    const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+    if (entry.isDirectory()) out.push(...listClientScripts(`${dir}/${entry.name}`, relative))
+    else if (entry.name.endsWith('.js')) out.push(relative)
+  }
+  return out
 }
 
 async function createSession(test: TestPlatform, member = 'u-chen', body: Record<string, unknown> = {}): Promise<any> {
@@ -127,6 +141,15 @@ describe('2.1 端侧工作台（WebUI 测试形态）', () => {
       const css = await fetch(`${test.platform.url}/app/assets/app.css`)
       expect(css.status).toBe(200)
       expect(css.headers.get('content-type')).toContain('text/css')
+
+      // 新增视图/模块必须同步登记 ASSET_FILES，否则线上 404。
+      const scripts = listClientScripts(fileURLToPath(new URL('../../packages/client-app/src/assets/js', import.meta.url)))
+      expect(scripts).toContain('views/connectors.js')
+      expect(scripts).toContain('views/skills.js')
+      for (const script of scripts) {
+        const asset = await fetch(`${test.platform.url}/app/assets/js/${script}`)
+        expect(asset.status, script).toBe(200)
+      }
 
       const unknown = await fetch(`${test.platform.url}/app/assets/%2e%2e%2f%2e%2e%2fpackage.json`)
       expect(unknown.status).toBe(404)

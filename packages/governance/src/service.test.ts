@@ -16,10 +16,24 @@ import {
   type WriterLease,
 } from '@pobuddy/protocol'
 import { GovernanceService } from './service.ts'
+import { MemorySkillContentStore, type SkillContentStore } from './skill-content.ts'
 import { GovernanceStore } from './store.ts'
 import type { RequestContext } from './types.ts'
 
 const T0 = Date.parse('2026-12-23T00:00:00.000Z')
+
+function skillMarkdown(name: string, marker = 'MARK'): string {
+  return [
+    '---',
+    `name: ${name}`,
+    `description: ${name} 测试技能`,
+    'category: 测试',
+    '---',
+    '',
+    `# ${marker}`,
+    '',
+  ].join('\n')
+}
 
 class FakeSessions {
   readonly documents = new Map<string, SessionDocument>()
@@ -125,7 +139,13 @@ interface Harness {
   ctx: (token: string) => Promise<RequestContext>
 }
 
-async function harness(): Promise<Harness> {
+async function harness(
+  overrides: {
+    skillContent?: SkillContentStore
+    onSessionsInvalidated?: (sessionIds: readonly string[]) => void
+    toolCatalog?: { has(name: string): boolean; names?: () => readonly string[] }
+  } = {},
+): Promise<Harness> {
   const clock = { now: T0 }
   const sessions = new FakeSessions()
   const store = await GovernanceStore.open({
@@ -149,6 +169,11 @@ async function harness(): Promise<Harness> {
     kernel: { activeCount: 2, maxActiveSessions: 128 },
     devTokens: true,
     now: () => clock.now,
+    ...(overrides.skillContent === undefined ? {} : { skillContent: overrides.skillContent }),
+    ...(overrides.onSessionsInvalidated === undefined
+      ? {}
+      : { onSessionsInvalidated: overrides.onSessionsInvalidated }),
+    ...(overrides.toolCatalog === undefined ? {} : { toolCatalog: overrides.toolCatalog }),
   })
   // 演示台账初始没有密钥；给种子 Provider 配上密钥，使模型进入“就绪”状态。
   const boot = await service.login('dev-owner-token')
@@ -391,6 +416,77 @@ describe('治理域：审批 fail-closed', () => {
     expect(request.status).toBe('approved')
     expect(request.decidedBy).toBe('policy')
   })
+
+  it('挂起等待：批准后恢复执行，拒绝后不执行', async () => {
+    const h = await harness()
+    h.sessions.add('sess-w')
+    const member = await h.ctx('dev-member-token')
+    const admin = await h.ctx('dev-admin-token')
+
+    const first = await h.service.reportApproval(member, {
+      sessionId: 'sess-w',
+      callId: 'call-w1',
+      tool: 'fs.write',
+      trustLevel: 'device',
+      paramsSummary: 'write /Users/chen/project/a.ts',
+    })
+    const approvedWaiter = h.service.waitApprovalDecision({ approvalId: first.id, pollMs: 25 })
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    await h.service.decideApproval(admin, first.id, { decision: 'approve', reason: '允许一次写入' })
+    await expect(approvedWaiter).resolves.toMatchObject({ approvalId: first.id, outcome: 'approved' })
+
+    const second = await h.service.reportApproval(member, {
+      sessionId: 'sess-w',
+      callId: 'call-w2',
+      tool: 'fs.write',
+      trustLevel: 'device',
+      paramsSummary: 'write /Users/chen/project/b.ts',
+    })
+    const deniedWaiter = h.service.waitApprovalDecision({ approvalId: second.id, pollMs: 25 })
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    await h.service.decideApproval(admin, second.id, { decision: 'deny', reason: '不允许' })
+    await expect(deniedWaiter).resolves.toMatchObject({ outcome: 'denied', reason: '不允许' })
+
+    const authorize = h.store.listAudit({ action: 'tool.authorize' })
+    expect(authorize.total).toBeGreaterThanOrEqual(2)
+  })
+
+  it('挂起等待：超时按 fail-closed 落 expired，取消则撤回审批', async () => {
+    const h = await harness()
+    h.sessions.add('sess-w2')
+    const member = await h.ctx('dev-member-token')
+
+    const timed = await h.service.reportApproval(member, {
+      sessionId: 'sess-w2',
+      callId: 'call-w3',
+      tool: 'fs.write',
+      trustLevel: 'device',
+      paramsSummary: 'write a',
+    })
+    const timedWaiter = h.service.waitApprovalDecision({ approvalId: timed.id, pollMs: 25 })
+    h.clock.now += 1_000_000
+    await expect(timedWaiter).resolves.toMatchObject({ outcome: 'expired' })
+    expect(h.store.state.approvals.find((item) => item.id === timed.id)?.status).toBe('expired')
+    expect(h.store.listAudit({ action: 'approval.timeout' }).total).toBe(1)
+
+    const cancelled = await h.service.reportApproval(member, {
+      sessionId: 'sess-w2',
+      callId: 'call-w4',
+      tool: 'fs.write',
+      trustLevel: 'device',
+      paramsSummary: 'write b',
+    })
+    const controller = new AbortController()
+    const cancelledWaiter = h.service.waitApprovalDecision({
+      approvalId: cancelled.id,
+      signal: controller.signal,
+      pollMs: 25,
+    })
+    controller.abort()
+    await expect(cancelledWaiter).resolves.toMatchObject({ outcome: 'cancelled' })
+    expect(h.store.state.approvals.find((item) => item.id === cancelled.id)?.status).toBe('denied')
+    expect(h.store.listAudit({ action: 'approval.cancelled' }).total).toBe(1)
+  })
 })
 
 describe('治理域：门禁与降级', () => {
@@ -571,5 +667,373 @@ describe('治理域：配额与审计导出', () => {
     const download = await h.service.downloadExport(owner, String(record.id))
     expect(download.content.split('\n').filter(Boolean).length).toBe(record.count)
     expect(h.store.listAudit({ action: 'audit.export.download' }).total).toBe(1)
+  })
+})
+
+describe('治理域：技能包（S1–S7）', () => {
+  it('内容寻址 + 签名：加载通过；blob 被替换后校验与加载都 fail-closed', async () => {
+    const content = new MemorySkillContentStore()
+    const h = await harness({ skillContent: content })
+    const owner = await h.ctx('dev-owner-token')
+    h.sessions.add('sess-skill', { owner: 'u-owner' })
+
+    const skill = await h.service.createSkill(owner, {
+      version: '1.0.0',
+      markdown: skillMarkdown('audit-demo', 'BODY-V1'),
+      status: 'published',
+      visibility: { allMembers: true },
+    })
+    expect(skill).toMatchObject({ verified: true, status: 'published', latestVersion: '1.0.0' })
+    expect(skill.contentRef).toBe(skill.checksum)
+
+    const verified = await h.service.verifySkill(owner, skill.id)
+    expect(verified).toMatchObject({ ok: true, signatureValid: true, fileCount: 1 })
+
+    await h.service.mountResource(owner, skill.id, { sessionId: 'sess-skill' })
+    const catalog = await h.service.sessionSkillCatalog('sess-skill')
+    expect(catalog.map((entry) => entry.name)).toEqual(['audit-demo'])
+    const loaded = await h.service.loadSessionSkill('sess-skill', 'audit-demo')
+    expect(loaded.body).toContain('BODY-V1')
+    expect(h.store.listAudit({ action: 'skill.load', result: 'allowed' }).total).toBe(1)
+
+    // 篡改：同一引用下的内容被替换，重算校验和必然不一致。
+    const blobs = (content as unknown as { blobs: Map<string, { entry: string; files: Record<string, string> }> }).blobs
+    blobs.set(String(skill.contentRef), {
+      entry: 'SKILL.md',
+      files: { 'SKILL.md': skillMarkdown('audit-demo', 'EVIL') },
+    })
+    const broken = await h.service.verifySkill(owner, skill.id)
+    expect(broken.ok).toBe(false)
+    expect(broken.issues.join(' ')).toMatch(/篡改/)
+    await expect(h.service.loadSessionSkill('sess-skill', 'audit-demo')).rejects.toMatchObject({
+      code: 'SKILL_INTEGRITY_FAILED',
+    })
+    expect(h.store.listAudit({ action: 'skill.load', result: 'failure' }).total).toBe(1)
+  })
+
+  it('发布新版本需确认；锁定会话不变、follow-latest 跟新并触发内核重建', async () => {
+    const invalidated: string[] = []
+    const h = await harness({ onSessionsInvalidated: (sessionIds) => invalidated.push(...sessionIds) })
+    const owner = await h.ctx('dev-owner-token')
+    h.sessions.add('sess-locked', { owner: 'u-owner' })
+    h.sessions.add('sess-latest', { owner: 'u-owner' })
+
+    const skill = await h.service.createSkill(owner, {
+      version: '1.0.0',
+      markdown: skillMarkdown('up-demo', 'BODY-V1'),
+      status: 'published',
+      visibility: { allMembers: true },
+    })
+    await h.service.mountResource(owner, skill.id, { sessionId: 'sess-locked' })
+    await h.service.mountResource(owner, skill.id, { sessionId: 'sess-latest', mode: 'follow-latest' })
+    // 挂载本身也会触发重建；这里只关心升级这次的影响面。
+    invalidated.length = 0
+
+    await expect(
+      h.service.publishSkillVersion(owner, skill.id, {
+        version: '2.0.0',
+        markdown: skillMarkdown('up-demo', 'BODY-V2'),
+      }),
+    ).rejects.toMatchObject({ code: 'ADMIN_CONFLICT' })
+
+    const published = await h.service.publishSkillVersion(owner, skill.id, {
+      version: '2.0.0',
+      markdown: skillMarkdown('up-demo', 'BODY-V2'),
+      acknowledge: true,
+    })
+    expect([...published.affectedSessions].sort()).toEqual(['sess-latest', 'sess-locked'])
+    expect([...invalidated].sort()).toEqual(['sess-latest', 'sess-locked'])
+    expect(h.store.listAudit({ action: 'skill.upgrade', result: 'success' }).total).toBe(1)
+
+    expect((await h.service.sessionSkillCatalog('sess-locked'))[0]?.version).toBe('1.0.0')
+    expect((await h.service.sessionSkillCatalog('sess-latest'))[0]?.version).toBe('2.0.0')
+    expect((await h.service.loadSessionSkill('sess-locked', 'up-demo')).body).toContain('BODY-V1')
+    expect((await h.service.loadSessionSkill('sess-latest', 'up-demo')).body).toContain('BODY-V2')
+
+    const rolled = await h.service.rollbackSkill(owner, skill.id, { version: '1.0.0', acknowledge: true })
+    expect(rolled.skill.version).toBe('1.0.0')
+    expect((await h.service.sessionSkillCatalog('sess-latest'))[0]?.version).toBe('1.0.0')
+    expect(h.store.listAudit({ action: 'skill.rollback' }).total).toBe(1)
+  })
+
+  it('授权范围：团队可见、未授权不可见且挂载被拒并留痕；下线后目录立即剔除', async () => {
+    const h = await harness()
+    const owner = await h.ctx('dev-owner-token')
+    const chen = await h.ctx('dev-member-token')
+    h.sessions.add('sess-team', { owner: 'u-chen' })
+    h.sessions.add('sess-he', { owner: 'u-he' })
+
+    const skill = await h.service.createSkill(owner, {
+      version: '1.0.0',
+      markdown: skillMarkdown('team-skill', 'TEAM'),
+      status: 'published',
+      visibility: { teamIds: ['team-case'] },
+    })
+
+    const chenView = await h.service.listMemberResources('u-chen')
+    expect(chenView.resources.map((resource) => resource.id)).not.toContain(skill.id)
+    await expect(h.service.mountResource(chen, skill.id, { sessionId: 'sess-team' })).rejects.toMatchObject({
+      code: 'RESOURCE_NOT_FOUND',
+    })
+    expect(h.store.listAudit({ action: 'resource.mount', result: 'denied' }).total).toBe(1)
+    await expect(
+      h.service.resolveSkillSelection(chen, 'u-chen', [skill.id]),
+    ).rejects.toMatchObject({ code: 'RESOURCE_NOT_AUTHORIZED' })
+
+    const heView = await h.service.listMemberResources('u-he')
+    expect(heView.resources.map((resource) => resource.id)).toContain(skill.id)
+    await h.service.mountResource(owner, skill.id, { sessionId: 'sess-he' })
+    expect(await h.service.sessionSkillCatalog('sess-he')).toHaveLength(1)
+
+    await h.service.updateSkill(owner, skill.id, { status: 'offline' })
+    expect(await h.service.sessionSkillCatalog('sess-he')).toEqual([])
+    await expect(h.service.loadSessionSkill('sess-he', 'team-skill')).rejects.toMatchObject({
+      code: 'SKILL_NOT_MOUNTED',
+    })
+  })
+
+  it('草稿技能不能挂载；工具描述带清单与枚举', async () => {
+    const h = await harness()
+    const owner = await h.ctx('dev-owner-token')
+    h.sessions.add('sess-draft', { owner: 'u-owner' })
+
+    const draft = await h.service.createSkill(owner, {
+      version: '0.1.0',
+      markdown: skillMarkdown('draft-demo', 'DRAFT'),
+      visibility: { allMembers: true },
+    })
+    expect(draft.status).toBe('draft')
+    await expect(h.service.mountResource(owner, draft.id, { sessionId: 'sess-draft' })).rejects.toMatchObject({
+      code: 'RESOURCE_OFFLINE',
+    })
+    expect(await h.service.skillToolDescriptor('sess-draft')).toBeUndefined()
+
+    await h.service.updateSkill(owner, draft.id, { status: 'published' })
+    await h.service.mountResource(owner, draft.id, { sessionId: 'sess-draft' })
+    const descriptor = await h.service.skillToolDescriptor('sess-draft')
+    expect(descriptor?.name).toBe('skill')
+    expect(descriptor?.description).toContain('draft-demo')
+    expect(descriptor?.parameters).toMatchObject({
+      properties: { name: { enum: ['draft-demo'] } },
+      required: ['name'],
+    })
+  })
+
+  it('通用资源登记拒绝技能包，避免覆盖内容引用与版本记录', async () => {
+    const h = await harness()
+    const owner = await h.ctx('dev-owner-token')
+    await expect(
+      h.service.upsertResource(owner, { name: 'legacy-skill', kind: 'skill', version: '1.0.0' }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+
+    const skill = await h.service.createSkill(owner, {
+      version: '1.0.0',
+      markdown: skillMarkdown('kept-skill', 'KEEP'),
+      status: 'published',
+    })
+    await expect(
+      h.service.upsertResource(owner, { id: skill.id, name: skill.name, kind: 'skill', version: '9.9.9' }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+    const kept = h.store.state.resources.find((item) => item.id === skill.id)
+    expect(kept?.version).toBe('1.0.0')
+    expect(kept?.versions).toHaveLength(1)
+    expect(kept?.contentRef).toBe(skill.contentRef)
+  })
+})
+
+describe('治理域：专家（E1–E8）', () => {
+  const config = (overrides: Record<string, unknown> = {}): never =>
+    ({ modelId: 'deepseek-chat', systemPrompt: '你是测试专家', ...overrides }) as never
+
+  it('草稿 → 发布：版本冻结、已发布不可原地改配置、删除只允许未发布草稿', async () => {
+    const h = await harness()
+    const owner = await h.ctx('dev-owner-token')
+    const created = await h.service.createExpert(owner, {
+      displayName: '测试专家',
+      config: config(),
+    })
+    expect(created).toMatchObject({ status: 'draft', version: '1.0.0', publishedVersion: null })
+    expect(created.versions).toEqual([])
+    expect(h.store.listAudit({ action: 'expert.create' }).total).toBe(1)
+
+    const published = await h.service.publishExpert(owner, created.id, { message: '首次发布' })
+    expect(published).toMatchObject({ status: 'published', version: '1.0.0', publishedVersion: '1.0.0' })
+    expect(published.versionHistory).toHaveLength(1)
+    expect(published.versionHistory[0]).toMatchObject({ current: true, modelId: 'deepseek-chat' })
+
+    // 已发布：配置变更必须走新版本，元数据仍可更新。
+    await expect(
+      h.service.updateExpert(owner, created.id, {
+        config: config({ systemPrompt: '原地覆盖' }),
+      }),
+    ).rejects.toMatchObject({ code: 'ADMIN_CONFLICT' })
+    const renamed = await h.service.updateExpert(owner, created.id, { displayName: '测试专家 2', featured: true })
+    expect(renamed.displayName).toBe('测试专家 2')
+    expect(renamed.featured).toBe(true)
+
+    // 重复版本号拒绝；新版本不改写历史快照。
+    await expect(
+      h.service.publishExpert(owner, created.id, { version: '1.0.0', config: config() }),
+    ).rejects.toMatchObject({ code: 'ADMIN_CONFLICT' })
+    const v2 = await h.service.publishExpert(owner, created.id, {
+      version: '1.1.0',
+      message: '升级口径',
+      config: config({ systemPrompt: '新版提示' }),
+    })
+    expect(v2.versionHistory[0]?.current).toBe(true)
+    expect(v2.versions.find((version) => version.version === '1.0.0')?.config.systemPrompt).toBe('你是测试专家')
+    expect(v2.versions.find((version) => version.version === '1.1.0')?.config.systemPrompt).toBe('新版提示')
+    expect(h.store.listAudit({ action: 'expert.publish' }).total).toBe(2)
+
+    await expect(h.service.deleteExpert(owner, created.id)).rejects.toMatchObject({ code: 'ADMIN_CONFLICT' })
+
+    const draftOnly = await h.service.createExpert(owner, { displayName: '可删草稿', config: config() })
+    expect(await h.service.deleteExpert(owner, draftOnly.id)).toEqual({ deleted: true })
+    expect(h.store.listAudit({ action: 'expert.delete' }).total).toBe(1)
+  })
+
+  it('配置校验：空提示、未知模型、未发布技能、未知工具都在写入前拒绝', async () => {
+    const h = await harness({
+      toolCatalog: { has: (name) => name === 'platform.echo', names: () => ['platform.echo'] },
+    })
+    const owner = await h.ctx('dev-owner-token')
+    await expect(
+      h.service.createExpert(owner, { displayName: '空提示', config: config({ systemPrompt: '   ' }) }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+    await expect(
+      h.service.createExpert(owner, { displayName: '未知模型', config: config({ modelId: 'missing-model' }) }),
+    ).rejects.toMatchObject({ code: 'MODEL_NOT_FOUND' })
+    await expect(
+      h.service.createExpert(owner, { displayName: '未知工具', config: config({ tools: ['nope'] }) }),
+    ).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+
+    const draftSkill = await h.service.createSkill(owner, {
+      version: '0.1.0',
+      markdown: skillMarkdown('expert-draft-skill'),
+    })
+    await expect(
+      h.service.createExpert(owner, { displayName: '绑定草稿技能', config: config({ skills: [draftSkill.id] }) }),
+    ).rejects.toMatchObject({ code: 'ADMIN_CONFLICT' })
+  })
+
+  it('端侧目录：广场只给已发布且授权；我的含草稿；团队授权与详情脱敏', async () => {
+    const h = await harness()
+    const owner = await h.ctx('dev-owner-token')
+    const expert = await h.service.createExpert(owner, {
+      displayName: '团队专家',
+      config: config({ systemPrompt: '团队专用提示' }),
+      visibility: { teamIds: ['team-case'] },
+    })
+
+    // 草稿不进入任何人的广场。
+    expect((await h.service.listMemberExperts('u-he')).experts.map((item) => item.id)).not.toContain(expert.id)
+    await h.service.publishExpert(owner, expert.id)
+
+    expect((await h.service.listMemberExperts('u-he')).experts.map((item) => item.id)).toContain(expert.id)
+    expect((await h.service.listMemberExperts('u-chen')).experts.map((item) => item.id)).not.toContain(expert.id)
+    const categories = (await h.service.listMemberExperts('u-he')).categories
+    expect(categories).toContain('通用')
+
+    const mine = await h.service.listMemberExperts('u-owner', { filter: 'mine' })
+    expect(mine.experts.map((item) => item.id)).toContain(expert.id)
+
+    const detail = await h.service.memberExpertDetail('u-he', expert.id)
+    expect(detail.systemPrompt).toBeNull()
+    expect(detail.visibilityNote).toContain('授权')
+    const own = await h.service.memberExpertDetail('u-owner', expert.id)
+    expect(own.systemPrompt).toBe('团队专用提示')
+    expect(own.versions[0]).toMatchObject({ version: '1.0.0', current: true })
+
+    await expect(h.service.memberExpertDetail('u-chen', expert.id)).rejects.toMatchObject({
+      code: 'EXPERT_NOT_FOUND',
+    })
+  })
+
+  it('会话解析：草稿 / 下架 / 越权 / 绑定技能未授权都 fail-closed 并留痕', async () => {
+    const h = await harness()
+    const owner = await h.ctx('dev-owner-token')
+    const expert = await h.service.createExpert(owner, {
+      displayName: '受限专家',
+      config: config(),
+    })
+    await expect(h.service.resolveExpertForSession(owner, 'u-owner', expert.id)).rejects.toMatchObject({
+      code: 'EXPERT_NOT_READY',
+    })
+
+    await h.service.publishExpert(owner, expert.id)
+    await expect(h.service.resolveExpertForSession(owner, 'u-chen', expert.id)).rejects.toMatchObject({
+      code: 'EXPERT_NOT_AUTHORIZED',
+    })
+
+    await h.service.offlineExpert(owner, expert.id)
+    await expect(h.service.resolveExpertForSession(owner, 'u-owner', expert.id)).rejects.toMatchObject({
+      code: 'EXPERT_OFFLINE',
+    })
+    expect(h.store.listAudit({ action: 'expert.use', result: 'denied' }).total).toBeGreaterThanOrEqual(3)
+
+    // 专家全员可见，但绑定技能只授权 team-case：u-chen（team-patrol）仍被拒。
+    const skill = await h.service.createSkill(owner, {
+      version: '1.0.0',
+      markdown: skillMarkdown('case-only-skill'),
+      status: 'published',
+      visibility: { teamIds: ['team-case'] },
+    })
+    const limited = await h.service.createExpert(owner, {
+      displayName: '技能受限专家',
+      config: config({ skills: [skill.id] }),
+      visibility: { allMembers: true },
+    })
+    await h.service.publishExpert(owner, limited.id)
+    await expect(h.service.resolveExpertForSession(owner, 'u-chen', limited.id)).rejects.toMatchObject({
+      code: 'SKILL_NOT_AUTHORIZED',
+    })
+    const resolved = await h.service.resolveExpertForSession(owner, 'u-he', limited.id)
+    expect(resolved.skills.map((resource) => resource.id)).toEqual([skill.id])
+  })
+
+  it('绑定统计与版本引用：bind 累加使用量，sessionExpertRef 读 Document 绑定', async () => {
+    const h = await harness()
+    const owner = await h.ctx('dev-owner-token')
+    const expert = await h.service.createExpert(owner, {
+      displayName: '统计专家',
+      config: config(),
+      visibility: { allMembers: true },
+    })
+    await h.service.publishExpert(owner, expert.id)
+    const resolved = await h.service.resolveExpertForSession(owner, 'u-chen', expert.id)
+
+    const document = h.sessions.add('sess-expert', { owner: 'u-chen' })
+    h.sessions.documents.set('sess-expert', { ...document, expert: { id: expert.id, version: '1.0.0' } })
+    await h.service.bindExpertOnCreate(owner, 'sess-expert', 'u-chen', resolved)
+
+    expect(await h.service.sessionExpertRef('sess-expert')).toMatchObject({
+      id: expert.id,
+      version: '1.0.0',
+      displayName: '统计专家',
+    })
+    expect(h.service.expertRefOf(undefined)).toBeNull()
+    const listed = h.service.listExperts()['experts'] as {
+      id: string
+      sessionCount: number
+      uniqueMemberCount: number
+    }[]
+    const row = listed.find((item) => item.id === expert.id)
+    expect(row).toMatchObject({ sessionCount: 1, uniqueMemberCount: 1 })
+    expect(h.store.listAudit({ action: 'expert.bind', sessionId: 'sess-expert' }).total).toBe(1)
+  })
+
+  it('RBAC：成员与只读角色不能走管理端创建或发布专家', async () => {
+    const h = await harness()
+    const chen = await h.ctx('dev-member-token')
+    const viewer = await h.ctx('dev-viewer-token')
+    await expect(h.service.createExpert(chen, { displayName: 'x', config: config() })).rejects.toMatchObject({
+      code: 'ADMIN_FORBIDDEN',
+    })
+    await expect(h.service.createExpert(viewer, { displayName: 'x', config: config() })).rejects.toMatchObject({
+      code: 'ADMIN_FORBIDDEN',
+    })
+    const owner = await h.ctx('dev-owner-token')
+    const expert = await h.service.createExpert(owner, { displayName: '权限专家', config: config() })
+    await expect(h.service.publishExpert(chen, expert.id)).rejects.toMatchObject({ code: 'ADMIN_FORBIDDEN' })
   })
 })

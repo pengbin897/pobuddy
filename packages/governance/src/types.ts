@@ -1,4 +1,4 @@
-import type { JsonValue } from '@pobuddy/protocol'
+import type { JsonObject, JsonValue } from '@pobuddy/protocol'
 
 /** 管理台角色（功能清单 §2 成员管理）。权限矩阵见 rbac.ts。 */
 export type AdminRole = 'owner' | 'admin' | 'member' | 'viewer'
@@ -26,6 +26,11 @@ export type Permission =
   | 'audit:export'
   | 'resources:read'
   | 'resources:write'
+  | 'experts:read'
+  | 'experts:write'
+  | 'experts:publish'
+  | 'connectors:read'
+  | 'connectors:write'
   | 'approvals:read'
   | 'approvals:decide'
   | 'artifacts:read'
@@ -54,6 +59,8 @@ export interface Member {
   readonly createdAt: string
   readonly updatedAt: string
   readonly lastLoginAt: string | null
+  /** 所属团队（S5 授权范围的 team 维度）；缺省表示不加入任何团队。 */
+  readonly teams?: readonly string[]
 }
 
 export interface IdentityConfig {
@@ -390,6 +397,8 @@ export interface ApprovalRequest {
   readonly decidedAt: string | null
   readonly decidedBy: string | null
   readonly decisionReason: string | null
+  /** 审批被实际消费的时间；非空表示一次性授权已用完（G3）。 */
+  readonly redeemedAt?: string | null
   readonly resultSummary: string | null
   readonly evidence: Evidence
   readonly highCompliance: boolean
@@ -429,16 +438,167 @@ export interface CleanupTask {
 }
 
 export type ResourceKind = 'skill' | 'knowledge' | 'prompt'
+export type ResourceStatus = 'draft' | 'published' | 'offline'
 
+/** 资源授权范围（S5）：默认不授权任何成员，与模型/连接器可见性同一模式。 */
+export interface ResourceVisibility {
+  readonly allMembers: boolean
+  readonly memberIds: readonly string[]
+  readonly teamIds: readonly string[]
+}
+
+/** 技能包内的一个文件；`hash` 是内容 SHA-256，用于逐文件完整性展示。 */
+export interface SkillFileEntry {
+  readonly path: string
+  readonly size: number
+  readonly hash: string
+}
+
+/**
+ * 一个已发布技能版本（S1/S6）。
+ *
+ * `checksum` 是整包内容的 SHA-256（内容寻址根），`signature` 是服务端签名，
+ * 两者都在加载时重算校验：内容被篡改或版本被替换都会失败，不会静默加载。
+ */
+export interface SkillVersion {
+  readonly version: string
+  readonly checksum: string
+  readonly signature: string
+  readonly size: number
+  readonly entry: string
+  readonly files: readonly SkillFileEntry[]
+  readonly message: string
+  readonly createdAt: string
+  readonly createdBy: string
+}
+
+/** 技能调用面（与 `dsh-skill` 的 invocation 语义一致）。 */
+export interface SkillInvocation {
+  readonly modelInvocable: boolean
+  readonly userInvocable: boolean
+}
+
+export interface SkillStats {
+  readonly loads: number
+  readonly lastLoadedAt: string | null
+}
+
+/**
+ * 共享资源台账。
+ *
+ * `kind === 'skill'` 时额外携带技能包内容元数据（版本历史、内容寻址引用、签名、
+ * 授权范围与调用统计）；知识库 / 提示词仍只做登记。技能正文不落快照，
+ * 只存内容寻址引用，由 `SkillContentStore` 托管。
+ */
 export interface SharedResource {
   readonly id: string
   readonly name: string
   readonly kind: ResourceKind
   readonly version: string
-  readonly status: 'published' | 'offline'
+  readonly status: ResourceStatus
   readonly checksum: string
   readonly updatedAt: string
   readonly origin: Origin
+  readonly displayName?: string
+  readonly description?: string
+  readonly whenToUse?: string | null
+  readonly category?: string | null
+  readonly tags?: readonly string[]
+  readonly visibility?: ResourceVisibility
+  /** 内容寻址根（整包 SHA-256）；知识库/提示词为 null。 */
+  readonly contentRef?: string | null
+  /** 技能入口文件，固定 `SKILL.md`。 */
+  readonly entry?: string
+  /** 是否声明包含可执行脚本；true 时默认拒绝发布（S7 fail-closed）。 */
+  readonly scripts?: boolean
+  readonly invocation?: SkillInvocation
+  readonly versions?: readonly SkillVersion[]
+  readonly stats?: SkillStats
+}
+
+/** 管理端技能列表行。 */
+export interface SkillView extends SharedResource {
+  readonly mountCount: number
+  readonly authorizedMemberCount: number
+  readonly verified: boolean
+  readonly latestVersion: string
+  readonly contentBytes: number
+}
+
+/** 会话解析后的技能目录条目（模型可见摘要）。 */
+export interface SkillCatalogEntry {
+  readonly resourceId: string
+  readonly mountId: string
+  readonly name: string
+  readonly displayName: string
+  readonly description: string
+  readonly whenToUse: string | null
+  readonly version: string
+  readonly checksum: string
+  readonly mode: 'locked' | 'follow-latest'
+}
+
+/** 技能加载结果（经校验后才返回给模型）。 */
+export interface SkillContent {
+  readonly resourceId: string
+  readonly name: string
+  readonly displayName: string
+  readonly description: string
+  readonly whenToUse: string | null
+  readonly version: string
+  readonly checksum: string
+  readonly entry: string
+  readonly body: string
+  readonly files: readonly SkillFileEntry[]
+}
+
+/** 端侧可见资源（不含内容引用、签名内部细节与其他成员授权列表）。 */
+export interface MemberResourceView {
+  readonly id: string
+  readonly name: string
+  readonly displayName: string
+  readonly kind: ResourceKind
+  readonly description: string
+  readonly category: string | null
+  readonly tags: readonly string[]
+  readonly version: string
+  readonly status: ResourceStatus
+  readonly mounted: boolean
+  readonly mountId: string | null
+  readonly mountMode: 'locked' | 'follow-latest' | null
+  readonly mountedVersion: string | null
+  readonly upgradeAvailable: boolean
+  readonly loadCount: number
+  readonly updatedAt: string
+}
+
+/** 会话摘要里的资源引用（design/端侧APP详细设计.md §4.3 ResourceRef）。 */
+export interface SessionResourceRef {
+  readonly resourceId: string
+  readonly name: string
+  readonly displayName: string
+  readonly type: ResourceKind
+  readonly version: string
+  readonly mountPolicy: 'pinned' | 'follow-latest'
+  readonly upgradeAvailable: boolean
+}
+
+export interface SkillVerification {
+  readonly resourceId: string
+  readonly version: string
+  readonly ok: boolean
+  readonly checksum: string
+  readonly recomputed: string | null
+  readonly signatureValid: boolean
+  readonly fileCount: number
+  readonly size: number
+  readonly issues: readonly string[]
+}
+
+/** 技能新版本发布 / 回滚结果：影响面清单与通知一致（S6）。 */
+export interface SkillUpgradeResult {
+  readonly skill: SkillView
+  readonly affectedSessions: readonly string[]
 }
 
 export interface MountPolicy {
@@ -456,6 +616,321 @@ export interface ResourceMount {
   readonly mode: 'locked' | 'follow-latest'
   readonly mountedAt: string
   readonly origin: Origin
+}
+
+// ── 专家 / 自定义 Agent（E1–E8，契约见 design/端侧APP详细设计.md §4.9）──────
+
+export type ExpertStatus = 'draft' | 'published' | 'offline'
+
+/** 专家授权范围：默认不授权任何成员，与模型/连接器/资源同一模式。 */
+export interface ExpertVisibility {
+  readonly allMembers: boolean
+  readonly memberIds: readonly string[]
+  readonly teamIds: readonly string[]
+}
+
+/**
+ * 专家运行配置（一次发布的冻结快照）。
+ *
+ * `skills`/`knowledge` 只存资源 ID：技能正文仍由内容寻址存储托管，
+ * 知识库当前只做登记（不注入内容），端侧与管理端都按 ID 反查展示。
+ */
+export interface ExpertConfig {
+  readonly modelId: string
+  readonly systemPrompt: string
+  /** 声明的工具名（必须命中部署工具目录）。 */
+  readonly tools: readonly string[]
+  readonly skills: readonly string[]
+  readonly knowledge: readonly string[]
+  readonly reasoningEffort: string | null
+  readonly greeting: string
+  readonly starters: readonly string[]
+}
+
+export interface ExpertVersion {
+  readonly version: string
+  readonly message: string
+  readonly config: ExpertConfig
+  readonly createdAt: string
+  readonly createdBy: string
+}
+
+export interface ExpertStats {
+  readonly sessions: number
+  readonly lastUsedAt: string | null
+  /** 去重后的使用者 ID；端侧只展示计数。 */
+  readonly memberIds: readonly string[]
+}
+
+/**
+ * 专家（AgentProfile）实体。
+ *
+ * 生命周期：`draft → published → offline`；发布生成不可变 `ExpertVersion`，
+ * 会话创建时锁定版本写入 Session Document，因此后续升级/下架不影响已有会话。
+ */
+export interface AgentProfile {
+  readonly id: string
+  /** 技术名（组织内唯一），创建后不可改。 */
+  readonly name: string
+  readonly displayName: string
+  readonly description: string
+  readonly whenToUse: string
+  readonly category: string
+  readonly tags: readonly string[]
+  readonly ownerId: string
+  readonly status: ExpertStatus
+  /** 当前工作版本号；发布后与 `publishedVersion` 一致。 */
+  readonly version: string
+  /** 当前工作配置（草稿态可编辑；已发布态修改必须先发布新版本）。 */
+  readonly config: ExpertConfig
+  readonly versions: readonly ExpertVersion[]
+  readonly publishedVersion: string | null
+  readonly visibility: ExpertVisibility
+  readonly sortOrder: number
+  readonly featured: boolean
+  readonly stats: ExpertStats
+  readonly publishedAt: string | null
+  readonly offlineAt: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly origin: Origin
+}
+
+export interface ExpertVersionView {
+  readonly version: string
+  readonly message: string
+  readonly modelId: string
+  readonly skillCount: number
+  readonly toolCount: number
+  readonly createdAt: string
+  readonly createdBy: string
+  readonly current: boolean
+}
+
+export interface ExpertSkillRef {
+  readonly id: string
+  readonly name: string
+  readonly displayName: string
+  readonly version: string
+  readonly status?: ResourceStatus
+}
+
+/** 管理端专家列表行：附带所有者、绑定资源与使用量，前端不重复推导。 */
+export interface ExpertView extends AgentProfile {
+  readonly ownerName: string
+  readonly authorizedMemberCount: number
+  readonly sessionCount: number
+  readonly uniqueMemberCount: number
+  readonly boundSkills: readonly ExpertSkillRef[]
+  readonly boundKnowledge: readonly ExpertSkillRef[]
+  readonly modelDisplayName: string
+  readonly versionHistory: readonly ExpertVersionView[]
+}
+
+/** 端侧专家视图：不含他人授权名单、签名与内部运行细节。 */
+export interface MemberExpertView {
+  readonly id: string
+  readonly name: string
+  readonly displayName: string
+  readonly description: string
+  readonly whenToUse: string
+  readonly category: string
+  readonly tags: readonly string[]
+  readonly ownerId: string
+  readonly ownerName: string
+  readonly status: ExpertStatus
+  readonly version: string
+  readonly publishedVersion: string | null
+  readonly modelId: string
+  readonly modelDisplayName: string
+  readonly tools: readonly string[]
+  readonly skills: readonly ExpertSkillRef[]
+  readonly knowledge: readonly ExpertSkillRef[]
+  readonly starters: readonly string[]
+  readonly greeting: string
+  readonly sessionCount: number
+  readonly mySessionCount: number
+  readonly lastUsedAt: string | null
+  readonly mine: boolean
+  readonly canUse: boolean
+  readonly canEdit: boolean
+  readonly visibilityNote: string
+  readonly publishedAt: string | null
+  readonly updatedAt: string
+}
+
+/** 对话生成（E5）的草稿：只回显，不落库，必须显式确认后才创建实体。 */
+export interface ExpertDraft {
+  readonly name: string
+  readonly displayName: string
+  readonly description: string
+  readonly whenToUse: string
+  readonly category: string
+  readonly tags: readonly string[]
+  readonly systemPrompt: string
+  readonly starters: readonly string[]
+  readonly greeting: string
+  readonly modelId: string
+  readonly tools: readonly string[]
+  readonly skills: readonly string[]
+  readonly knowledge: readonly string[]
+  readonly reasoningEffort: string | null
+}
+
+export interface ExpertListPage {
+  readonly experts: readonly MemberExpertView[]
+  readonly categories: readonly string[]
+  readonly nextCursor: string | null
+  readonly total: number
+  readonly note: string
+}
+
+/** 会话绑定解析结果：发布快照 + 已解析绑定资源（创建会话前一次完成校验）。 */
+export interface ResolvedExpert {
+  readonly profile: AgentProfile
+  readonly version: ExpertVersion
+  readonly skills: readonly SharedResource[]
+  readonly knowledge: readonly SharedResource[]
+}
+
+export interface SessionExpertRef {
+  readonly id: string
+  readonly name: string
+  readonly displayName: string
+  readonly version: string
+}
+
+// ── 连接器 / MCP（M2–M7，契约见 design/TODO-agent-capabilities.md §4.1）─────
+
+export type ConnectorTransport = 'stdio' | 'streamable-http'
+export type ConnectorStatus = 'disconnected' | 'connected' | 'error'
+
+/** 连接器暴露的一个 MCP 工具；`name` 是模型可见名（`mcp__<server>__<raw>`）。 */
+export interface ConnectorTool {
+  readonly name: string
+  readonly rawName: string
+  readonly description: string
+  /** 参数 JSON Schema（MCP inputSchema），原样存快照供目录与模型工具定义复用。 */
+  readonly parameters: JsonObject
+  readonly enabled: boolean
+}
+
+/** 连接器授权范围：默认不授权任何成员，与模型可见性同一模式。 */
+export interface ConnectorVisibility {
+  readonly allMembers: boolean
+  readonly memberIds: readonly string[]
+  readonly teamIds: readonly string[]
+}
+
+/**
+ * MCP 连接器实体。
+ *
+ * 快照里只保存启动参数、端点与工具清单；第三方凭证明文由 `SecretStore` 托管，
+ * 记录里只留 `credentialRef` 与末 4 位 `credentialHint`，因此列表/审计/端侧都能安全下发。
+ */
+export interface McpConnector {
+  readonly id: string
+  readonly name: string
+  /** MCP 命名空间，`[A-Za-z0-9_-]{1,32}`；模型可见名前缀。 */
+  readonly serverName: string
+  readonly transport: ConnectorTransport
+  readonly command: string | null
+  readonly args: readonly string[]
+  readonly cwd: string | null
+  readonly url: string | null
+  /** 附加请求头名字；值只存 SecretStore。 */
+  readonly headerNames: readonly string[]
+  readonly toolCallTimeoutMs: number
+  readonly tools: readonly ConnectorTool[]
+  readonly status: ConnectorStatus
+  readonly enabled: boolean
+  readonly credentialRef: string | null
+  readonly credentialHint: string | null
+  readonly credentialUpdatedAt: string | null
+  readonly visibility: ConnectorVisibility
+  /** 成员级断开/吊销，优先于 visibility。 */
+  readonly revokedMemberIds: readonly string[]
+  readonly lastProbeAt: string | null
+  readonly lastProbeResult: string | null
+  readonly lastError: string | null
+  readonly createdAt: string
+  readonly updatedAt: string
+  readonly origin: Origin
+}
+
+/** 连接器列表行：附带授权人数与运行提示，前端不重复推导。 */
+export interface ConnectorView extends McpConnector {
+  readonly authorizedMemberCount: number
+  readonly toolCount: number
+  readonly connected: boolean
+}
+
+/** 测试连接结论（管理端展示用；不含端点以外的连接细节）。 */
+export interface ConnectorProbeResult {
+  readonly ok: boolean
+  readonly toolCount: number
+  readonly tools: readonly { readonly rawName: string; readonly name: string; readonly description: string }[]
+  readonly serverInfo: { readonly name: string; readonly version: string } | null
+  readonly durationMs: number
+  readonly message: string | null
+}
+
+/** 端侧可见连接器（不含命令、URL、header 名与凭证）。 */
+export interface MemberConnectorView {
+  readonly id: string
+  readonly name: string
+  readonly transport: ConnectorTransport
+  readonly status: ConnectorStatus
+  readonly toolCount: number
+  readonly tools: readonly { readonly name: string; readonly title: string; readonly description: string }[]
+  readonly credentialSet: boolean
+  readonly lastProbeAt: string | null
+  readonly authorized: boolean
+  readonly disconnectedByMember: boolean
+}
+
+/** 一次 MCP 连接/探测所需的运行参数（凭证已解密，只在服务端内存流转）。 */
+export interface McpRunSpec {
+  readonly connectorId: string
+  readonly serverName: string
+  readonly transport: ConnectorTransport
+  readonly command: string | null
+  readonly args: readonly string[]
+  readonly cwd: string | null
+  readonly url: string | null
+  readonly headers: Readonly<Record<string, string>>
+  readonly env: Readonly<Record<string, string>>
+  readonly toolCallTimeoutMs: number
+}
+
+export interface McpRunTool {
+  readonly name: string
+  readonly rawName: string
+  readonly description: string
+  readonly parameters: JsonObject
+}
+
+export interface McpRunResult {
+  readonly ok: boolean
+  readonly tools: readonly McpRunTool[]
+  readonly serverInfo: { readonly name: string; readonly version: string } | null
+  readonly durationMs: number
+  /** 脱敏后的失败原因；成功时为 null。 */
+  readonly message: string | null
+}
+
+/**
+ * 控制面注入的 MCP 运行时端口。
+ *
+ * 治理域只做台账、授权与审计，不 import MCP 传输实现：连接、探测、断开由控制面装配的
+ * `@pobuddy/dsh-kernel` 运行时执行（唯一可以依赖 `@deepseek-ai/*` 的位置）。
+ */
+export interface McpConnectorRuntimePort {
+  probe(spec: McpRunSpec, signal?: AbortSignal): Promise<McpRunResult>
+  connect(spec: McpRunSpec): Promise<McpRunResult>
+  disconnect(connectorId: string): Promise<void>
+  /** 已连接连接器的实时状态；用于管理/端侧读取真实运行态。 */
+  status(connectorId: string): ConnectorStatus
 }
 
 export interface SessionAnnotation {
@@ -638,8 +1113,10 @@ export interface GovernanceSnapshot {
   artifacts: ArtifactRecord[]
   artifactPolicy: ArtifactPolicy
   resources: SharedResource[]
+  experts: AgentProfile[]
   mountPolicy: MountPolicy
   mounts: ResourceMount[]
+  connectors: McpConnector[]
   annotations: Record<string, SessionAnnotation>
   shares: ShareToken[]
   system: SystemState
@@ -673,4 +1150,35 @@ export interface ControlGuard {
     readonly executionMode?: 'managed' | 'local'
   }): Promise<void>
   assertSubmit(sessionId: string): Promise<void>
+}
+
+/** 工具放置判定（G2）：只有 `in-process` 有真实执行端，其余 fail-closed。 */
+export interface ToolRouteDecision {
+  readonly allowed: boolean
+  readonly placement: 'in-process' | 'none'
+  readonly trustLevel: TrustLevel | null
+  readonly reason: string
+  /** 结构化拒绝码，写入工具结果的 `error.info.code`。 */
+  readonly code: string
+  readonly policyVersion: number
+}
+
+/** 单次工具调用受理结论（G3）。 */
+export type ToolCallDecision =
+  | { readonly decision: 'allow'; readonly approvalId?: string }
+  | { readonly decision: 'deny'; readonly code: string; readonly reason: string }
+  | {
+      readonly decision: 'approval-required'
+      readonly code: string
+      readonly reason: string
+      readonly approvalId: string
+    }
+
+/** 审批挂起的等待结论（G3a）：只有 `approved` 会恢复执行。 */
+export type ApprovalWaitOutcome = 'approved' | 'denied' | 'expired' | 'cancelled' | 'unavailable'
+
+export interface ApprovalWaitResult {
+  readonly approvalId: string
+  readonly outcome: ApprovalWaitOutcome
+  readonly reason: string | null
 }

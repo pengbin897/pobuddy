@@ -53,7 +53,7 @@ describe('提交事件投影', () => {
     expect(merged.map((item) => item.id)).toEqual(['a', 'b'])
   })
 
-  it('工具调用与结果按 callId 配对，未执行时如实标注', () => {
+  it('工具调用与结果按 callId 配对，等待结果时如实标注', () => {
     const entries = [
       entry('e1', 1, 'user.message', { role: 'user', text: '读文件', source: 'user' }),
       entry('e2', 2, 'assistant.message', {
@@ -73,7 +73,7 @@ describe('提交事件投影', () => {
     expect(toolStatus(tools[0].result).tone).toBe('ok')
     expect(tools[1].tool).toBe('bash')
     expect(toolStatus(tools[1].result).tone).toBe('pending')
-    expect(toolStatus(tools[1].result).label).toContain('未执行')
+    expect(toolStatus(tools[1].result).label).toContain('等待执行结果')
   })
 
   it('未知条目降级为通用条目，不丢失', () => {

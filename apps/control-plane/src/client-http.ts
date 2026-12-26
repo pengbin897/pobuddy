@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { randomUUID } from 'node:crypto'
 import {
   PobuddyError,
   asSessionId,
@@ -12,6 +13,19 @@ import {
 } from '@pobuddy/protocol'
 import type { ControlPlane } from './runtime.ts'
 import { statusFor } from './http.ts'
+import type {
+  ExpertConfigInput,
+  ExpertDraft,
+  ExpertListPage,
+  ExpertVersionView,
+  MemberExpertView,
+  MemberResourceView,
+  ResolvedExpert,
+  ResourceMount,
+  SessionExpertRef,
+  SharedResource,
+  SessionResourceRef,
+} from '@pobuddy/governance'
 
 export type ClientRole = 'owner' | 'editor' | 'viewer'
 export type ClientStatus = 'running' | 'idle' | 'waiting_worker' | 'waiting_approval' | 'paused' | 'archived' | 'read-only'
@@ -35,6 +49,23 @@ export interface ClientModelView {
   readonly supportsReasoning: boolean
 }
 
+export interface ClientConnectorSummary {
+  readonly id: string
+  readonly name: string
+  readonly transport: 'stdio' | 'streamable-http'
+  readonly status: 'disconnected' | 'connected' | 'error'
+  readonly toolCount: number
+  readonly tools: readonly { readonly name: string; readonly title: string; readonly description: string }[]
+  readonly credentialSet: boolean
+  readonly lastProbeAt: string | null
+}
+
+/** 端侧身份 → 治理域请求上下文（写操作审计用）。 */
+type ClientCtx = {
+  principal: { id: string; name: string; role: ClientMember['role']; email: null; breakGlass: false }
+  requestId: string
+}
+
 export interface ClientGovernance {
   lookupMember(memberId: string): ClientMember | null
   clientAccounts(): { id: string; name: string; role: string }[]
@@ -43,6 +74,109 @@ export interface ClientGovernance {
     default: string | null
     note: string | null
   }
+  listMemberConnectors(
+    memberId: string | null,
+    filter: 'all' | 'connected',
+  ): { connectors: ClientConnectorSummary[]; note: string }
+  disconnectMemberConnector(
+    ctx: {
+      principal: { id: string; name: string; role: ClientMember['role']; email: null; breakGlass: false }
+      requestId: string
+    },
+    connectorId: string,
+  ): Promise<ClientConnectorSummary>
+  /** 资源目录（S4/S5）：只返回已授权资源。 */
+  listMemberResources(
+    memberId: string,
+    options: { filter?: 'all' | 'mounted'; sessionId?: string },
+  ): Promise<{ resources: MemberResourceView[]; note: string }>
+  memberResourceDetail(
+    memberId: string,
+    resourceId: string,
+    sessionId?: string,
+  ): { resource: SharedResource; visibilityNote: string; mounted: boolean }
+  resolveSkillSelection(
+    ctx: {
+      principal: { id: string; name: string; role: ClientMember['role']; email: null; breakGlass: false }
+      requestId: string
+    },
+    memberId: string,
+    selection: readonly string[],
+  ): Promise<readonly SharedResource[]>
+  mountSkillsOnCreate(
+    ctx: {
+      principal: { id: string; name: string; role: ClientMember['role']; email: null; breakGlass: false }
+      requestId: string
+    },
+    sessionId: string,
+    selection: readonly SharedResource[],
+    mode?: 'locked' | 'follow-latest',
+  ): Promise<ResourceMount[]>
+  mountResource(
+    ctx: {
+      principal: { id: string; name: string; role: ClientMember['role']; email: null; breakGlass: false }
+      requestId: string
+    },
+    resourceId: string,
+    input: { sessionId: string; mode?: 'locked' | 'follow-latest' },
+  ): Promise<MemberResourceView>
+  unmountResource(
+    ctx: {
+      principal: { id: string; name: string; role: ClientMember['role']; email: null; breakGlass: false }
+      requestId: string
+    },
+    sessionId: string,
+    resourceId: string,
+  ): Promise<{ removed: number }>
+  sessionResourceRefs(sessionId: string): SessionResourceRef[]
+  /** 专家目录（E4）：我的/广场、领域筛选、分页；未授权不返回。 */
+  listMemberExperts(
+    memberId: string,
+    options: { filter?: 'mine' | 'all'; category?: string; q?: string; limit?: number; cursor?: string },
+  ): Promise<ExpertListPage>
+  memberExpertDetail(
+    memberId: string,
+    expertId: string,
+  ): Promise<{
+    expert: MemberExpertView
+    systemPrompt: string | null
+    versions: readonly ExpertVersionView[]
+    visibilityNote: string
+  }>
+  /** 创建会话前的专家解析（E3/E7/E8）；失败已审计。 */
+  resolveExpertForSession(ctx: ClientCtx, memberId: string, expertId: string): Promise<ResolvedExpert>
+  /** 创建会话后的专家统计、技能挂载与审计。 */
+  bindExpertOnCreate(ctx: ClientCtx, sessionId: string, memberId: string, resolved: ResolvedExpert): Promise<void>
+  /** 对话生成专家草稿（E5）；只回显不落库。 */
+  generateExpertDraft(
+    memberId: string,
+    input: { description: string; modelId?: string },
+  ): Promise<{ draft: ExpertDraft; modelId: string; note: string }>
+  createMemberExpert(
+    ctx: ClientCtx,
+    input: {
+      name?: string
+      displayName: string
+      description?: string
+      whenToUse?: string
+      category?: string
+      tags?: readonly string[]
+      config: ExpertConfigInput
+    },
+  ): Promise<MemberExpertView>
+  updateMemberExpert(
+    ctx: ClientCtx,
+    expertId: string,
+    patch: {
+      displayName?: string
+      description?: string
+      whenToUse?: string
+      category?: string
+      tags?: readonly string[]
+      config?: ExpertConfigInput
+    },
+  ): Promise<MemberExpertView>
+  expertRefOf(binding: { id: string; version: string } | undefined): SessionExpertRef | null
   isReadOnly(): boolean
 }
 
@@ -75,6 +209,10 @@ export interface ClientSessionSummary {
   readonly updatedAt: string
   readonly readOnly: boolean
   readonly readOnlyReason: string | null
+  /** 会话绑定的专家（E3）；未绑定为 null。 */
+  readonly expert: SessionExpertRef | null
+  /** 会话挂载的资源（技能等）；端侧侧栏与升级提示用。 */
+  readonly resources: readonly SessionResourceRef[]
 }
 
 const MAX_INPUT_CHARS = 8_000
@@ -115,7 +253,7 @@ export async function handleClientApi(
         accounts,
         readOnly: options.governance.isReadOnly(),
         warnings: ['开发身份，非生产可用', '设备准入未启用'],
-        features: { attachments: false, execHost: false, approvals: false, multiUser: false },
+        features: { attachments: false, execHost: false, approvals: false, multiUser: false, connectors: true, skills: true, experts: true },
         workspaceLabel: '测试工作区',
         limits: { maxInputChars: MAX_INPUT_CHARS },
       })
@@ -141,18 +279,229 @@ export async function handleClientApi(
       })
     }
 
+    // 连接器（M6）：未授权不返回；断开即时生效。
+    if (path === '/app/api/connectors' && req.method === 'GET') {
+      const filter = url.searchParams.get('filter') === 'connected' ? 'connected' : 'all'
+      return json(res, 200, options.governance.listMemberConnectors(member.id, filter))
+    }
+
+    const connectorMatch = /^\/app\/api\/connectors\/([^/]+)\/disconnect$/.exec(path)
+    if (connectorMatch !== null && req.method === 'POST') {
+      await assertWritable(member, options, 'disconnect connector')
+      const connector = await options.governance.disconnectMemberConnector(
+        {
+          principal: { id: member.id, name: member.name, role: member.role, email: null, breakGlass: false },
+          requestId: randomUUID(),
+        },
+        decodeURIComponent(connectorMatch[1] as string),
+      )
+      return json(res, 200, connector)
+    }
+
+    // 专家目录（E4）：我的 = 本人创建（含草稿）；广场 = 已发布且授权。
+    if (path === '/app/api/experts' && req.method === 'GET') {
+      const filter = url.searchParams.get('filter') === 'mine' ? 'mine' : 'all'
+      const category = url.searchParams.get('category')
+      const q = url.searchParams.get('q')
+      const limitRaw = Number(url.searchParams.get('limit') ?? 20)
+      const cursor = url.searchParams.get('cursor')
+      return json(
+        res,
+        200,
+        await options.governance.listMemberExperts(member.id, {
+          filter,
+          ...(category === null || category.length === 0 ? {} : { category }),
+          ...(q === null || q.length === 0 ? {} : { q }),
+          limit: Number.isFinite(limitRaw) ? limitRaw : 20,
+          ...(cursor === null || cursor.length === 0 ? {} : { cursor }),
+        }),
+      )
+    }
+
+    // 对话生成专家草稿（E5）：只回显，不落库、不自动发布。
+    if (path === '/app/api/experts/draft' && req.method === 'POST') {
+      await assertWritable(member, options, 'generate expert draft')
+      const body = (await readJson(req)) as Record<string, unknown>
+      const description = typeof body['description'] === 'string' ? body['description'].trim() : ''
+      if (description.length === 0) throw new PobuddyError('BAD_REQUEST', 'description is required')
+      const modelId = typeof body['modelId'] === 'string' ? body['modelId'].trim() : ''
+      return json(
+        res,
+        200,
+        await options.governance.generateExpertDraft(member.id, {
+          description,
+          ...(modelId.length === 0 ? {} : { modelId }),
+        }),
+      )
+    }
+
+    if (path === '/app/api/experts' && req.method === 'POST') {
+      await assertWritable(member, options, 'create expert')
+      const body = (await readJson(req)) as Record<string, unknown>
+      const displayName = typeof body['displayName'] === 'string' ? body['displayName'].trim() : ''
+      if (displayName.length === 0) throw new PobuddyError('BAD_REQUEST', 'displayName is required')
+      return json(
+        res,
+        201,
+        await options.governance.createMemberExpert(clientCtx(member), {
+          displayName,
+          ...(typeof body['name'] === 'string' ? { name: body['name'] } : {}),
+          ...(typeof body['description'] === 'string' ? { description: body['description'] } : {}),
+          ...(typeof body['whenToUse'] === 'string' ? { whenToUse: body['whenToUse'] } : {}),
+          ...(typeof body['category'] === 'string' ? { category: body['category'] } : {}),
+          ...(Array.isArray(body['tags']) ? { tags: body['tags'].map(String) } : {}),
+          config: expertConfigFromBody(body),
+        }),
+      )
+    }
+
+    const expertMatch = /^\/app\/api\/experts\/([^/]+)$/.exec(path)
+    if (expertMatch !== null && req.method === 'GET') {
+      return json(
+        res,
+        200,
+        await options.governance.memberExpertDetail(member.id, decodeURIComponent(expertMatch[1] as string)),
+      )
+    }
+    if (expertMatch !== null && req.method === 'PATCH') {
+      await assertWritable(member, options, 'update expert')
+      const body = (await readJson(req)) as Record<string, unknown>
+      return json(
+        res,
+        200,
+        await options.governance.updateMemberExpert(
+          clientCtx(member),
+          decodeURIComponent(expertMatch[1] as string),
+          {
+            ...(typeof body['displayName'] === 'string' ? { displayName: body['displayName'] } : {}),
+            ...(typeof body['description'] === 'string' ? { description: body['description'] } : {}),
+            ...(typeof body['whenToUse'] === 'string' ? { whenToUse: body['whenToUse'] } : {}),
+            ...(typeof body['category'] === 'string' ? { category: body['category'] } : {}),
+            ...(Array.isArray(body['tags']) ? { tags: body['tags'].map(String) } : {}),
+            ...(body['config'] !== null && typeof body['config'] === 'object' && !Array.isArray(body['config'])
+              ? { config: expertConfigFromBody(body['config'] as Record<string, unknown>) }
+              : {}),
+          },
+        ),
+      )
+    }
+
+    // 资源目录（S4/S5）：只返回已发布且授权的资源；未授权按不存在处理。
+    if (path === '/app/api/resources' && req.method === 'GET') {
+      const filter = url.searchParams.get('filter') === 'mounted' ? 'mounted' : 'all'
+      const sessionId = url.searchParams.get('sessionId')
+      if (sessionId !== null && sessionId.length > 0) await assertOwned(asSessionId(sessionId), member, options)
+      return json(
+        res,
+        200,
+        await options.governance.listMemberResources(member.id, {
+          filter,
+          ...(sessionId === null || sessionId.length === 0 ? {} : { sessionId }),
+        }),
+      )
+    }
+
+    const resourceDetailMatch = /^\/app\/api\/resources\/([^/]+)$/.exec(path)
+    if (resourceDetailMatch !== null && req.method === 'GET') {
+      const sessionId = url.searchParams.get('sessionId')
+      if (sessionId !== null && sessionId.length > 0) await assertOwned(asSessionId(sessionId), member, options)
+      const detail = options.governance.memberResourceDetail(
+        member.id,
+        decodeURIComponent(resourceDetailMatch[1] as string),
+        sessionId === null || sessionId.length === 0 ? undefined : sessionId,
+      )
+      return json(res, 200, {
+        resource: projectResourceDetail(detail.resource),
+        visibilityNote: detail.visibilityNote,
+        mounted: detail.mounted,
+      })
+    }
+
+    const resourceMountMatch = /^\/app\/api\/resources\/([^/]+)\/mount$/.exec(path)
+    if (resourceMountMatch !== null && req.method === 'POST') {
+      await assertWritable(member, options, 'mount resource')
+      const body = (await readJson(req)) as Record<string, unknown>
+      const sessionId = typeof body['sessionId'] === 'string' ? body['sessionId'].trim() : ''
+      if (sessionId.length === 0) throw new PobuddyError('BAD_REQUEST', 'sessionId is required')
+      const mode =
+        body['mode'] === 'follow-latest' ? 'follow-latest' : body['mode'] === 'locked' ? 'locked' : undefined
+      const view = await options.governance.mountResource(
+        clientCtx(member),
+        decodeURIComponent(resourceMountMatch[1] as string),
+        { sessionId, ...(mode === undefined ? {} : { mode }) },
+      )
+      return json(res, 200, view)
+    }
+
+    const resourceUnmountMatch = /^\/app\/api\/resources\/([^/]+)\/unmount$/.exec(path)
+    if (resourceUnmountMatch !== null && req.method === 'POST') {
+      await assertWritable(member, options, 'unmount resource')
+      const body = (await readJson(req)) as Record<string, unknown>
+      const sessionId = typeof body['sessionId'] === 'string' ? body['sessionId'].trim() : ''
+      if (sessionId.length === 0) throw new PobuddyError('BAD_REQUEST', 'sessionId is required')
+      return json(
+        res,
+        200,
+        await options.governance.unmountResource(
+          clientCtx(member),
+          sessionId,
+          decodeURIComponent(resourceUnmountMatch[1] as string),
+        ),
+      )
+    }
+
     if (path === '/app/api/sessions') {
       if (req.method === 'POST') {
         await assertWritable(member, options, 'create')
         const body = (await readJson(req)) as Record<string, unknown>
-        const model = typeof body['model'] === 'string' ? body['model'].trim() : ''
-        if (model.length === 0) throw new PobuddyError('BAD_REQUEST', 'model is required')
+        const requestModel = typeof body['model'] === 'string' ? body['model'].trim() : ''
+        const expertId = typeof body['expertId'] === 'string' ? body['expertId'].trim() : ''
+        if (expertId.length === 0 && requestModel.length === 0) {
+          throw new PobuddyError('BAD_REQUEST', 'model is required')
+        }
         const rawTitle = typeof body['title'] === 'string' ? body['title'].trim() : ''
+        const skillSelection = Array.isArray(body['skills']) ? body['skills'].map(String).filter((id) => id.length > 0) : []
+        const mode = body['skillMode'] === 'follow-latest' ? 'follow-latest' : body['skillMode'] === 'locked' ? 'locked' : undefined
+        const ctx = clientCtx(member)
+        // 专家解析先于落库：模型、工具、技能与配额全部校验通过才创建会话（E3/E7/E8）。
+        const expert =
+          expertId.length === 0
+            ? null
+            : await options.governance.resolveExpertForSession(ctx, member.id, expertId)
+        // 先校验技能授权，再落会话：避免创建出「声明了 skill 却没有挂载」的半成品。
+        const explicitSkills =
+          skillSelection.length === 0
+            ? []
+            : await options.governance.resolveSkillSelection(ctx, member.id, skillSelection)
+        const skills: SharedResource[] = expert === null ? [...explicitSkills] : [...expert.skills]
+        for (const skill of explicitSkills) {
+          if (!skills.some((item) => item.id === skill.id)) skills.push(skill)
+        }
+        const tools: string[] = expert === null ? [] : [...expert.version.config.tools]
+        if (skills.length > 0 && !tools.includes('skill')) tools.push('skill')
+        const model = expert === null ? requestModel : expert.version.config.modelId
+        const title = rawTitle.length > 0 ? rawTitle.slice(0, 60) : expert?.profile.displayName
         const summary = await options.plane.createSession({
           owner: member.id,
-          agent: { model, cwd: options.workspace, tools: [] },
-          ...(rawTitle.length === 0 ? {} : { title: rawTitle.slice(0, 60) }),
+          agent: {
+            model,
+            cwd: options.workspace,
+            tools,
+            ...(expert === null ? {} : { systemPrompt: expert.version.config.systemPrompt }),
+          },
+          ...(title === undefined ? {} : { title }),
+          ...(expert === null ? {} : { expert: { id: expert.profile.id, version: expert.version.version } }),
         })
+        if (expert !== null) {
+          await options.governance.bindExpertOnCreate(ctx, summary.document.sessionId, member.id, expert)
+        }
+        const remainingSkills =
+          expert === null
+            ? skills
+            : skills.filter((skill) => !expert.skills.some((item) => item.id === skill.id))
+        if (remainingSkills.length > 0) {
+          await options.governance.mountSkillsOnCreate(ctx, summary.document.sessionId, remainingSkills, mode)
+        }
         const projected = await projectSummary(summary.document, summary.headSeq, member, options)
         return json(res, 201, projected)
       }
@@ -209,6 +558,65 @@ function requireMember(req: IncomingMessage, options: ClientHttpOptions): Client
     throw new PobuddyError('ADMIN_UNAUTHORIZED', 'unknown or inactive member')
   }
   return member
+}
+
+/** 端侧身份 → 治理域请求上下文（只用于挂载/卸载等需要审计的写操作）。 */
+function clientCtx(member: ClientMember): {
+  principal: { id: string; name: string; role: ClientMember['role']; email: null; breakGlass: false }
+  requestId: string
+} {
+  return {
+    principal: { id: member.id, name: member.name, role: member.role, email: null, breakGlass: false },
+    requestId: randomUUID(),
+  }
+}
+
+/** 端侧资源详情：去掉内容引用、签名与授权名单，只保留展示所需字段。 */
+function projectResourceDetail(resource: SharedResource): Record<string, unknown> {
+  const versions = resource.versions ?? []
+  const current = versions.find((version) => version.version === resource.version)
+  return {
+    id: resource.id,
+    name: resource.name,
+    displayName: resource.displayName ?? resource.name,
+    kind: resource.kind,
+    description: resource.description ?? '',
+    whenToUse: resource.whenToUse ?? null,
+    category: resource.category ?? null,
+    tags: resource.tags ?? [],
+    version: resource.version,
+    status: resource.status,
+    checksum: resource.checksum,
+    invocation: resource.invocation ?? { modelInvocable: true, userInvocable: true },
+    updatedAt: resource.updatedAt,
+    versions: versions.map((version) => ({
+      version: version.version,
+      createdAt: version.createdAt,
+      message: version.message,
+      size: version.size,
+    })),
+    files: (current?.files ?? []).map((file) => ({ path: file.path, size: file.size })),
+  }
+}
+
+/** 端侧专家配置：只做键白名单裁剪，模型/工具/技能校验交给治理服务。 */
+function expertConfigFromBody(body: Record<string, unknown>): ExpertConfigInput {
+  const config =
+    body['config'] !== null && typeof body['config'] === 'object' && !Array.isArray(body['config'])
+      ? (body['config'] as Record<string, unknown>)
+      : body
+  return {
+    ...(typeof config['modelId'] === 'string' ? { modelId: config['modelId'] } : {}),
+    ...(typeof config['systemPrompt'] === 'string' ? { systemPrompt: config['systemPrompt'] } : {}),
+    ...(Array.isArray(config['tools']) ? { tools: config['tools'].map(String) } : {}),
+    ...(Array.isArray(config['skills']) ? { skills: config['skills'].map(String) } : {}),
+    ...(Array.isArray(config['knowledge']) ? { knowledge: config['knowledge'].map(String) } : {}),
+    ...(config['reasoningEffort'] === null || typeof config['reasoningEffort'] === 'string'
+      ? { reasoningEffort: config['reasoningEffort'] }
+      : {}),
+    ...(typeof config['greeting'] === 'string' ? { greeting: config['greeting'] } : {}),
+    ...(Array.isArray(config['starters']) ? { starters: config['starters'].map(String) } : {}),
+  }
 }
 
 async function assertOwned(sessionId: SessionId, member: ClientMember, options: ClientHttpOptions): Promise<void> {
@@ -344,6 +752,8 @@ async function projectSummary(
     updatedAt: document.updatedAt,
     readOnly,
     readOnlyReason: readOnlyReasons[0] ?? null,
+    expert: options.governance.expertRefOf(document.expert),
+    resources: options.governance.sessionResourceRefs(document.sessionId),
   }
 }
 

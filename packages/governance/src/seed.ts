@@ -1,4 +1,5 @@
 import type {
+  AgentProfile,
   ApprovalPolicy,
   Capability,
   ContractTestRecord,
@@ -7,6 +8,7 @@ import type {
   EgressPolicy,
   GovernanceSnapshot,
   IdentityConfig,
+  McpConnector,
   Member,
   ModelEntry,
   MountPolicy,
@@ -115,8 +117,10 @@ export function createSeedState(options: SeedOptions): GovernanceSnapshot {
       updatedAt: now,
     },
     resources: buildResources(now),
+    experts: buildExperts(now),
     mountPolicy: buildMountPolicy(now),
     mounts: [],
+    connectors: buildConnectors(now),
     annotations: {},
     shares: [],
     system: {
@@ -129,6 +133,8 @@ export function createSeedState(options: SeedOptions): GovernanceSnapshot {
         'artifact-store': true,
         'local-mode': false,
         'route-simulation': true,
+        'tools.execute': true,
+        'skills.execute': true,
       },
       notificationTemplates: {
         'approval.pending': '审批待处理：{tool}（会话 {sessionId}）',
@@ -147,11 +153,11 @@ export function createSeedState(options: SeedOptions): GovernanceSnapshot {
 
 function buildMembers(now: string, withTokens: boolean): Member[] {
   const base = [
-    { id: 'u-owner', name: '林知远', email: 'lin@example.internal', role: 'owner' as const },
-    { id: 'u-admin', name: '周砚', email: 'zhou@example.internal', role: 'admin' as const },
-    { id: 'u-chen', name: '陈可', email: 'chen@example.internal', role: 'member' as const },
-    { id: 'u-he', name: '何嘉', email: 'he@example.internal', role: 'member' as const },
-    { id: 'u-viewer', name: '顾宁', email: 'gu@example.internal', role: 'viewer' as const },
+    { id: 'u-owner', name: '林知远', email: 'lin@example.internal', role: 'owner' as const, teams: ['team-ops'] },
+    { id: 'u-admin', name: '周砚', email: 'zhou@example.internal', role: 'admin' as const, teams: ['team-ops'] },
+    { id: 'u-chen', name: '陈可', email: 'chen@example.internal', role: 'member' as const, teams: ['team-patrol'] },
+    { id: 'u-he', name: '何嘉', email: 'he@example.internal', role: 'member' as const, teams: ['team-case'] },
+    { id: 'u-viewer', name: '顾宁', email: 'gu@example.internal', role: 'viewer' as const, teams: ['team-ops'] },
   ]
   return base.map((item) => {
     const token = withTokens ? DEMO_TOKENS[item.id] : undefined
@@ -442,6 +448,8 @@ function buildCapabilities(now: string): Capability[] {
   return [
     item('kb.search', 'trusted'),
     item('report.generate', 'trusted'),
+    // S2：技能加载工具（只读正文，不执行脚本）；未挂载技能的会话看不到它。
+    item('skill', 'trusted'),
     item('code.run', 'code'),
     item('fs.read', 'device'),
     item('fs.write', 'device'),
@@ -697,6 +705,18 @@ function buildResources(now: string): SharedResource[] {
       checksum: checksum({ name: 'frontend-audit', version: '1.4.2' }).slice(0, 16),
       updatedAt: now,
       origin: 'seed',
+      displayName: '前端发布审计',
+      description: '按固定清单审查前端发布前的可访问性、性能与安全项，并输出结论。',
+      whenToUse: '用户要求审查前端发布、上线检查或可访问性自查时使用。',
+      category: '代码审查',
+      tags: ['前端', '发布', '审计'],
+      visibility: { allMembers: true, memberIds: [], teamIds: [] },
+      contentRef: null,
+      entry: 'SKILL.md',
+      scripts: false,
+      invocation: { modelInvocable: true, userInvocable: true },
+      versions: [],
+      stats: { loads: 0, lastLoadedAt: null },
     },
     {
       id: 'res-kb-handbook',
@@ -707,6 +727,11 @@ function buildResources(now: string): SharedResource[] {
       checksum: checksum({ name: 'handbook-2026', version: '3.0.1' }).slice(0, 16),
       updatedAt: now,
       origin: 'seed',
+      displayName: '2026 制度手册',
+      description: '组织制度与流程问答的知识库底座。',
+      category: '制度',
+      tags: ['制度', '流程'],
+      visibility: { allMembers: true, memberIds: [], teamIds: [] },
     },
     {
       id: 'res-prompt-release-notes',
@@ -717,6 +742,33 @@ function buildResources(now: string): SharedResource[] {
       checksum: checksum({ name: 'release-notes', version: '2.3.0' }).slice(0, 16),
       updatedAt: now,
       origin: 'seed',
+      displayName: '发布说明模板',
+      description: '按固定结构生成发布说明的提示词资产。',
+      category: '公文写作',
+      tags: ['发布', '模板'],
+      visibility: { allMembers: true, memberIds: [], teamIds: [] },
+    },
+    {
+      id: 'res-skill-doc-outline',
+      name: 'document-outline',
+      kind: 'skill',
+      version: '1.0.0',
+      status: 'published',
+      checksum: checksum({ name: 'document-outline', version: '1.0.0' }).slice(0, 16),
+      updatedAt: now,
+      origin: 'seed',
+      displayName: '公文提纲',
+      description: '按文种生成公文提纲，先定结构再成文，避免层级混乱。',
+      whenToUse: '起草通知、通报、总结前需要先列提纲时使用。',
+      category: '公文写作',
+      tags: ['公文', '提纲', '结构'],
+      visibility: { allMembers: true, memberIds: [], teamIds: [] },
+      contentRef: null,
+      entry: 'SKILL.md',
+      scripts: false,
+      invocation: { modelInvocable: true, userInvocable: true },
+      versions: [],
+      stats: { loads: 0, lastLoadedAt: null },
     },
     {
       id: 'res-skill-legacy-deploy',
@@ -727,8 +779,64 @@ function buildResources(now: string): SharedResource[] {
       checksum: checksum({ name: 'legacy-deploy', version: '0.9.0' }).slice(0, 16),
       updatedAt: now,
       origin: 'seed',
+      displayName: '旧版部署脚本',
+      description: '已下线的部署技能，仅保留台账用于追溯。',
+      category: '运维',
+      tags: ['部署'],
+      visibility: { allMembers: false, memberIds: [], teamIds: [] },
+      contentRef: null,
+      entry: 'SKILL.md',
+      scripts: false,
+      invocation: { modelInvocable: true, userInvocable: true },
+      versions: [],
+      stats: { loads: 0, lastLoadedAt: null },
     },
   ]
+}
+
+/**
+ * 内置演示技能正文：首次启动时写入内容存储并登记为正式版本，
+ * 让「新建会话 → 挂载 → 模型加载」在空环境里也能走通。
+ */
+export const SEED_SKILL_BUNDLES: Readonly<Record<string, string>> = {
+  'document-outline': `---
+name: document-outline
+description: 按文种生成公文提纲，先定结构再成文。
+whenToUse: 起草通知、通报、总结前需要先列提纲时使用。
+category: 公文写作
+tags: 公文, 提纲, 结构
+---
+
+# 公文提纲
+
+1. 确认文种（通知 / 通报 / 总结 / 请示）与行文对象。
+2. 输出三级提纲：标题、主送单位、正文分节（背景 → 事项 → 要求）、落款。
+3. 每一节列出必须出现的要素与数据来源；缺失信息标注「待补充」，不得编造。
+4. 结尾提示需要审签的岗位与需要留痕的材料。
+`,
+  'frontend-audit': `---
+name: frontend-audit
+description: 前端发布审计清单，覆盖可访问性、性能与安全检查项。
+whenToUse: 用户要求审查前端发布、上线检查或可访问性自查时使用。
+category: 代码审查
+tags: 前端, 发布, 审计
+---
+
+# 前端发布审计
+
+按顺序完成以下检查，并在结论中逐项给出「通过 / 风险 / 阻塞」：
+
+1. **可访问性**：键盘可达、焦点可见、对比度 ≥ 4.5:1、图片有替代文本。
+2. **性能**：首屏资源总量、阻塞脚本、未压缩图片、缓存头。
+3. **安全**：无硬编码密钥、外链使用 HTTPS、表单有 CSRF 防护。
+4. **回滚**：确认上一版本可回滚，且回滚步骤已写入发布单。
+
+输出格式：
+
+- 结论（通过 / 风险 / 阻塞）
+- 风险清单（按严重度排序，含定位信息）
+- 建议动作与负责人
+`,
 }
 
 function buildMountPolicy(now: string): MountPolicy {
@@ -738,4 +846,164 @@ function buildMountPolicy(now: string): MountPolicy {
     allowedScopes: 'org',
     updatedAt: now,
   }
+}
+
+/**
+ * 演示专家（E2）：覆盖治安管理 / 案件办理 / 公文文稿三个领域。
+ *
+ * 只绑定内置知识库与技能，模型取全员可见的 `deepseek-chat`，保证空环境也能
+ * 直接「新建会话 → 绑定专家 → 模型按专家提示词工作」。版本快照与当前配置一致。
+ */
+function buildExperts(now: string): AgentProfile[] {
+  const make = (input: {
+    id: string
+    name: string
+    displayName: string
+    description: string
+    whenToUse: string
+    category: string
+    tags: string[]
+    systemPrompt: string
+    starters: string[]
+    greeting: string
+    knowledge?: string[]
+    skills?: string[]
+    allMembers?: boolean
+    memberIds?: string[]
+    featured?: boolean
+    sortOrder: number
+  }): AgentProfile => {
+    const config = {
+      modelId: 'deepseek-chat',
+      systemPrompt: input.systemPrompt,
+      tools: [] as string[],
+      skills: input.skills ?? [],
+      knowledge: input.knowledge ?? [],
+      reasoningEffort: null,
+      greeting: input.greeting,
+      starters: input.starters,
+    }
+    const version = {
+      version: '1.0.0',
+      message: '内置演示专家',
+      config,
+      createdAt: now,
+      createdBy: 'system',
+    }
+    return {
+      id: input.id,
+      name: input.name,
+      displayName: input.displayName,
+      description: input.description,
+      whenToUse: input.whenToUse,
+      category: input.category,
+      tags: input.tags,
+      ownerId: 'u-owner',
+      status: 'published',
+      version: '1.0.0',
+      config,
+      versions: [version],
+      publishedVersion: '1.0.0',
+      visibility: {
+        allMembers: input.allMembers === true,
+        memberIds: input.memberIds ?? [],
+        teamIds: [],
+      },
+      sortOrder: input.sortOrder,
+      featured: input.featured === true,
+      stats: { sessions: 0, lastUsedAt: null, memberIds: [] },
+      publishedAt: now,
+      offlineAt: null,
+      createdAt: now,
+      updatedAt: now,
+      origin: 'seed',
+    }
+  }
+
+  return [
+    make({
+      id: 'exp-seed-zhian',
+      name: 'zhian-situation',
+      displayName: '治安态势分析',
+      description: '汇总接处警与社区走访信息，按固定维度输出治安态势研判与处置建议。',
+      whenToUse: '需要分析辖区治安态势、生成研判结论或走访清单时使用。',
+      category: '治安管理',
+      tags: ['治安', '研判', '接处警'],
+      systemPrompt:
+        '你是治安态势分析专家。先确认辖区范围与统计周期，再按「数据概述 → 突出风险 → 原因研判 → 处置建议」四段输出；所有结论必须标注依据，缺少数据时明确说明，不得编造。',
+      starters: ['分析本月接处警数据，重点关注：', '研判当前治安态势，需要覆盖：', '生成一份社区走访清单，走访范围：'],
+      greeting: '我是治安态势分析助手。告诉我辖区范围和统计周期，我来出研判结论。',
+      knowledge: ['res-kb-handbook'],
+      allMembers: true,
+      featured: true,
+      sortOrder: 10,
+    }),
+    make({
+      id: 'exp-seed-anjian',
+      name: 'case-handling',
+      displayName: '案件办理助手',
+      description: '按办案流程梳理材料、核对时限与文书要素，给出下一步办理提示。',
+      whenToUse: '案件材料梳理、办理时限核对或文书要素检查时使用。',
+      category: '案件办理',
+      tags: ['案件', '流程', '文书'],
+      systemPrompt:
+        '你是案件办理辅助专家。只做材料梳理、流程提示与文书要素核对，不替办案人员作定性结论；涉及强制措施与期限的，必须提示以现行法律法规和办案系统为准。',
+      starters: ['梳理以下案件材料并列出待办：', '核对本案的办理时限与文书要素：', '按办案流程给出下一步提示：'],
+      greeting: '我是案件办理助手。把材料要点发我，我来梳理流程与待办。',
+      knowledge: ['res-kb-handbook'],
+      allMembers: false,
+      memberIds: ['u-owner', 'u-admin', 'u-chen'],
+      sortOrder: 20,
+    }),
+    make({
+      id: 'exp-seed-gongwen',
+      name: 'document-drafting',
+      displayName: '公文起草助手',
+      description: '按公文格式起草通知、通报与总结，先出提纲再成文，保留修改痕迹。',
+      whenToUse: '起草通知、通报、总结等公文材料时使用。',
+      category: '公文文稿',
+      tags: ['公文', '写作', '模板'],
+      systemPrompt:
+        '你是公文起草专家。先给出提纲并确认行文对象与文种，再按「标题 → 主送 → 正文 → 落款」成文；用词规范、层次清楚，不编造数据与政策依据。',
+      starters: ['帮我起草一份通知，主要内容：', '帮我写一份工作汇报，重点包括：', '把下面的材料改写成通报：'],
+      greeting: '我是公文起草助手。先告诉我文种、行文对象和核心内容。',
+      skills: ['res-skill-doc-outline'],
+      sortOrder: 30,
+    }),
+  ]
+}
+
+/**
+ * 演示连接器：只展示台账结构，默认停用且未连接。
+ * 真实连接需管理员录入启动命令/端点与凭证后显式「测试连接 → 连接」。
+ */
+function buildConnectors(now: string): McpConnector[] {
+  return [
+    {
+      id: 'cnr-seed-docs',
+      name: '制度文档检索',
+      serverName: 'docs',
+      transport: 'stdio',
+      command: 'node',
+      args: ['mcp-docs-server.mjs'],
+      cwd: '/opt/pobuddy/mcp/docs',
+      url: null,
+      headerNames: [],
+      toolCallTimeoutMs: 15_000,
+      tools: [],
+      status: 'disconnected',
+      enabled: false,
+      credentialRef: null,
+      credentialHint: null,
+      credentialUpdatedAt: null,
+      visibility: { allMembers: false, memberIds: ['u-admin'], teamIds: [] },
+      revokedMemberIds: [],
+      lastProbeAt: null,
+      lastProbeResult: null,
+      lastError: '演示台账：尚未配置凭证并连接',
+      createdAt: now,
+      updatedAt: now,
+      origin: 'seed',
+    },
+  ]
 }
