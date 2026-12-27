@@ -76,6 +76,11 @@ export interface KernelEntryEmission {
    * 把失败落成系统提示，否则端侧只能看到"沉默"。
    */
   readonly error?: unknown
+  /**
+   * 本轮以 `max-tokens` 结束：模型撞到单次输出上限被截断。
+   * 这不是失败（assistant 条目照常落库），但必须让端侧知道"内容没写完"。
+   */
+  readonly truncated?: true
 }
 
 /**
@@ -687,6 +692,14 @@ export function projectKernelEvent(
     }
   }
 
+  if (type === 'turn/end') {
+    // max-tokens 不是失败：DSH 命中单次输出上限后按"粘性"结束整轮，也不抛错。
+    // 不显式透出，端侧只能看到"话说到一半就没了"，所以这里单独标成截断。
+    const reason = data['reason'] as { kind?: unknown } | undefined
+    if (reason?.kind !== 'max-tokens') return undefined
+    return { sessionId, truncated: true }
+  }
+
   return undefined
 }
 
@@ -728,6 +741,7 @@ const EMISSION_CODES: ReadonlySet<string> = new Set<string>([
   'GATEWAY_UNAUTHORIZED',
   'GATEWAY_RATE_LIMITED',
   'GATEWAY_UPSTREAM_FAILED',
+  'GATEWAY_TIMEOUT',
   'GATEWAY_CONFIG_STALE',
   'MODEL_NOT_FOUND',
   'MODEL_NOT_VISIBLE',
@@ -744,6 +758,7 @@ const EMISSION_CODES: ReadonlySet<string> = new Set<string>([
 const RETRYABLE_CODES: ReadonlySet<string> = new Set<string>([
   'GATEWAY_RATE_LIMITED',
   'GATEWAY_UPSTREAM_FAILED',
+  'GATEWAY_TIMEOUT',
   'PROVIDER_UNREACHABLE',
   'QUOTA_EXCEEDED',
 ])

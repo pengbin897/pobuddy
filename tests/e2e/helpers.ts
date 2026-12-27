@@ -18,7 +18,7 @@ export interface TestPlatform {
 }
 
 /** 测试目录：模型经网关转发到 ScriptedUpstream，不触碰真实上游。 */
-function testCatalog(): GatewayModelRoute[] {
+function testCatalog(timeoutMs = 30_000): GatewayModelRoute[] {
   const route = (modelId: string): GatewayModelRoute => ({
     modelId,
     upstreamModel: modelId,
@@ -27,7 +27,7 @@ function testCatalog(): GatewayModelRoute[] {
     providerName: 'DeepSeek',
     baseUrl: 'http://127.0.0.1:1',
     apiKey: 'sk-test',
-    timeoutMs: 30_000,
+    timeoutMs,
     maxRetries: 0,
     contextWindow: 128_000,
     maxOutputTokens: 8_192,
@@ -79,13 +79,15 @@ export async function startTestPlatform(options: {
   artifacts?: PlatformOptions['artifacts']
   artifactDemo?: boolean
   mcp?: { allowedCommands?: readonly string[]; defaultToolCallTimeoutMs?: number }
+  /** 网关到上游的超时（毫秒）；用于复现超时提示。 */
+  routeTimeoutMs?: number
 }): Promise<TestPlatform> {
   const script = new ScriptedUpstream({
     turns: options.turns,
     ...(options.cycle === undefined ? {} : { cycle: options.cycle }),
   })
   const gateway = await startModelGateway({
-    catalog: new StaticCatalogSource(testCatalog()),
+    catalog: new StaticCatalogSource(testCatalog(options.routeTimeoutMs)),
     limiter: new TokenBucketRateLimiter({ capacity: 1_000, refillPerSecond: 1_000 }),
     upstream: script as never,
   })

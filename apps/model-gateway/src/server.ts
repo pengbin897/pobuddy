@@ -293,6 +293,18 @@ async function handle(
       route,
       maxTokens,
     })) {
+      // 超时与"客户端取消"共用 aborted 终结帧，但两者对端侧含义不同：
+      // 取消不该打扰用户，超时必须说清楚，否则只表现为"答到一半没了"。
+      if (chunk.type === 'finish' && chunk.reason === 'aborted' && timeout.aborted && !controller.signal.aborted) {
+        errorFrame = {
+          type: 'error',
+          code: 'GATEWAY_TIMEOUT',
+          message: `模型响应超时（${Math.round(route.timeoutMs / 1_000)}s），已生成内容未完成`,
+          retryable: true,
+        }
+        res.write(encodeGatewayChunk(errorFrame))
+        break
+      }
       res.write(encodeGatewayChunk(chunk))
       if (chunk.type === 'usage') actualTokens = chunk.inputTokens + chunk.outputTokens
       if (chunk.type === 'error') {

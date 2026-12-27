@@ -227,7 +227,22 @@ export class GatewayLlmAdapter extends LlmAdapter {
       }
       case 'finish': {
         yield* this.closeOpenBlocks()
-        yield { type: 'finish', reason: { kind: chunk.reason === 'aborted' ? 'aborted' : chunk.reason } as never }
+        if (chunk.reason === 'aborted') {
+          // DSH 的 aborted 终结帧必须带 failure：缺了它内核会拿 undefined 取 message 抛 TypeError，
+          // 把"请求被中止"变成"内核异常"，已流出的文本也随整轮一起丢弃。这里补一个可读失败。
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'aborted',
+              failure: {
+                code: 'GATEWAY_ABORTED',
+                message: '模型请求被中止（连接断开或客户端取消），本轮输出不完整',
+              },
+            },
+          }
+          return
+        }
+        yield { type: 'finish', reason: { kind: chunk.reason } }
         return
       }
       default:
@@ -326,6 +341,7 @@ const ERROR_CODES: ReadonlySet<string> = new Set<string>([
   'GATEWAY_RATE_LIMITED',
   'GATEWAY_UPSTREAM_FAILED',
   'GATEWAY_ABORTED',
+  'GATEWAY_TIMEOUT',
   'GATEWAY_CONFIG_STALE',
   'MODEL_NOT_FOUND',
   'MODEL_NOT_VISIBLE',

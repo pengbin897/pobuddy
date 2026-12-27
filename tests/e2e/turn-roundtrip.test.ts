@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { asSessionId } from '@pobuddy/protocol'
-import { AttachClient, getJson, postJson, startTestPlatform } from './helpers.ts'
+import { AttachClient, getJson, postJson, startTestPlatform, waitForEntries } from './helpers.ts'
 
 /**
  * 任务 0.1：DSH kernel 服务端托管，跑通"输入 → 模型 → 回答"全链路，
@@ -67,6 +67,48 @@ describe('0.1 完整 turn 全链路', () => {
         'user.message',
         'assistant.message',
       ])
+    } finally {
+      await test.close()
+    }
+  })
+
+  it('命中单次输出上限时落一条截断提示，而不是静默结束', async () => {
+    const test = await startTestPlatform({ turns: [{ text: '写到一半的 PPT 大纲', finishReason: 'max-tokens' }] })
+    try {
+      const created = await postJson(test.platform.url, '/sessions', { model: 'test-model', cwd: '/tmp' })
+      const sessionId = created.json.sessionId
+      await postJson(test.platform.url, `/sessions/${sessionId}/submit`, { text: '帮我做一份 20 页 PPT' })
+
+      await waitForEntries(test.platform.url, sessionId, 3)
+      const page = await getJson(test.platform.url, `/sessions/${sessionId}/entries?since=0&limit=100`)
+      const entries = page.json.entries as { type: string; data: Record<string, unknown> }[]
+      expect(entries.map((entry) => entry.type)).toEqual(['user.message', 'assistant.message', 'system.notice'])
+      // 截断的正文照常落库，提示跟在它后面。
+      expect(entries[1]?.data['text']).toBe('写到一半的 PPT 大纲')
+      expect(entries[2]?.data['code']).toBe('OUTPUT_TRUNCATED')
+      expect(entries[2]?.data['level']).toBe('warning')
+      expect(String(entries[2]?.data['text'])).toContain('继续')
+    } finally {
+      await test.close()
+    }
+  })
+
+  it('上游超时给出超时提示，而不是内核异常', async () => {
+    const test = await startTestPlatform({
+      turns: [{ text: '迟到的回答', startDelayMs: 300 }],
+      routeTimeoutMs: 50,
+    })
+    try {
+      const created = await postJson(test.platform.url, '/sessions', { model: 'test-model', cwd: '/tmp' })
+      const sessionId = created.json.sessionId
+      await postJson(test.platform.url, `/sessions/${sessionId}/submit`, { text: '帮我做一份 20 页 PPT' })
+
+      await waitForEntries(test.platform.url, sessionId, 2)
+      const page = await getJson(test.platform.url, `/sessions/${sessionId}/entries?since=0&limit=100`)
+      const entries = page.json.entries as { type: string; data: Record<string, unknown> }[]
+      expect(entries.map((entry) => entry.type)).toEqual(['user.message', 'system.notice'])
+      expect(entries[1]?.data['code']).toBe('GATEWAY_TIMEOUT')
+      expect(String(entries[1]?.data['text'])).toContain('超时')
     } finally {
       await test.close()
     }

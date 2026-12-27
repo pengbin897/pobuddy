@@ -8,6 +8,7 @@ import {
   withDocumentVersion,
   type AgentConfig,
   type CommitEvent,
+  type NewEntry,
   type PobuddyErrorShape,
   type SessionDocument,
   type SessionId,
@@ -46,6 +47,8 @@ interface SessionRuntimeState {
   readonly lease: WriterLease
   readonly renewTimer: NodeJS.Timeout
   queue: Promise<void>
+  /** 单会话发射串行链：保证内核事件按发生顺序落库（assistant 消息先于其后的提示）。 */
+  emissions: Promise<void>
 }
 
 /**
@@ -86,7 +89,16 @@ export class ControlPlane {
     this.toolCatalog = options.toolCatalog
     this.live = options.live ?? new LiveStreams({ logger: this.log })
     this.unsubscribe = this.kernel.onEmission((emission) => {
-      void this.persistEmission(emission)
+      const state = this.runtimes.get(emission.sessionId)
+      if (state === undefined) {
+        void this.persistEmission(emission)
+        return
+      }
+      // 同一会话的发射串行落库：否则相邻事件（assistant 消息与其后的截断提示）
+      // 可能因并发提交而颠倒顺序。
+      const task = state.emissions.then(() => this.persistEmission(emission))
+      state.emissions = task.catch(() => undefined)
+      void task
     })
     this.unsubscribeStream = this.kernel.onStream((delta) => this.live.receive(delta))
   }
@@ -337,7 +349,7 @@ export class ControlPlane {
     }, Math.max(1_000, Math.floor(ttlMs / 3)))
     renewTimer.unref?.()
 
-    const state: SessionRuntimeState = { lease, renewTimer, queue: Promise.resolve() }
+    const state: SessionRuntimeState = { lease, renewTimer, queue: Promise.resolve(), emissions: Promise.resolve() }
     this.runtimes.set(sessionId, state)
     this.log(`runtime.activate session=${sessionId} epoch=${lease.epoch}`)
     return state
@@ -367,7 +379,7 @@ export class ControlPlane {
     clearInterval(state.renewTimer)
     // 等待审批的 turn 可能挂起很久：先取消，再有界等待队列收尾（G3a）。
     await this.kernel.cancel(sessionId).catch(() => undefined)
-    await settleBounded(state.queue, 3_000)
+    await settleBounded(Promise.all([state.queue, state.emissions]), 3_000)
     await this.store.releaseWriter(state.lease).catch(() => undefined)
     await this.kernel.evict(sessionId).catch(() => undefined)
     this.log(`runtime.deactivate session=${sessionId}`)
@@ -377,6 +389,7 @@ export class ControlPlane {
   private async persistEmission(emission: KernelEntryEmission): Promise<void> {
     if (emission.status !== undefined) this.phase.set(emission.sessionId, emission.status)
     if (emission.error !== undefined) await this.recordTurnFailure(emission.sessionId, emission.error)
+    if (emission.truncated === true) await this.recordTruncation(emission.sessionId)
     const state = this.runtimes.get(emission.sessionId)
     if (state === undefined) {
       this.log(`emission.dropped session=${emission.sessionId} reason=no-runtime`)
@@ -430,15 +443,35 @@ export class ControlPlane {
     if (error instanceof Error && error.name === 'AbortError') return
     const shape = toErrorShape(error)
     if (shape.code === 'GATEWAY_ABORTED') return
-    const entry = {
-      type: 'system.notice' as const,
+    await this.commitNoticeEntry(sessionId, {
+      type: 'system.notice',
       data: {
-        level: 'warning' as const,
+        level: 'warning',
         text: noticeText(shape),
         code: shape.code,
         retryable: shape.retryable,
       },
-    }
+    })
+  }
+
+  /**
+   * 本轮以 `max-tokens` 结束：回答被单次输出上限截断。
+   * 不是失败（assistant 条目已落库），但不提示就会被当成"会话被掐断"。
+   */
+  private async recordTruncation(sessionId: SessionId): Promise<void> {
+    await this.commitNoticeEntry(sessionId, {
+      type: 'system.notice',
+      data: {
+        level: 'warning',
+        text: noticeText({ code: 'OUTPUT_TRUNCATED', message: '', retryable: false }),
+        code: 'OUTPUT_TRUNCATED',
+        retryable: false,
+      },
+    })
+  }
+
+  /** 提示条目的统一落库口：有活跃运行时用其写权，否则临时持权。 */
+  private async commitNoticeEntry(sessionId: SessionId, entry: NewEntry): Promise<void> {
     const at = this.now()
     try {
       const state = this.runtimes.get(sessionId)
@@ -502,6 +535,8 @@ const NOTICE_COPY: Partial<Record<PobuddyErrorShape['code'], string>> = {
   GATEWAY_RATE_LIMITED: '请求过于频繁，请稍后重试',
   GATEWAY_CONFIG_STALE: '服务端模型配置同步中，暂不可提交',
   GATEWAY_UPSTREAM_FAILED: '模型服务暂不可用',
+  GATEWAY_TIMEOUT: '模型响应超时，已生成内容未完成，请重试或把任务拆小',
+  OUTPUT_TRUNCATED: '输出达到模型单次上限，本轮内容被截断；发送「继续」可接着写，或把任务拆成更小的步骤',
   PROVIDER_UNREACHABLE: '模型服务暂不可用',
   PROVIDER_MODEL_NOT_FOUND: '上游模型 ID 配置有误，请联系管理员核对',
   ADMIN_READ_ONLY: '服务端只读维护中',

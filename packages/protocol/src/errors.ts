@@ -23,7 +23,10 @@ export type PobuddyErrorCode =
   | 'GATEWAY_RATE_LIMITED'
   | 'GATEWAY_UPSTREAM_FAILED'
   | 'GATEWAY_ABORTED'
+  | 'GATEWAY_TIMEOUT'
   | 'GATEWAY_CONFIG_STALE'
+  // 输出层：模型在本轮达到单次输出上限被截断（不是传输失败）
+  | 'OUTPUT_TRUNCATED'
   // 模型目录/Provider（管理端 §6）
   | 'MODEL_NOT_FOUND'
   | 'MODEL_NOT_VISIBLE'

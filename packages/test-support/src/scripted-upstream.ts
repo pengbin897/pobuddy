@@ -7,6 +7,8 @@ export interface ScriptedTurn {
   readonly usage?: { readonly inputTokens: number; readonly outputTokens: number }
   /** 模拟上游故障。 */
   readonly error?: { readonly code: string; readonly message: string; readonly retryable: boolean }
+  /** 终结帧原因；缺省按是否带 toolCalls 推断（用于复现 max-tokens 截断）。 */
+  readonly finishReason?: 'stop' | 'tool-calls' | 'max-tokens'
   /** 每个 text-delta 之间的延迟（毫秒），用于取消传播测试。 */
   readonly deltaDelayMs?: number
   /** 触发流式输出前的等待（毫秒）。 */
@@ -70,7 +72,7 @@ export class ScriptedUpstream {
     }
     yield {
       type: 'finish',
-      reason: (turn.toolCalls?.length ?? 0) > 0 ? 'tool-calls' : 'stop',
+      reason: turn.finishReason ?? ((turn.toolCalls?.length ?? 0) > 0 ? 'tool-calls' : 'stop'),
       model: request.request.model,
     }
   }
