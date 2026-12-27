@@ -30,7 +30,7 @@ export function createSettingsModal(ctx, options = {}) {
     el('div', { class: 'settings-side' }, [
       el('h2', { class: 'settings-title' }, '设置'),
       nav,
-      el('p', { class: 'settings-side-foot' }, '警伴 · 测试环境'),
+      el('p', { class: 'settings-side-foot' }, 'pobuddy · 测试环境'),
     ]),
     page,
   ])
@@ -169,7 +169,7 @@ export function createSettingsModal(ctx, options = {}) {
       el('div', { class: 'about-brand' }, [
         brandMark(48),
         el('div', {}, [
-          el('p', { class: 'about-name' }, '警伴'),
+          el('p', { class: 'about-name' }, 'pobuddy'),
           el('p', { class: 'about-sub' }, `WebUI 测试形态 · v${ctx.meta.version ?? CLIENT_VERSION}`),
         ]),
       ]),

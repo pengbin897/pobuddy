@@ -31,6 +31,7 @@ function splitList(text) {
 
 export function createExpertsView(ctx, options = {}) {
   const embedded = options.embedded === true
+  const externalSearch = options.search
   let filter = 'all'
   let category = ''
   let query = ''
@@ -43,6 +44,7 @@ export function createExpertsView(ctx, options = {}) {
   let loadSeq = 0
   let wizard = null
   let detail = null
+  let unsubscribeSearch = null
   const busy = new Set()
 
   const searchInput = el('input', {
@@ -72,7 +74,7 @@ export function createExpertsView(ctx, options = {}) {
         filterSlot,
         categoryRow,
         el('div', { class: 'mk-toolbar-end' }, [
-          el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
+          embedded ? null : el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
           createButton,
           refreshButton,
         ]),
@@ -168,11 +170,16 @@ export function createExpertsView(ctx, options = {}) {
     }
   }
 
+  function activeQuery() {
+    return externalSearch === undefined ? query : externalSearch.getQuery()
+  }
+
   function visibleItems() {
-    if (query.length === 0) return items
+    const needle = activeQuery()
+    if (needle.length === 0) return items
     return items.filter((item) => {
       const haystack = `${item.displayName} ${item.name} ${item.description} ${item.whenToUse} ${(item.tags ?? []).join(' ')}`
-      return haystack.toLowerCase().includes(query)
+      return haystack.toLowerCase().includes(needle)
     })
   }
 
@@ -183,12 +190,13 @@ export function createExpertsView(ctx, options = {}) {
       grid.append(spinner('正在加载专家…'))
       return
     }
+    const needle = activeQuery()
     const rows = visibleItems()
     if (rows.length === 0) {
       grid.append(
         emptyState(
-          query.length > 0 ? '没有匹配的专家' : filter === 'mine' ? '还没有创建专家' : '暂无可用专家',
-          query.length > 0
+          needle.length > 0 ? '没有匹配的专家' : filter === 'mine' ? '还没有创建专家' : '暂无可用专家',
+          needle.length > 0
             ? '换一个关键词，或清理搜索条件。'
             : filter === 'mine'
               ? '通过「创建专家」描述你的需求，生成配置并确认后保存为草稿。'
@@ -677,6 +685,7 @@ export function createExpertsView(ctx, options = {}) {
     element: root,
     count: () => items.length,
     mount() {
+      if (externalSearch !== undefined) unsubscribeSearch = externalSearch.subscribe(() => renderBody())
       renderFilters()
       renderCategories()
       void ensureModels()
@@ -684,6 +693,8 @@ export function createExpertsView(ctx, options = {}) {
     },
     destroy() {
       loadSeq += 1
+      if (unsubscribeSearch !== null) unsubscribeSearch()
+      unsubscribeSearch = null
       detail?.close()
       detail = null
       closeWizard()

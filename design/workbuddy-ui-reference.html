@@ -1,0 +1,756 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>WorkBuddy UI 参考（按 app.asar 结构重建）</title>
+<!--
+  用途：端侧 UI 对照参考，不是产品页面，也不参与构建。
+
+  依据（WorkBuddy.app/Contents/Resources/app.asar）：
+  - renderer/index.html        骨架屏 DOM 与几何令牌（titlebar 38px、sidebar 220px、内容区居中）
+  - renderer/assets/*.js       编译后的组件树：
+      · 主页   HomeHeader / SceneTabs / HomeComposer（common-B21pntRT.js）
+      · 插件页 plugin-market-view / top-bar / category-tabs / discover-group / plugin-card
+              （plugin-market-B01jSH8T.js）
+  - renderer/assets/*.css      home-DS48PwJK.css、plugin-market-BCwaW49w.css、
+                              unified-market-header-C58HZwsB.css、common-D4m-Sxxw.css
+  - zh-CN 语言包               home.header.* / home.sceneTabs.* / pluginMarket.* / welcome.mode.*
+
+  标注：
+  - 使用 wb-* / plugin-market-* 类名与数值的部分，结构与样式均取自上述产物；
+  - ref-* 前缀的是本页为展示而补的外壳（窗口条、侧栏、输入盒内部），
+    WorkBuddy 该区域由 preload/IPC 与私有组件渲染，浏览器内无法启动，只能按骨架屏尺寸近似。
+  不是截图；页面中没有任何 WorkBuddy 的业务脚本。
+-->
+<style>
+  :root {
+    --wb-bg-primary: #fff;
+    --wb-bg-secondary: #f7f7f7;
+    --wb-palette-gray-3: #f2f2f2;
+    --wb-palette-gray-4: #ebebeb;
+    --wb-palette-gray-5: #e6e6e6;
+    --wb-color-text-primary: #000;
+    --wb-color-text-secondary: rgba(0, 0, 0, 0.7);
+    --wb-color-text-tertiary: rgba(0, 0, 0, 0.5);
+    --wb-color-text-disabled: rgba(0, 0, 0, 0.3);
+    --wb-color-border-primary: #e6e6e6;
+    --wb-border-card-static: #f2f2f2;
+    --wb-bg-card: #fff;
+    --wb-font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    --wb-shadow-input: 0 16px 32px -8px rgba(0, 0, 0, 0.031), 0 2px 4px -4px rgba(0, 0, 0, 0.059);
+    --wb-shadow-card: 0 4px 12px rgba(0, 0, 0, 0.031);
+
+    /* 骨架屏令牌：renderer/index.html :root */
+    --sk-titlebar-h: 38px;
+    --sk-sidebar-w: 220px;
+    --sk-titlebar-bg: #f5f5f5;
+    --sk-sidebar-bg: #f7f7f8;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: #eceef1;
+    color: var(--wb-color-text-primary);
+    font-family: var(--wb-font-family);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ---------- 参考页外壳（非 WorkBuddy） ---------- */
+  .ref-bar { padding: 14px 24px; background: #10233f; color: #cfdcee; font-size: 12.5px; line-height: 19px; }
+  .ref-bar strong { color: #fff; }
+  .ref-bar code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .ref-wrap { max-width: 1240px; margin: 0 auto; padding: 26px 24px 72px; }
+  .ref-block { margin-bottom: 38px; }
+  .ref-h { margin: 0 0 4px; font-size: 15px; line-height: 23px; }
+  .ref-src { margin: 0 0 12px; color: #5b6472; font-size: 12px; line-height: 18px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .ref-legend { display: flex; gap: 18px; flex-wrap: wrap; margin: 0 0 14px; font-size: 12px; color: #47505e; }
+  .ref-legend b { font-weight: 600; color: #1d2734; }
+
+  /* ---------- 窗口（外壳近似） ---------- */
+  .ref-win {
+    border-radius: 10px;
+    overflow: hidden;
+    background: #fff;
+    box-shadow: 0 0 0 1px #d6dae1, 0 18px 40px -28px rgba(15, 35, 63, 0.45);
+    display: flex;
+    flex-direction: column;
+    height: 620px;
+  }
+  .ref-titlebar {
+    height: var(--sk-titlebar-h);
+    flex: 0 0 auto;
+    background: var(--sk-titlebar-bg);
+    border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    gap: 8px;
+  }
+  .ref-dot { width: 11px; height: 11px; border-radius: 50%; background: #d3d3d3; }
+  .ref-dot.r { background: #ff5f57; } .ref-dot.y { background: #febc2e; } .ref-dot.g { background: #28c840; }
+  .ref-tb-title { flex: 1; text-align: center; font-size: 12px; color: rgba(0, 0, 0, 0.45); }
+  .ref-win-body { flex: 1; min-height: 0; display: flex; }
+
+  /* ---------- 侧栏（按骨架屏 220px 近似） ---------- */
+  .ref-side {
+    width: var(--sk-sidebar-w);
+    flex: 0 0 var(--sk-sidebar-w);
+    background: var(--sk-sidebar-bg);
+    border-right: 1px solid rgba(0, 0, 0, 0.06);
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    overflow: hidden;
+  }
+  .ref-new {
+    height: 34px;
+    border-radius: 8px;
+    background: #fff;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px;
+    font-size: 13px;
+    color: var(--wb-color-text-primary);
+    margin-bottom: 6px;
+  }
+  .ref-nav {
+    height: 28px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 8px;
+    font-size: 13px;
+    color: var(--wb-color-text-secondary);
+  }
+  .ref-nav.is-active { background: rgba(0, 0, 0, 0.05); color: var(--wb-color-text-primary); }
+  .ref-nav-g { width: 15px; text-align: center; opacity: 0.6; font-size: 12px; }
+  .ref-sec { margin: 14px 8px 4px; font-size: 11px; line-height: 16px; color: rgba(0, 0, 0, 0.4); }
+  .ref-chat {
+    height: 30px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    padding: 0 8px;
+    font-size: 12.5px;
+    color: var(--wb-color-text-secondary);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .ref-chat:hover { background: rgba(0, 0, 0, 0.04); }
+  .ref-side-foot { margin-top: auto; display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 12.5px; color: var(--wb-color-text-secondary); }
+  .ref-avatar { width: 22px; height: 22px; border-radius: 50%; background: #d9dde4; }
+
+  /* ================= 主页（.wb-home-* 取自 common / home CSS） ================= */
+  .wb-home-route {
+    flex: 1;
+    min-width: 0;
+    background: #fff;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    overflow: hidden;
+  }
+  .ref-home-scroll { flex: 1; min-height: 0; display: flex; overflow: auto; }
+  .wb-home-page {
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 100%;
+    max-width: 848px;
+    min-height: 100%;
+    margin: 0 auto;
+    padding: 0 24px;
+    justify-content: center;
+  }
+  .wb-home-page__main-content {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 20px;
+  }
+  .wb-home-header { width: 100%; text-align: center; margin-bottom: 16px; }
+  .wb-home-header__title-wrap { display: flex; flex-direction: column; align-items: center; gap: 0; }
+  .wb-home-header__title {
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 30px;
+    line-height: 42px;
+    font-weight: 600;
+    letter-spacing: 0;
+    color: var(--wb-color-text-primary);
+  }
+  .wb-home-header__subtitle {
+    margin-top: 8px;
+    color: var(--wb-color-text-secondary);
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  .wb-scene-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 100px;
+    background-color: var(--wb-palette-gray-3);
+    box-shadow: inset 0 0 0 0.5px var(--wb-color-border-primary);
+    margin-bottom: 0;
+  }
+  .wb-scene-tabs__pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: auto;
+    padding: 5px 12px;
+    border: 0;
+    border-radius: 100px;
+    background: transparent;
+    color: var(--wb-color-text-secondary);
+    font-family: inherit;
+    font-size: 14px;
+    line-height: 22px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .wb-scene-tabs__pill.is-active {
+    background: var(--wb-bg-primary);
+    color: var(--wb-color-text-primary);
+    font-weight: 600;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.051);
+  }
+  .wb-scene-tabs__icon { width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; }
+
+  .wb-home-composer { width: 100%; min-width: 0; }
+  .wb-home-composer__chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-bottom: 12px; }
+  .wb-home-composer__chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 32px;
+    padding: 0 12px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background-color: var(--wb-bg-secondary);
+    color: var(--wb-color-text-secondary);
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 20px;
+    font-weight: 400;
+    cursor: pointer;
+  }
+
+  /* .cr-input-box__main：24px 圆角 + 双层投影（common-D4m-Sxxw.css） */
+  .cr-input-box__main {
+    position: relative;
+    border-radius: 24px;
+    background: var(--wb-bg-primary);
+    box-shadow: var(--wb-shadow-input), inset 0 0 0 0.5px var(--wb-color-border-primary);
+    padding: 14px 16px 12px;
+  }
+  .ref-input-line {
+    min-height: 64px;
+    padding: 2px 2px 8px;
+    font-size: 15px;
+    line-height: 24px;
+    color: var(--wb-color-text-tertiary);
+  }
+  .ref-input-tools { display: flex; align-items: center; gap: 6px; }
+  .ref-tool {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--wb-color-text-secondary);
+    font-family: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .ref-tool:hover { background: var(--wb-palette-gray-3); }
+  .ref-spacer { flex: 1; }
+  .ref-send {
+    width: 32px;
+    height: 32px;
+    border: 0;
+    border-radius: 50%;
+    background: #000;
+    color: #fff;
+    font-size: 15px;
+    line-height: 32px;
+    text-align: center;
+    cursor: pointer;
+  }
+  .ref-slogan {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 12px;
+    text-align: center;
+    color: var(--wb-color-text-disabled);
+    font-size: 12px;
+    line-height: 18px;
+    pointer-events: none;
+  }
+
+  /* ================= 插件市场（plugin-market-* 取自 plugin-market CSS） ================= */
+  .plugin-market-view {
+    flex: 1;
+    min-width: 0;
+    background: var(--wb-bg-primary);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .plugin-market-top-bar {
+    flex: none;
+    width: 100%;
+    max-width: 1360px;
+    margin: 0 auto;
+    height: 64px;
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .plugin-market-top-bar__title { margin: 0; font-size: 18px; line-height: 26px; font-weight: 600; }
+  .plugin-market-top-bar__toolbar { display: flex; align-items: center; gap: 8px; }
+  .ref-search {
+    width: 200px;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px;
+    border: 1px solid var(--wb-colour-border-default, #e6e6e6);
+    border-radius: 8px;
+    background: #fff;
+    color: var(--wb-color-text-tertiary);
+    font-size: 13px;
+  }
+  .ref-btn {
+    height: 32px;
+    padding: 0 14px;
+    border-radius: 8px;
+    border: 1px solid rgba(0, 0, 0, 0.1);
+    background: #fff;
+    color: var(--wb-color-text-primary);
+    font-family: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .ref-btn.is-primary { background: #000; border-color: #000; color: #fff; }
+
+  .plugin-market-view__body { flex: 1; min-height: 0; overflow: auto; padding: 0 0 24px; }
+  .plugin-market-body-inner { width: 100%; max-width: 1360px; margin: 0 auto; padding: 0 24px; }
+  .plugin-market-view__subtitle {
+    margin: 0 0 24px;
+    color: var(--wb-color-text-secondary);
+    font-size: 14px;
+    line-height: 22px;
+  }
+
+  .plugin-market-category-tabs { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .plugin-market-category-tabs__list { display: flex; align-items: center; gap: 24px; }
+  .plugin-market-category-tabs__tab {
+    height: 32px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: rgba(0, 0, 0, 0.5);
+    font-family: inherit;
+    font-size: 16px;
+    line-height: 24px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .plugin-market-category-tabs__tab.is-active { color: var(--wb-color-text-primary); }
+
+  .plugin-market-discover-panel { display: flex; flex-direction: column; gap: 32px; margin-top: 20px; }
+  .plugin-market-discover-group__header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 0;
+    margin: 0 0 12px;
+    border: 0;
+    background: transparent;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .plugin-market-discover-group__title { margin: 0; font-size: 16px; line-height: 24px; font-weight: 500; color: var(--wb-color-text-primary); }
+  .plugin-market-discover-group__chevron { color: var(--wb-color-text-tertiary); font-size: 12px; }
+  .plugin-market-discover-group__grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+
+  .plugin-market-plugin-card {
+    position: relative;
+    display: flex;
+    min-width: 0;
+    height: fit-content;
+    padding: 20px 20px 16px;
+    border: 1px solid var(--wb-border-card-static);
+    border-radius: 16px;
+    background: var(--wb-bg-card);
+    box-shadow: var(--wb-shadow-card);
+    cursor: pointer;
+  }
+  .plugin-market-plugin-card__content { display: flex; flex-direction: column; flex: 1; gap: 12px; min-width: 0; position: relative; }
+  .plugin-market-plugin-card__main { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+  .plugin-market-plugin-card__icon {
+    flex-shrink: 0;
+    width: 48px;
+    height: 48px;
+    border: 1px solid var(--wb-border-card-static);
+    border-radius: 16px;
+    background: #fff;
+    text-align: center;
+    font-size: 18px;
+    line-height: 48px;
+    overflow: hidden;
+  }
+  .plugin-market-plugin-card__info { display: flex; flex-direction: column; flex: 1; gap: 4px; min-width: 0; }
+  .plugin-market-plugin-card__title {
+    margin: 0;
+    overflow: hidden;
+    color: var(--wb-color-text-primary);
+    font-size: 16px;
+    line-height: 24px;
+    font-weight: 500;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    padding-right: 30px;
+  }
+  .plugin-market-plugin-card__desc {
+    margin: 0;
+    overflow: hidden;
+    color: var(--wb-color-text-secondary);
+    font-size: 14px;
+    line-height: 22px;
+    font-weight: 400;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .plugin-market-plugin-card__footer {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin: 0;
+    color: var(--wb-color-text-secondary);
+    font-size: 14px;
+    line-height: 22px;
+  }
+  .plugin-market-plugin-card__action-btn {
+    position: absolute;
+    top: 18px;
+    right: 18px;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: var(--wb-palette-gray-3);
+    color: var(--wb-color-text-primary);
+    font-size: 14px;
+    line-height: 24px;
+    cursor: pointer;
+  }
+  .plugin-market-plugin-card__action-btn:hover { background: var(--wb-palette-gray-5); }
+
+  /* ---------- 来源对照表 ---------- */
+  .ref-table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 12px; overflow: hidden; font-size: 13px; line-height: 20px; }
+  .ref-table th, .ref-table td { padding: 9px 12px; border-bottom: 1px solid #e7eaef; text-align: left; vertical-align: top; }
+  .ref-table th { background: #f6f7f9; font-weight: 600; }
+  .ref-table code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+
+  @media (max-width: 960px) {
+    .plugin-market-discover-group__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
+</head>
+<body>
+
+<div class="ref-bar">
+  <strong>结构参考，非截图。</strong>
+  类名与数值来自 WorkBuddy <code>app.asar</code> 的编译产物（组件树 + CSS + zh-CN 文案）；
+  <code>ref-*</code> 部分是按骨架屏尺寸补的窗口与侧栏外壳，WorkBuddy 该区域依赖 preload/IPC，浏览器内无法启动。
+</div>
+
+<div class="ref-wrap">
+
+  <section class="ref-block">
+    <h2 class="ref-h">1. 主页</h2>
+    <p class="ref-src">HomeHeader → SceneTabs → HomeComposer（chips 在输入框上方）→ 底部 slogan</p>
+    <div class="ref-legend">
+      <span><b>取自产物</b>：标题 30/42 600、场景胶囊、输入盒 24px 圆角与双层投影、芯片 32/8/13、slogan 12px</span>
+      <span><b>未渲染</b>：常用问法卡片（playbooks 由 lazy chunk 注入，结构未取到）</span>
+    </div>
+
+    <div class="ref-win">
+      <div class="ref-titlebar">
+        <span class="ref-dot r"></span><span class="ref-dot y"></span><span class="ref-dot g"></span>
+        <span class="ref-tb-title">WorkBuddy</span>
+      </div>
+      <div class="ref-win-body">
+        <aside class="ref-side">
+          <div class="ref-new"><span>＋</span><span>新建任务</span></div>
+          <div class="ref-nav is-active"><span class="ref-nav-g">◍</span><span>助理</span></div>
+          <div class="ref-nav"><span class="ref-nav-g">▤</span><span>项目</span></div>
+          <div class="ref-nav"><span class="ref-nav-g">✦</span><span>专家</span></div>
+          <div class="ref-nav"><span class="ref-nav-g">⟳</span><span>自动化</span></div>
+          <div class="ref-nav"><span class="ref-nav-g">⋯</span><span>更多</span></div>
+          <div class="ref-sec">任务</div>
+          <div class="ref-chat">整理周报素材</div>
+          <div class="ref-chat">反诈宣传稿</div>
+          <div class="ref-chat">案件简报初稿</div>
+          <div class="ref-sec">空间</div>
+          <div class="ref-chat">部门共享空间</div>
+          <div class="ref-chat">我的空间</div>
+          <div class="ref-side-foot"><span class="ref-avatar"></span><span>演示账号</span></div>
+        </aside>
+
+        <div class="wb-home-route">
+          <div class="ref-home-scroll">
+            <div class="wb-home-page">
+              <div class="wb-home-page__main-content">
+                <header class="wb-home-header">
+                  <div class="wb-home-header__title-wrap">
+                    <h1 class="wb-home-header__title"><span>WorkBuddy, 我帮你</span></h1>
+                  </div>
+                </header>
+
+                <div class="wb-scene-tabs" role="tablist" aria-label="场景切换">
+                  <button type="button" class="wb-scene-tabs__pill is-active" role="tab" aria-selected="true">
+                    <span class="wb-scene-tabs__icon">▤</span><span>办公</span>
+                  </button>
+                  <button type="button" class="wb-scene-tabs__pill" role="tab" aria-selected="false">
+                    <span class="wb-scene-tabs__icon">⌘</span><span>开发</span>
+                  </button>
+                  <button type="button" class="wb-scene-tabs__pill" role="tab" aria-selected="false">
+                    <span class="wb-scene-tabs__icon">✦</span><span>设计</span>
+                  </button>
+                </div>
+
+                <div class="wb-home-composer">
+                  <div class="wb-home-composer__chips" aria-label="快捷问法">
+                    <button type="button" class="wb-home-composer__chip">制作 PPT</button>
+                    <button type="button" class="wb-home-composer__chip">会议纪要</button>
+                    <button type="button" class="wb-home-composer__chip">数据分析</button>
+                    <button type="button" class="wb-home-composer__chip">邮件起草</button>
+                  </div>
+
+                  <div class="cr-input-box__main">
+                    <div class="ref-input-line">让我帮你处理这份文件...</div>
+                    <div class="ref-input-tools">
+                      <button type="button" class="ref-tool">＋</button>
+                      <button type="button" class="ref-tool">办公 · 自动</button>
+                      <span class="ref-spacer"></span>
+                      <button type="button" class="ref-send" aria-label="发送">↑</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <p class="ref-slogan">内容由 AI 生成，请核实重要信息</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="ref-block">
+    <h2 class="ref-h">2. 插件市场</h2>
+    <p class="ref-src">plugin-market-view → top-bar → view__body（subtitle / category-tabs / discover-group / plugin-card）</p>
+    <div class="ref-legend">
+      <span><b>取自产物</b>：顶栏 64px、标题 18/26 600、搜索 200px、分类标签 16/24 500 间距 24、卡片 16px 圆角与 48px 图标</span>
+      <span><b>固定值</b>：分组“热门/效率”与卡片内容为示例数据</span>
+    </div>
+
+    <div class="ref-win">
+      <div class="ref-titlebar">
+        <span class="ref-dot r"></span><span class="ref-dot y"></span><span class="ref-dot g"></span>
+        <span class="ref-tb-title">WorkBuddy</span>
+      </div>
+      <div class="ref-win-body">
+        <aside class="ref-side">
+          <div class="ref-new"><span>＋</span><span>新建任务</span></div>
+          <div class="ref-nav"><span class="ref-nav-g">◍</span><span>助理</span></div>
+          <div class="ref-nav"><span class="ref-nav-g">▤</span><span>项目</span></div>
+          <div class="ref-nav is-active"><span class="ref-nav-g">✦</span><span>专家</span></div>
+          <div class="ref-nav"><span class="ref-nav-g">⟳</span><span>自动化</span></div>
+          <div class="ref-nav"><span class="ref-nav-g">⋯</span><span>更多</span></div>
+          <div class="ref-sec">任务</div>
+          <div class="ref-chat">整理周报素材</div>
+          <div class="ref-chat">反诈宣传稿</div>
+          <div class="ref-side-foot"><span class="ref-avatar"></span><span>演示账号</span></div>
+        </aside>
+
+        <section class="plugin-market-view" aria-label="插件市场">
+          <div class="plugin-market-top-bar">
+            <h1 class="plugin-market-top-bar__title">插件市场</h1>
+            <div class="plugin-market-top-bar__toolbar">
+              <div class="ref-search"><span>⌕</span><span>找插件、专家、技能</span></div>
+              <button type="button" class="ref-btn">专家</button>
+              <button type="button" class="ref-btn is-primary">我的</button>
+            </div>
+          </div>
+
+          <div class="plugin-market-view__body">
+            <div class="plugin-market-body-inner">
+              <p class="plugin-market-view__subtitle">连接器全新升级成插件，让 AI 连接更多工具</p>
+
+              <div class="plugin-market-category-tabs">
+                <div class="plugin-market-category-tabs__list" role="tablist">
+                  <button type="button" class="plugin-market-category-tabs__tab is-active" role="tab" aria-selected="true">插件</button>
+                  <button type="button" class="plugin-market-category-tabs__tab" role="tab" aria-selected="false">专家 12</button>
+                  <button type="button" class="plugin-market-category-tabs__tab" role="tab" aria-selected="false">技能 28</button>
+                </div>
+              </div>
+
+              <div class="plugin-market-discover-panel">
+                <section class="plugin-market-discover-group">
+                  <button type="button" class="plugin-market-discover-group__header">
+                    <h2 class="plugin-market-discover-group__title">热门</h2>
+                    <span class="plugin-market-discover-group__chevron">›</span>
+                  </button>
+                  <div class="plugin-market-discover-group__grid">
+                    <article class="plugin-market-plugin-card">
+                      <div class="plugin-market-plugin-card__content">
+                        <div class="plugin-market-plugin-card__main">
+                          <div class="plugin-market-plugin-card__icon">会</div>
+                          <div class="plugin-market-plugin-card__info">
+                            <h3 class="plugin-market-plugin-card__title">会议纪要助手</h3>
+                            <p class="plugin-market-plugin-card__desc">整理录音与速记，输出待办与决议</p>
+                            <div class="plugin-market-plugin-card__footer">3 个技能 · 1 个连接器</div>
+                          </div>
+                        </div>
+                      </div>
+                      <button type="button" class="plugin-market-plugin-card__action-btn" aria-label="安装">＋</button>
+                    </article>
+
+                    <article class="plugin-market-plugin-card">
+                      <div class="plugin-market-plugin-card__content">
+                        <div class="plugin-market-plugin-card__main">
+                          <div class="plugin-market-plugin-card__icon">数</div>
+                          <div class="plugin-market-plugin-card__info">
+                            <h3 class="plugin-market-plugin-card__title">经营数据分析</h3>
+                            <p class="plugin-market-plugin-card__desc">连接表格与数据库，生成口径一致的周报</p>
+                            <div class="plugin-market-plugin-card__footer">2 个技能 · 2 个连接器</div>
+                          </div>
+                        </div>
+                      </div>
+                      <button type="button" class="plugin-market-plugin-card__action-btn" aria-label="安装">＋</button>
+                    </article>
+
+                    <article class="plugin-market-plugin-card">
+                      <div class="plugin-market-plugin-card__content">
+                        <div class="plugin-market-plugin-card__main">
+                          <div class="plugin-market-plugin-card__icon">研</div>
+                          <div class="plugin-market-plugin-card__info">
+                            <h3 class="plugin-market-plugin-card__title">行业研究专家</h3>
+                            <p class="plugin-market-plugin-card__desc">检索公开资料并输出带引用的调研摘要</p>
+                            <div class="plugin-market-plugin-card__footer">4 个技能 · 1 个连接器</div>
+                          </div>
+                        </div>
+                      </div>
+                      <button type="button" class="plugin-market-plugin-card__action-btn" aria-label="安装">＋</button>
+                    </article>
+                  </div>
+                </section>
+
+                <section class="plugin-market-discover-group">
+                  <button type="button" class="plugin-market-discover-group__header">
+                    <h2 class="plugin-market-discover-group__title">效率</h2>
+                    <span class="plugin-market-discover-group__chevron">›</span>
+                  </button>
+                  <div class="plugin-market-discover-group__grid">
+                    <article class="plugin-market-plugin-card">
+                      <div class="plugin-market-plugin-card__content">
+                        <div class="plugin-market-plugin-card__main">
+                          <div class="plugin-market-plugin-card__icon">客</div>
+                          <div class="plugin-market-plugin-card__info">
+                            <h3 class="plugin-market-plugin-card__title">客户跟进</h3>
+                            <p class="plugin-market-plugin-card__desc">汇总往来邮件与工单，提示下一步动作</p>
+                            <div class="plugin-market-plugin-card__footer">1 个技能 · 2 个连接器</div>
+                          </div>
+                        </div>
+                      </div>
+                      <button type="button" class="plugin-market-plugin-card__action-btn" aria-label="安装">＋</button>
+                    </article>
+
+                    <article class="plugin-market-plugin-card">
+                      <div class="plugin-market-plugin-card__content">
+                        <div class="plugin-market-plugin-card__main">
+                          <div class="plugin-market-plugin-card__icon">档</div>
+                          <div class="plugin-market-plugin-card__info">
+                            <h3 class="plugin-market-plugin-card__title">合同审阅</h3>
+                            <p class="plugin-market-plugin-card__desc">按条款清单标注风险并给出修改建议</p>
+                            <div class="plugin-market-plugin-card__footer">2 个技能 · 1 个连接器</div>
+                          </div>
+                        </div>
+                      </div>
+                      <button type="button" class="plugin-market-plugin-card__action-btn" aria-label="安装">＋</button>
+                    </article>
+
+                    <article class="plugin-market-plugin-card">
+                      <div class="plugin-market-plugin-card__content">
+                        <div class="plugin-market-plugin-card__main">
+                          <div class="plugin-market-plugin-card__icon">译</div>
+                          <div class="plugin-market-plugin-card__info">
+                            <h3 class="plugin-market-plugin-card__title">多语翻译</h3>
+                            <p class="plugin-market-plugin-card__desc">保留格式与术语表，支持批量文档</p>
+                            <div class="plugin-market-plugin-card__footer">1 个技能 · 0 个连接器</div>
+                          </div>
+                        </div>
+                      </div>
+                      <button type="button" class="plugin-market-plugin-card__action-btn" aria-label="安装">＋</button>
+                    </article>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <section class="ref-block">
+    <h2 class="ref-h">3. 与端侧实现的差异</h2>
+    <table class="ref-table">
+      <thead>
+        <tr><th>元素</th><th>WorkBuddy 实测</th><th>端侧当前</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>整页外壳</td><td>38px 标题栏 + 220px 侧栏（助理/项目/专家/自动化/更多）+ 主内容区</td><td>侧栏为专家/技能/连接器/插件四项，无标题栏</td></tr>
+        <tr><td>主页标题</td><td>30px/42px 600；副标题仅在门户配置启用时出现</td><td>30px/42px，固定显示“你的办公超能力”</td></tr>
+        <tr><td>场景胶囊</td><td>办公 / 开发 / 设计；胶囊底 <code>#f2f2f2</code>、<code>inset 0 0 0 .5px #e6e6e6</code>、项 14/22</td><td>日常办公 / 分析研判；数值一致</td></tr>
+        <tr><td>快捷芯片</td><td>32 高、圆角 8、13px，位于输入框上方</td><td>30 高、999px 胶囊、12.5px</td></tr>
+        <tr><td>输入盒</td><td>24px 圆角，<code>0 16px 32px -8px #00000008, 0 2px 4px -4px #0000000f</code></td><td>一致</td></tr>
+        <tr><td>底部说明</td><td>12px/18px，<code>rgba(0,0,0,.3)</code></td><td>11px/18px</td></tr>
+        <tr><td>插件页顶栏</td><td>64px 高，标题 18/26 600，搜索 200px，“专家 / 我的”按钮</td><td>无顶栏；页面标题在外壳顶栏</td></tr>
+        <tr><td>分类标签</td><td>插件 / 专家 / 技能，16/24 500，间距 24</td><td>分段胶囊（全部/已连接 等）</td></tr>
+        <tr><td>卡片网格</td><td>固定 1 / 2 / 3 列，间距 16px</td><td><code>auto-fill minmax(288px,1fr)</code>，宽屏 4 列</td></tr>
+        <tr><td>卡片内容</td><td>48px 图标、标题 16/24 500、描述与页脚 14/22，页脚格式“N 个技能 · M 个连接器”</td><td>描述 14.5px；页脚为 meta 11.5px，无技能/连接器计数</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+</div>
+</body>
+</html>

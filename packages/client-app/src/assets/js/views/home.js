@@ -55,7 +55,7 @@ export function createHomeView(ctx) {
   let unsubscribeModels = null
   let unsubscribePrefs = null
 
-  const titleEl = el('h1', { class: 'home-title' }, [brandMark(30), el('span', {}, '警伴，我帮你')])
+  const titleEl = el('h1', { class: 'home-title' }, [brandMark(30), el('span', {}, 'pobuddy')])
   const subtitleEl = el('p', { class: 'home-sub' })
   const tabRow = el('div', { class: 'scene-tabs', attrs: { role: 'tablist', 'aria-label': '场景切换' } })
   const notice = el('div', { class: 'page-notice' })
@@ -77,12 +77,11 @@ export function createHomeView(ctx) {
   )
 
   const composer = createComposer({
-    placeholder: '给 警伴 发送消息，Enter 发送',
+    placeholder: '给 pobuddy 发送消息，Enter 发送',
     value: '',
     maxChars: ctx.meta.limits?.maxInputChars,
     workspaceLabel: ctx.meta.workspaceLabel ?? '测试工作区',
     autofocus: false,
-    header: chipsRow,
     leadingTools: [locationChip],
     canSubmit: () => {
       if (creating) return { disabled: true, reason: '正在创建会话…' }
@@ -102,7 +101,7 @@ export function createHomeView(ctx) {
       el('header', { class: 'home-head' }, [titleEl, subtitleEl]),
       tabRow,
       notice,
-      el('div', { class: 'home-composer' }, [composer.element]),
+      el('div', { class: 'home-composer' }, [chipsRow, composer.element]),
       el('section', { class: 'home-cases' }, [
         el('div', { class: 'home-cases-head' }, [caseTitle, caseMore]),
         caseGrid,

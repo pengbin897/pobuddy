@@ -27,12 +27,14 @@ const STATUS = {
 
 export function createConnectorsView(ctx, options = {}) {
   const embedded = options.embedded === true
+  const externalSearch = options.search
   let filter = 'all'
   let status = 'loading'
   let items = []
   let error = null
   let query = ''
   let loadSeq = 0
+  let unsubscribeSearch = null
   const disconnecting = new Set()
 
   const filterSlot = el('div', { class: 'mk-toolbar-slot' })
@@ -52,11 +54,11 @@ export function createConnectorsView(ctx, options = {}) {
 
   const root = el('section', { class: embedded ? 'mk-page is-embedded' : 'mk-page' }, [
     el('div', { class: 'mk-inner' }, [
-      embedded ? null : pageHead('连接外部系统与数据源，让警伴在授权范围内读取其中的文档、消息与数据'),
+      embedded ? null : pageHead('连接外部系统与数据源，让 pobuddy 在授权范围内读取其中的文档、消息与数据'),
       el('div', { class: 'mk-toolbar' }, [
         filterSlot,
         el('div', { class: 'mk-toolbar-end' }, [
-          el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
+          embedded ? null : el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
           refreshButton,
         ]),
       ]),
@@ -97,11 +99,16 @@ export function createConnectorsView(ctx, options = {}) {
     }
   }
 
+  function activeQuery() {
+    return externalSearch === undefined ? query : externalSearch.getQuery()
+  }
+
   function visibleItems() {
-    if (query.length === 0) return items
+    const needle = activeQuery()
+    if (needle.length === 0) return items
     return items.filter((item) => {
       const tools = (Array.isArray(item.tools) ? item.tools : []).map((tool) => `${tool.name} ${tool.title ?? ''}`)
-      return `${item.name} ${item.transport ?? ''} ${tools.join(' ')}`.toLowerCase().includes(query)
+      return `${item.name} ${item.transport ?? ''} ${tools.join(' ')}`.toLowerCase().includes(needle)
     })
   }
 
@@ -111,12 +118,13 @@ export function createConnectorsView(ctx, options = {}) {
       grid.append(spinner('正在加载连接器…'))
       return
     }
+    const needle = activeQuery()
     const rows = visibleItems()
     if (rows.length === 0) {
       grid.append(
         emptyState(
-          query.length > 0 ? '没有匹配的连接器' : '暂无可用连接器',
-          query.length > 0
+          needle.length > 0 ? '没有匹配的连接器' : '暂无可用连接器',
+          needle.length > 0
             ? '换一个关键词，或清理搜索条件。'
             : '管理员在「连接器」板块完成连接并授权后，这里会出现可用的外部系统。',
         ),
@@ -248,11 +256,14 @@ export function createConnectorsView(ctx, options = {}) {
     element: root,
     count: () => items.length,
     mount() {
+      if (externalSearch !== undefined) unsubscribeSearch = externalSearch.subscribe(() => renderBody())
       renderFilters()
       void load()
     },
     destroy() {
       loadSeq += 1
+      if (unsubscribeSearch !== null) unsubscribeSearch()
+      unsubscribeSearch = null
     },
   }
 }

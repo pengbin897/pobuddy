@@ -5,28 +5,54 @@ import { createExpertsView } from './experts.js'
 import { createSkillsView } from './skills.js'
 
 /**
- * 插件页：专家 / 技能 / 连接器统一入口。
+ * 插件市场：专家 / 技能 / 连接器统一入口。
  *
- * 版式对齐桌面端插件页：顶部 18/26 文字标签 + 一行说明，内容内嵌对应目录，
- * 目录各自保留筛选、搜索与真实动作，避免在插件页再复制一套挂载 / 断开逻辑。
+ * 版式对齐新版插件页：64px 顶栏（标题 + 200px 搜索）、14/22 副标题、
+ * 16/24 分类标签，内容内嵌对应目录；搜索在顶栏统一采集后下发给当前目录。
  */
 const TABS = [
-  { key: 'expert', label: '专家', icon: 'cap', create: (ctx) => createExpertsView(ctx, { embedded: true }) },
-  { key: 'skills', label: '技能', icon: 'sparkles', create: (ctx) => createSkillsView(ctx, { embedded: true }) },
-  { key: 'connectors', label: '连接器', icon: 'plug', create: (ctx) => createConnectorsView(ctx, { embedded: true }) },
+  { key: 'expert', label: '专家', create: (ctx, options) => createExpertsView(ctx, { ...options, embedded: true }) },
+  { key: 'skills', label: '技能', create: (ctx, options) => createSkillsView(ctx, { ...options, embedded: true }) },
+  { key: 'connectors', label: '连接器', create: (ctx, options) => createConnectorsView(ctx, { ...options, embedded: true }) },
 ]
 
 export function createMarketView(ctx) {
   let tab = TABS.some((item) => item.key === ctx.marketTab) ? ctx.marketTab : TABS[0].key
   let child = null
+  let query = ''
+  const queryListeners = new Set()
+
+  const searchInput = el('input', {
+    type: 'search',
+    class: 'search-input',
+    placeholder: '搜索专家、技能与连接器',
+    attrs: { 'aria-label': '搜索插件市场' },
+    onInput: (event) => {
+      query = String(event.target.value ?? '').trim().toLowerCase()
+      for (const listener of queryListeners) listener()
+    },
+  })
+  const search = {
+    getQuery: () => query,
+    subscribe(listener) {
+      queryListeners.add(listener)
+      return () => queryListeners.delete(listener)
+    },
+  }
 
   const tabRow = el('div', { class: 'mk-tabs', attrs: { role: 'tablist', 'aria-label': '能力类型' } })
   const body = el('div', { class: 'mk-embed' })
 
-  const root = el('section', { class: 'mk-page' }, [
+  const root = el('section', { class: 'mk-page mk-page-market' }, [
     el('div', { class: 'mk-inner' }, [
-      tabRow,
+      el('div', { class: 'mk-topbar' }, [
+        el('h1', { class: 'mk-topbar-title' }, '插件市场'),
+        el('div', { class: 'mk-topbar-tools' }, [
+          el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
+        ]),
+      ]),
       el('p', { class: 'mk-sub' }, '专家、技能与连接器都在这里；卡片可看详情，动作仍走各自的服务端授权。'),
+      tabRow,
       body,
     ]),
   ])
@@ -48,7 +74,7 @@ export function createMarketView(ctx) {
               renderBody()
             },
           },
-          [icon(item.icon, 16), el('span', {}, item.label)],
+          item.label,
         ),
       ),
     )
@@ -61,7 +87,7 @@ export function createMarketView(ctx) {
     }
     body.replaceChildren()
     const entry = TABS.find((item) => item.key === tab) ?? TABS[0]
-    child = entry.create(ctx)
+    child = entry.create(ctx, { embedded: true, search })
     body.append(child.element)
     child.mount()
   }
@@ -75,6 +101,7 @@ export function createMarketView(ctx) {
     destroy() {
       child?.destroy()
       child = null
+      queryListeners.clear()
     },
   }
 }

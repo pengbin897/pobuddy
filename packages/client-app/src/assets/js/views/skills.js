@@ -20,6 +20,7 @@ const KIND_LABELS = { skill: '技能', knowledge: '知识库', prompt: '提示�
 
 export function createSkillsView(ctx, options = {}) {
   const embedded = options.embedded === true
+  const externalSearch = options.search
   let filter = 'all'
   let status = 'loading'
   let items = []
@@ -27,6 +28,7 @@ export function createSkillsView(ctx, options = {}) {
   let query = ''
   let loadSeq = 0
   let detail = null
+  let unsubscribeSearch = null
   const busy = new Set()
 
   const searchInput = el('input', {
@@ -52,7 +54,7 @@ export function createSkillsView(ctx, options = {}) {
       el('div', { class: 'mk-toolbar' }, [
         filterSlot,
         el('div', { class: 'mk-toolbar-end' }, [
-          el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
+          embedded ? null : el('span', { class: 'search-box' }, [icon('search', 15), searchInput]),
           refreshButton,
         ]),
       ]),
@@ -96,11 +98,16 @@ export function createSkillsView(ctx, options = {}) {
     }
   }
 
+  function activeQuery() {
+    return externalSearch === undefined ? query : externalSearch.getQuery()
+  }
+
   function visibleItems() {
-    if (query.length === 0) return items
+    const needle = activeQuery()
+    if (needle.length === 0) return items
     return items.filter((item) => {
       const haystack = `${item.name} ${item.displayName ?? ''} ${item.description ?? ''} ${(item.tags ?? []).join(' ')}`
-      return haystack.toLowerCase().includes(query)
+      return haystack.toLowerCase().includes(needle)
     })
   }
 
@@ -114,12 +121,13 @@ export function createSkillsView(ctx, options = {}) {
       grid.append(spinner('正在加载技能…'))
       return
     }
+    const needle = activeQuery()
     const rows = visibleItems()
     if (rows.length === 0) {
       grid.append(
         emptyState(
-          query.length > 0 ? '没有匹配的技能' : filter === 'mounted' ? '还没有挂载技能' : '暂无可用技能',
-          query.length > 0
+          needle.length > 0 ? '没有匹配的技能' : filter === 'mounted' ? '还没有挂载技能' : '暂无可用技能',
+          needle.length > 0
             ? '换一个关键词，或清理搜索条件。'
             : '管理员发布并授权后，这里会出现可用技能；挂载后模型才能加载。',
         ),
@@ -367,11 +375,14 @@ export function createSkillsView(ctx, options = {}) {
     element: root,
     count: () => items.length,
     mount() {
+      if (externalSearch !== undefined) unsubscribeSearch = externalSearch.subscribe(() => renderBody())
       renderFilters()
       void load()
     },
     destroy() {
       loadSeq += 1
+      if (unsubscribeSearch !== null) unsubscribeSearch()
+      unsubscribeSearch = null
       detail?.close()
       detail = null
     },

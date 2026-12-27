@@ -42,7 +42,7 @@ export function windowOptions(preloadPath) {
     minWidth: 720,
     minHeight: 520,
     show: false,
-    title: 'Pobuddy 会话工作台',
+    title: 'pobuddy 会话工作台',
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,

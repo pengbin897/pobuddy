@@ -28,7 +28,7 @@ import { createSessionDetailView } from './views/session-detail.js'
 import { createSettingsModal } from './views/settings.js'
 import { createSkillsView } from './views/skills.js'
 
-const BASE_TITLE = '警伴 · 个人控制台'
+const BASE_TITLE = 'pobuddy · 个人控制台'
 const ROLE_LABELS = { owner: '所有者', admin: '管理员', member: '成员', viewer: '只读' }
 const NAV_ITEMS = [
   { key: 'expert', label: '专家', icon: 'cap', hash: '#/expert' },
@@ -234,7 +234,7 @@ function logout() {
 // ── 壳层 ──────────────────────────────────────────────────────────────
 
 function renderShell() {
-  const titleEl = el('div', { class: 'topbar-title' })
+  const titleEl = el('div', { class: 'titlebar-title' })
   const globalBanner = el('div', { class: 'global-banner is-hidden', id: 'global-banner', attrs: { role: 'status' } })
   const main = el('main', { class: 'main', id: 'main' })
 
@@ -248,6 +248,18 @@ function renderShell() {
       onClick: () => setSidebar(true),
     },
     icon('menu', 17),
+  )
+
+  const collapseButton = el(
+    'button',
+    {
+      type: 'button',
+      class: 'icon-btn',
+      title: '收起侧栏',
+      attrs: { 'aria-label': '收起侧栏' },
+      onClick: () => setSidebar(false),
+    },
+    icon('panel', 17),
   )
 
   const infoButton = el(
@@ -281,28 +293,21 @@ function renderShell() {
       attrs: { 'aria-label': '个人中心' },
       onClick: () => openProfile(avatarButton),
     },
-    (ctx.member?.name ?? '警').slice(0, 1),
+    (ctx.member?.name ?? 'p').slice(0, 1),
   )
 
-  const topbar = el('header', { class: 'topbar' }, [
-    expandButton,
+  const titlebar = el('header', { class: 'titlebar' }, [
+    el('div', { class: 'titlebar-left' }, [
+      expandButton,
+      collapseButton,
+      el('div', { class: 'brand' }, [brandMark(20), el('span', { class: 'brand-text' }, 'pobuddy')]),
+    ]),
     titleEl,
-    el('div', { class: 'topbar-actions' }, [infoButton, settingsButton, avatarButton]),
+    el('div', { class: 'titlebar-actions' }, [infoButton, settingsButton, avatarButton]),
   ])
 
   const navNode = el('nav', { class: 'sb-nav', attrs: { 'aria-label': '功能入口' } })
   const sessionArea = el('div', { class: 'sb-scroll' })
-  const collapseButton = el(
-    'button',
-    {
-      type: 'button',
-      class: 'icon-btn',
-      title: '收起侧栏',
-      attrs: { 'aria-label': '收起侧栏' },
-      onClick: () => setSidebar(false),
-    },
-    icon('panel', 17),
-  )
   const searchButton = el(
     'button',
     {
@@ -314,22 +319,18 @@ function renderShell() {
     },
     icon('search', 17),
   )
+  const newButton = el(
+    'button',
+    {
+      type: 'button',
+      class: 'sb-new',
+      onClick: () => navigate({ name: 'home', sessionId: null }),
+    },
+    [icon('squarePlus', 16), el('span', {}, '新建会话')],
+  )
 
   const sidebar = el('aside', { class: 'sidebar' }, [
-    el('div', { class: 'sb-head' }, [
-      el('div', { class: 'brand' }, [brandMark(28), el('span', { class: 'brand-text' }, '警伴')]),
-      searchButton,
-      collapseButton,
-    ]),
-    el(
-      'button',
-      {
-        type: 'button',
-        class: 'sb-new',
-        onClick: () => navigate({ name: 'home', sessionId: null }),
-      },
-      [icon('squarePlus', 16), el('span', {}, '新建会话')],
-    ),
+    el('div', { class: 'sb-head' }, [newButton, searchButton]),
     navNode,
     sessionArea,
     el('div', { class: 'sb-foot' }, [
@@ -338,8 +339,8 @@ function renderShell() {
     ]),
   ])
 
-  const workspace = el('div', { class: 'workspace' }, [topbar, globalBanner, main])
-  const element = el('div', { class: 'app-shell' }, [sidebar, workspace])
+  const workspace = el('div', { class: 'workspace' }, [globalBanner, main])
+  const element = el('div', { class: 'app-shell' }, [titlebar, el('div', { class: 'app-body' }, [sidebar, workspace])])
   root.replaceChildren(element)
 
   shell = { element, sidebar, main, titleEl, globalBanner, navNode, sessionArea, expandButton, infoButton, settingsButton, avatarButton, collapseButton }
@@ -372,6 +373,7 @@ function setSidebar(open, options = {}) {
   prefs.set('sidebar', open ? 'open' : 'closed')
   shell.element.classList.toggle('sidebar-closed', !open)
   shell.expandButton.classList.toggle('is-hidden', open)
+  shell.collapseButton.classList.toggle('is-hidden', !open)
   if (options.focus !== false) {
     if (open) shell.collapseButton.focus()
     else shell.expandButton.focus()
@@ -382,7 +384,7 @@ function setHeader(patch = {}) {
   if (shell === null) return
   if (patch.title !== undefined) {
     shell.titleEl.textContent = patch.title
-    document.title = patch.title === '' ? BASE_TITLE : `${patch.title} · 警伴`
+    document.title = patch.title === '' ? BASE_TITLE : `${patch.title} · pobuddy`
   }
   if ('readOnlyReason' in patch) {
     const reason = patch.readOnlyReason ?? (meta?.readOnly === true ? '服务端只读维护中' : null)
@@ -650,7 +652,7 @@ function openProfile(anchor) {
     anchor,
     [
       el('div', { class: 'profile-card' }, [
-        el('div', { class: 'profile-avatar' }, (ctx.member?.name ?? '警').slice(0, 1)),
+        el('div', { class: 'profile-avatar' }, (ctx.member?.name ?? 'p').slice(0, 1)),
         el('div', { class: 'profile-main' }, [
           el('p', { class: 'profile-name' }, ctx.member?.name ?? '未知'),
           el('p', { class: 'profile-meta' }, `${ROLE_LABELS[ctx.member?.role] ?? ctx.member?.role ?? '未知'} · ${meta?.envLabel ?? '测试环境'}`),
@@ -870,7 +872,7 @@ function renderRoute(route) {
     setHeader({ title: '专家', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
   } else if (route.name === 'market') {
     view = createMarketView(ctx)
-    setHeader({ title: '插件', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
+    setHeader({ title: '插件市场', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
   } else {
     view = createHomeView(ctx)
     setHeader({ title: '', readOnlyReason: meta?.readOnly === true ? '服务端只读维护中' : null })
@@ -906,7 +908,7 @@ function notifyTurnDone() {
   if (sound !== 'off') playSound(sound)
   if (prefs.get('notify') === 'on' && document.visibilityState === 'hidden') {
     notifyPending = true
-    document.title = '● 有新回复 · 警伴'
+    document.title = '● 有新回复 · pobuddy'
   }
 }
 
@@ -917,7 +919,7 @@ document.addEventListener('visibilitychange', () => {
   if (notifyPending) {
     notifyPending = false
     const headerTitle = shell?.titleEl.textContent ?? ''
-    document.title = headerTitle.length === 0 ? BASE_TITLE : `${headerTitle} · 警伴`
+    document.title = headerTitle.length === 0 ? BASE_TITLE : `${headerTitle} · pobuddy`
   }
   void refreshMeta(false)
   void ctx.models?.refresh().catch(() => undefined)

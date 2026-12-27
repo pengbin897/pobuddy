@@ -87,7 +87,7 @@ export function createSessionDetailView(ctx, sessionId) {
   const pendingEl = el('div', { class: 'composer-alert is-hidden', attrs: { role: 'status' } })
 
   const composer = createComposer({
-    placeholder: '给 警伴 发送消息，Enter 发送',
+    placeholder: '给 pobuddy 发送消息，Enter 发送',
     value: state.draft,
     maxChars: ctx.meta.limits?.maxInputChars,
     canSubmit: () => {
@@ -779,7 +779,7 @@ export function createSessionDetailView(ctx, sessionId) {
       entryList.append(
         el('div', { class: 'thread-empty' }, [
           brandMark(44),
-          el('p', { class: 'thread-empty-title' }, '警伴'),
+          el('p', { class: 'thread-empty-title' }, 'pobuddy'),
           el('p', { class: 'thread-empty-text' }, '还没有消息。在下方输入第一条指令开始。'),
         ]),
       )
@@ -860,7 +860,7 @@ export function createSessionDetailView(ctx, sessionId) {
     return el('article', { class: 'msg msg-assist msg-thinking' }, [
       el('div', { class: 'msg-avatar' }, brandMark(26)),
       el('div', { class: 'msg-body' }, [
-        el('div', { class: 'msg-name' }, [el('span', {}, '警伴')]),
+        el('div', { class: 'msg-name' }, [el('span', {}, 'pobuddy')]),
         el('div', { class: 'thinking-bubble' }, [
           el('span', { class: 'thinking-dots', attrs: { 'aria-hidden': 'true' } }, [el('span'), el('span'), el('span')]),
           el('span', { class: 'thinking-label' }, thinkingLabel(items)),
@@ -874,7 +874,7 @@ export function createSessionDetailView(ctx, sessionId) {
     const live = state.live
     if (live === null) return null
     const tag = el('span', { class: 'msg-live-tag' }, live.status === 'streaming' ? '正在输出…' : '')
-    const body = [el('div', { class: 'msg-name' }, [el('span', {}, '警伴'), tag])]
+    const body = [el('div', { class: 'msg-name' }, [el('span', {}, 'pobuddy'), tag])]
     const els = { reasoning: null, reasoningCount: null, text: null, tag }
     if (live.reasoning.length > 0) {
       const block = reasoningBlock({
@@ -926,7 +926,7 @@ export function createSessionDetailView(ctx, sessionId) {
   function renderAssistant(item, tools) {
     const body = []
     const nameRow = el('div', { class: 'msg-name' }, [
-      el('span', {}, '警伴'),
+      el('span', {}, 'pobuddy'),
       item?.entry?.at === undefined ? null : el('time', { class: 'msg-time' }, formatTime(item.entry.at)),
     ])
     body.push(nameRow)

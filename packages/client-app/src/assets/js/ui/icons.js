@@ -51,8 +51,6 @@ const PATHS = {
   chart: ['M4 20V6', 'M4 20h16', 'M8 16v-4', 'M12 16V8', 'M16 16v-6'],
 }
 
-let brandId = 0
-
 function createSvg(size) {
   const svg = document.createElementNS(NS, 'svg')
   svg.setAttribute('viewBox', '0 0 24 24')
@@ -79,26 +77,10 @@ export function icon(name, size = 16) {
   return svg
 }
 
-/** 警伴标识：深蓝底、警帽与机器人面部，全部矢量绘制。 */
+/** pobuddy 标识：黑底圆角方块 + 白色小写 p，全部矢量绘制。 */
 export function brandMark(size = 28) {
   const svg = createSvg(size)
   svg.classList.add('brand-svg')
-  const id = `pb-brand-${++brandId}`
-  const defs = document.createElementNS(NS, 'defs')
-  const gradient = document.createElementNS(NS, 'linearGradient')
-  gradient.setAttribute('id', id)
-  gradient.setAttribute('x1', '0')
-  gradient.setAttribute('y1', '0')
-  gradient.setAttribute('x2', '1')
-  gradient.setAttribute('y2', '1')
-  for (const [offset, color] of [['0', '#2f6fc4'], ['1', '#0f2c5c']]) {
-    const stop = document.createElementNS(NS, 'stop')
-    stop.setAttribute('offset', offset)
-    stop.setAttribute('stop-color', color)
-    gradient.append(stop)
-  }
-  defs.append(gradient)
-  svg.append(defs)
 
   const shape = (tag, attrs) => {
     const node = document.createElementNS(NS, tag)
@@ -107,21 +89,8 @@ export function brandMark(size = 28) {
   }
 
   svg.append(
-    shape('rect', { x: 1, y: 1, width: 22, height: 22, rx: 6.5, fill: `url(#${id})`, stroke: 'none' }),
-    shape('path', {
-      d: 'M5.6 9.1c0-.5.4-.9.9-1l5.5-1.3 5.5 1.3c.5.1.9.5.9 1v.9c0 .4-.3.7-.7.7H6.3a.7.7 0 0 1-.7-.7Z',
-      fill: '#dbe8f8',
-      stroke: 'none',
-    }),
-    shape('path', {
-      d: 'M12 7.1l.6 1.3 1.4.2-1 .9.3 1.4-1.3-.7-1.3.7.3-1.4-1-.9 1.4-.2Z',
-      fill: '#f2b81b',
-      stroke: 'none',
-    }),
-    shape('rect', { x: 6.4, y: 11.6, width: 11.2, height: 7.6, rx: 3.6, fill: '#f4f8ff', stroke: 'none' }),
-    shape('circle', { cx: 9.9, cy: 15, r: 1.05, fill: '#153a72', stroke: 'none' }),
-    shape('circle', { cx: 14.1, cy: 15, r: 1.05, fill: '#153a72', stroke: 'none' }),
-    shape('path', { d: 'M11 17.3h2', stroke: '#153a72', 'stroke-width': 0.9, 'stroke-linecap': 'round' }),
+    shape('rect', { x: 1, y: 1, width: 22, height: 22, rx: 6.5, fill: '#000', stroke: 'none' }),
+    shape('path', { d: 'M9.1 18.6V8.4h3.6a3.1 3.1 0 0 1 0 6.2H9.1', stroke: '#fff', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', fill: 'none' }),
   )
   return svg
 }

@@ -26,7 +26,7 @@ export function createComposer(config) {
   const input = el('textarea', {
     class: 'composer-input',
     rows: 1,
-    placeholder: config.placeholder ?? '给 警伴 发送消息，Enter 发送',
+    placeholder: config.placeholder ?? '给 pobuddy 发送消息，Enter 发送',
     attrs: { 'aria-label': config.placeholder ?? '消息输入' },
     onInput: () => {
       const value = input.value
@@ -174,7 +174,7 @@ export function createComposer(config) {
     const children = []
     if (typeof pct === 'number') {
       const ring = el('span', { class: 'usage-ring' })
-      ring.style.background = `conic-gradient(var(--navy-500) ${Math.max(0, Math.min(100, pct))}%, var(--slate-200) 0)`
+      ring.style.background = `conic-gradient(var(--ink-500) ${Math.max(0, Math.min(100, pct))}%, var(--slate-200) 0)`
       children.push(ring)
     }
     children.push(el('span', {}, state.usage.label))

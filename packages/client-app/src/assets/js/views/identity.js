@@ -19,7 +19,7 @@ export function createIdentityView(ctx) {
   if (meta.identityMode !== 'dev') {
     root.append(
       el('div', { class: 'login-card' }, [
-        el('div', { class: 'login-brand' }, [brandMark(40), el('span', {}, '警伴')]),
+        el('div', { class: 'login-brand' }, [brandMark(40), el('span', {}, 'pobuddy')]),
         el('h1', { class: 'login-title' }, '当前环境未启用测试身份'),
         el('p', { class: 'login-sub' }, `${meta.envLabel} · v${meta.version}`),
         el('div', { class: 'banner banner-warning', attrs: { role: 'alert' } }, [
@@ -125,7 +125,7 @@ export function createIdentityView(ctx) {
 
   root.append(
     el('div', { class: 'login-card' }, [
-      el('div', { class: 'login-brand' }, [brandMark(40), el('span', {}, '警伴')]),
+      el('div', { class: 'login-brand' }, [brandMark(40), el('span', {}, 'pobuddy')]),
       el('h1', { class: 'login-title' }, '欢迎回来'),
       el('p', { class: 'login-sub' }, '请使用警务账号登录，开启今天的工作'),
       form,

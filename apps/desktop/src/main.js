@@ -35,7 +35,7 @@ if (!singleInstance) {
     try {
       appUrl = resolveAppUrl(process.env.POBUDDY_APP_URL)
     } catch (error) {
-      dialog.showErrorBox('Pobuddy 启动失败', error instanceof Error ? error.message : String(error))
+      dialog.showErrorBox('pobuddy 启动失败', error instanceof Error ? error.message : String(error))
       app.quit()
       return
     }
