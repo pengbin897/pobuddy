@@ -448,6 +448,8 @@ function buildCapabilities(now: string): Capability[] {
   return [
     item('kb.search', 'trusted'),
     item('report.generate', 'trusted'),
+    // O1：产物链自检工具（写 Artifact Store，不落台账）；需部署侧同时登记才可见。
+    item('platform.artifact.demo', 'trusted'),
     // S2：技能加载工具（只读正文，不执行脚本）；未挂载技能的会话看不到它。
     item('skill', 'trusted'),
     item('code.run', 'code'),
@@ -601,15 +603,18 @@ function buildProviders(now: string): ProviderRecord[] {
   ]
 }
 
-/** 演示目录：一个全员可见、一个按成员授权、一个未授权，覆盖三种可见性形态。 */
+/**
+ * 演示目录：一个全员可见、一个按成员授权、一个未授权，覆盖三种可见性形态。
+ * 目录 ID 统一为 `<providerId>/<modelId>`；`modelId` 取自上游 GET /models 的 `id`（而非展示名 name）。
+ */
 function buildModels(now: string): ModelEntry[] {
   const ago = (minutes: number): string => new Date(Date.parse(now) - minutes * 60_000).toISOString()
   return [
     {
-      id: 'deepseek-chat',
-      modelId: 'deepseek-chat',
+      id: 'prov-deepseek/deepseek-flash',
+      modelId: 'deepseek-flash',
       providerId: 'prov-deepseek',
-      displayName: 'DeepSeek Chat',
+      displayName: 'DeepSeek V4.1 Flash',
       contextWindow: 65_536,
       maxOutputTokens: 8_192,
       defaultMaxTokens: 4_096,
@@ -622,10 +627,10 @@ function buildModels(now: string): ModelEntry[] {
       origin: 'seed',
     },
     {
-      id: 'deepseek-reasoner',
-      modelId: 'deepseek-reasoner',
+      id: 'prov-deepseek/deepseek-v4-pro',
+      modelId: 'deepseek-v4-pro',
       providerId: 'prov-deepseek',
-      displayName: 'DeepSeek Reasoner',
+      displayName: 'DeepSeek V4 Pro',
       contextWindow: 65_536,
       maxOutputTokens: 8_192,
       defaultMaxTokens: 4_096,
@@ -638,7 +643,7 @@ function buildModels(now: string): ModelEntry[] {
       origin: 'seed',
     },
     {
-      id: 'qwen2.5-32b-instruct',
+      id: 'prov-internal/qwen2.5-32b-instruct',
       modelId: 'qwen2.5-32b-instruct',
       providerId: 'prov-internal',
       displayName: 'Qwen2.5 32B Instruct',
@@ -683,7 +688,7 @@ function buildQuotas(now: string): QuotaPolicy[] {
     {
       id: 'q-model-reasoner',
       scope: 'model',
-      subject: 'deepseek-reasoner',
+      subject: 'prov-deepseek/deepseek-v4-pro',
       tokensPerMinute: 60_000,
       tokensPerDay: 1_500_000,
       concurrency: 16,
@@ -851,7 +856,7 @@ function buildMountPolicy(now: string): MountPolicy {
 /**
  * 演示专家（E2）：覆盖治安管理 / 案件办理 / 公文文稿三个领域。
  *
- * 只绑定内置知识库与技能，模型取全员可见的 `deepseek-chat`，保证空环境也能
+ * 只绑定内置知识库与技能，模型取全员可见的 `prov-deepseek/deepseek-flash`，保证空环境也能
  * 直接「新建会话 → 绑定专家 → 模型按专家提示词工作」。版本快照与当前配置一致。
  */
 function buildExperts(now: string): AgentProfile[] {
@@ -874,7 +879,7 @@ function buildExperts(now: string): AgentProfile[] {
     sortOrder: number
   }): AgentProfile => {
     const config = {
-      modelId: 'deepseek-chat',
+      modelId: 'prov-deepseek/deepseek-flash',
       systemPrompt: input.systemPrompt,
       tools: [] as string[],
       skills: input.skills ?? [],

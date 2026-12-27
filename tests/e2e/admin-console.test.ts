@@ -162,7 +162,7 @@ describe('管理台 HTTP', () => {
     const check = await adminFetch(platform, '/admin/api/quotas/check', {
       method: 'POST',
       token: OWNER,
-      body: { memberId: 'u-chen', sessionId: 'sess-q', model: 'deepseek-chat', tokens: 500 },
+      body: { memberId: 'u-chen', sessionId: 'sess-q', model: 'prov-deepseek/deepseek-flash', tokens: 500 },
     })
     expect(check.status).toBe(429)
     expect(check.json.error.code).toBe('QUOTA_EXCEEDED')
@@ -199,7 +199,7 @@ describe('管理台 HTTP', () => {
 
     const rejected = await adminFetch(platform, '/sessions', {
       method: 'POST',
-      body: { model: 'deepseek-chat', cwd: '/tmp/project' },
+      body: { model: 'prov-deepseek/deepseek-flash', cwd: '/tmp/project' },
     })
     expect(rejected.status).toBe(503)
     expect(rejected.json.error.code).toBe('ADMIN_READ_ONLY')
@@ -211,7 +211,7 @@ describe('管理台 HTTP', () => {
     })
     const created = await adminFetch(platform, '/sessions', {
       method: 'POST',
-      body: { model: 'deepseek-chat', cwd: '/tmp/project' },
+      body: { model: 'prov-deepseek/deepseek-flash', cwd: '/tmp/project' },
     })
     expect(created.status).toBe(201)
   })
@@ -219,7 +219,7 @@ describe('管理台 HTTP', () => {
   it('local 会话默认被拒，开启个人模式后只返回弱投影', async () => {
     const denied = await adminFetch(platform, '/sessions', {
       method: 'POST',
-      body: { model: 'deepseek-chat', cwd: '/tmp/project', owner: 'u-chen', executionMode: 'local' },
+      body: { model: 'prov-deepseek/deepseek-flash', cwd: '/tmp/project', owner: 'u-chen', executionMode: 'local' },
     })
     expect(denied.status).toBe(403)
     expect(denied.json.error.code).toBe('ADMIN_POLICY_DENIED')
@@ -233,7 +233,7 @@ describe('管理台 HTTP', () => {
 
     const created = await adminFetch(platform, '/sessions', {
       method: 'POST',
-      body: { model: 'deepseek-chat', cwd: '/tmp/project', owner: 'u-chen', executionMode: 'local' },
+      body: { model: 'prov-deepseek/deepseek-flash', cwd: '/tmp/project', owner: 'u-chen', executionMode: 'local' },
     })
     expect(created.status).toBe(201)
     const sessionId = created.json.sessionId as string

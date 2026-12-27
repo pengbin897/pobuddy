@@ -3,6 +3,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   PobuddyError,
   type AgentConfig,
+  type ArtifactRef,
   type EntryPayloadMap,
   type EntryType,
   type JsonObject,
@@ -19,6 +20,7 @@ import {
   type KernelApprovalOutcome,
   type KernelToolDescriptor,
   type KernelToolPolicy,
+  type KernelToolResult,
   type KernelToolRouteResolver,
   type KernelToolRuntime,
 } from './tools.ts'
@@ -94,6 +96,8 @@ export interface KernelStreamDelta {
 export interface KernelSessionSpec {
   readonly sessionId: SessionId
   readonly agent: AgentConfig
+  /** 会话归属成员（X2/T8）：随网关请求上报，用于成员维度配额。 */
+  readonly owner?: string
 }
 
 interface ActiveKernel {
@@ -120,8 +124,12 @@ export class DshKernelHost {
   private readonly listeners = new Set<(emission: KernelEntryEmission) => void>()
   private readonly streamListeners = new Set<(delta: KernelStreamDelta) => void>()
   private readonly active = new Map<SessionId, ActiveKernel>()
+  /** 会话归属：网关按成员维度判配额，逐出时随会话一起回收（X2/T8）。 */
+  private readonly owners = new Map<SessionId, string>()
   /** `tool/call` 先到、`tool/result` 后到：用 callId 回填工具名，避免投影丢失。 */
   private readonly toolNames = new Map<string, string>()
+  /** 工具产出的大对象只在 `tool.result` 前暂存引用，随后立即回收。 */
+  private readonly toolArtifacts = new Map<string, readonly ArtifactRef[]>()
   private kernel: KernelContext | undefined
   private booting: Promise<KernelContext> | undefined
   private mcpInstance: McpRuntime | undefined
@@ -172,6 +180,7 @@ export class DshKernelHost {
 
   /** 确保会话在内核中有活跃 agent。 */
   async ensureSession(spec: KernelSessionSpec): Promise<void> {
+    if (spec.owner !== undefined && spec.owner.length > 0) this.owners.set(spec.sessionId, spec.owner)
     if (this.active.has(spec.sessionId)) {
       this.touch(spec.sessionId)
       return
@@ -251,10 +260,14 @@ export class DshKernelHost {
     const entry = this.active.get(sessionId)
     if (entry === undefined) return
     this.active.delete(sessionId)
+    this.owners.delete(sessionId)
     entry.toolRuntime?.dispose()
     entry.skillRuntime?.dispose()
     for (const key of this.toolNames.keys()) {
       if (key.startsWith(`${sessionId}\u0000`)) this.toolNames.delete(key)
+    }
+    for (const key of this.toolArtifacts.keys()) {
+      if (key.startsWith(`${sessionId}\u0000`)) this.toolArtifacts.delete(key)
     }
     await disposeAgent(entry.dispose)
     this.log(`kernel.evict session=${sessionId} active=${this.active.size}`)
@@ -296,12 +309,26 @@ export class DshKernelHost {
       if (!seen.has(name)) this.log(`kernel.tool_missing session=${spec.sessionId} tool=${name}`)
     }
     if (descriptors.length === 0) return undefined
+    const upstreamPolicy = this.options.toolPolicy
+    const policy: KernelToolPolicy | undefined =
+      upstreamPolicy === undefined
+        ? undefined
+        : {
+            ...upstreamPolicy,
+            record: async (input: KernelToolResult) => {
+              // 只暂存引用；tool/result 投影消费后立即删除，避免大对象滞留。
+              if (input.artifactRefs !== undefined && input.artifactRefs.length > 0) {
+                this.toolArtifacts.set(`${spec.sessionId}\u0000${input.callId}`, input.artifactRefs)
+              }
+              await upstreamPolicy.record?.(input)
+            },
+          }
     return createKernelToolRuntime({
       sessionId: spec.sessionId,
       cwd: spec.agent.cwd,
       descriptors,
       resolveRoute,
-      ...(this.options.toolPolicy === undefined ? {} : { policy: this.options.toolPolicy }),
+      ...(policy === undefined ? {} : { policy }),
       logger: this.log,
     })
   }
@@ -393,6 +420,10 @@ export class DshKernelHost {
           ...(this.options.resolveModelContext === undefined
             ? {}
             : { resolveModelContext: this.options.resolveModelContext }),
+          resolveIdentity: (sessionId: string) => {
+            const owner = this.owners.get(sessionId as SessionId)
+            return owner === undefined ? undefined : { userId: owner }
+          },
         })
       const kernel = await composeKernel({
         sessionRoot: this.options.sessionRoot,
@@ -415,13 +446,19 @@ export class DshKernelHost {
       if (typeof sessionId !== 'string') return
       const typed = event as DshSessionEvent
       this.rememberToolCall(sessionId as SessionId, typed)
-      const projected = projectKernelEvent(sessionId as SessionId, typed, (callId) =>
-        this.toolNames.get(`${sessionId}\u0000${callId}`),
+      const projected = projectKernelEvent(
+        sessionId as SessionId,
+        typed,
+        (callId) => this.toolNames.get(`${sessionId}\u0000${callId}`),
+        (callId) => this.toolArtifacts.get(`${sessionId}\u0000${callId}`),
       )
       if (projected !== undefined) this.emit(projected)
       if (typed.type === 'tool/result') {
         const callId = (typed.data ?? {})['callId']
-        if (typeof callId === 'string') this.toolNames.delete(`${sessionId}\u0000${callId}`)
+        if (typeof callId === 'string') {
+          this.toolNames.delete(`${sessionId}\u0000${callId}`)
+          this.toolArtifacts.delete(`${sessionId}\u0000${callId}`)
+        }
       }
     })
     // agent/error 带 agent 主体；driver 随后会吞掉异常，这里必须先转发。
@@ -569,6 +606,7 @@ export function projectKernelEvent(
   sessionId: SessionId,
   event: DshSessionEvent,
   resolveToolName?: (callId: string) => string | undefined,
+  resolveArtifacts?: (callId: string) => readonly ArtifactRef[] | undefined,
 ): KernelEntryEmission | undefined {
   const type = event.type
   if (type === undefined) return undefined
@@ -621,6 +659,7 @@ export function projectKernelEvent(
     const summary = extractText(message.content)
     const error = data['error'] as { code?: unknown } | undefined
     const errorCode = typeof error?.code === 'string' ? error.code : undefined
+    const artifacts = resolveArtifacts?.(callId)
     return {
       sessionId,
       entry: {
@@ -631,6 +670,18 @@ export function projectKernelEvent(
           ok: message.isError !== true,
           summary: summary.slice(0, 2000),
           ...(errorCode === undefined ? {} : { errorCode }),
+          ...(artifacts === undefined || artifacts.length === 0
+            ? {}
+            : {
+                artifactRefs: artifacts.map((ref) => ({
+                  id: ref.id,
+                  digest: ref.digest,
+                  size: ref.size,
+                  mime: ref.mime,
+                  ...(ref.name === undefined ? {} : { name: ref.name }),
+                  ...(ref.createdAt === undefined ? {} : { createdAt: ref.createdAt }),
+                })),
+              }),
         } as JsonObject,
       },
     }

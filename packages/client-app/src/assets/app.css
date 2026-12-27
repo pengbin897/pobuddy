@@ -2096,6 +2096,125 @@ select {
   word-break: break-word;
 }
 
+/* 产物卡：工具步骤下的一次性下载入口；只展示元数据，不展示存储路径。 */
+.step-artifacts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.artifact-hint {
+  font-size: var(--text-2xs);
+  color: var(--slate-400);
+  min-height: 0;
+}
+
+.artifact-hint.is-error {
+  color: var(--danger);
+}
+
+.artifact-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 360px;
+  padding: 7px 9px;
+  border: 1px solid var(--slate-200);
+  border-radius: var(--radius-sm);
+  background: var(--slate-50);
+}
+
+.artifact-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: var(--radius-xs);
+  background: var(--slate-150);
+  color: var(--slate-600);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.artifact-badge.is-doc {
+  background: #eef2ff;
+  color: #3730a3;
+}
+
+.artifact-badge.is-slide {
+  background: #fff1ec;
+  color: #9a3412;
+}
+
+.artifact-badge.is-sheet {
+  background: #ecfdf3;
+  color: #166534;
+}
+
+.artifact-badge.is-pdf {
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.artifact-badge.is-image {
+  background: #faf5ff;
+  color: #6b21a8;
+}
+
+.artifact-badge.is-text,
+.artifact-badge.is-file {
+  background: var(--slate-150);
+  color: var(--slate-600);
+}
+
+.artifact-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.artifact-name {
+  overflow: hidden;
+  font-size: var(--text-sm);
+  color: var(--slate-800);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.artifact-meta {
+  margin-top: 1px;
+  font-size: var(--text-2xs);
+  color: var(--slate-400);
+}
+
+.artifact-download {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 4px 9px;
+  border: 1px solid var(--slate-200);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--slate-700);
+  font: inherit;
+  font-size: var(--text-2xs);
+  cursor: pointer;
+}
+
+.artifact-download:hover:not(:disabled) {
+  border-color: var(--slate-300);
+  color: var(--slate-900);
+}
+
+.artifact-download:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
 .notice {
   align-self: center;
   display: inline-flex;

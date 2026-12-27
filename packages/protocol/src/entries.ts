@@ -60,6 +60,10 @@ export interface ArtifactRef {
   readonly digest: string
   readonly size: number
   readonly mime: string
+  /** 下载文件名（已由服务端清洗）；端侧产物卡直接展示，不回源存储路径。 */
+  readonly name?: string
+  /** 产物创建时间；端侧按时间排序与展示。 */
+  readonly createdAt?: string
 }
 
 export type EntryPayload = EntryPayloadMap[EntryType]

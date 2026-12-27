@@ -1,7 +1,9 @@
 import { createServer, type Server } from 'node:http'
+import { randomBytes } from 'node:crypto'
 import { mkdir, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { FileArtifactStore, MemoryArtifactStore, type ArtifactStore } from '@pobuddy/artifact-store'
 import { MysqlDatabase, type MysqlConfigInput } from '@pobuddy/mysql'
 import { FileJournalBackend, CommitLineStore, MemoryBackend, MysqlJournalBackend, type StoreBackend } from '@pobuddy/session-store'
 import { type SessionId, type SessionStore } from '@pobuddy/protocol'
@@ -32,9 +34,10 @@ import {
   type AdminHttpOptions,
 } from '@pobuddy/governance'
 import { AttachHub } from './attach.ts'
+import { ArtifactTicketSigner } from './artifact-ticket.ts'
 import { handleClientApi, type ClientHttpOptions } from './client-http.ts'
 import { handleHttp } from './http.ts'
-import { toToolDescriptor, type PlatformTool } from './platform-tools.ts'
+import { createArtifactDemoTool, toToolDescriptor, type PlatformTool } from './platform-tools.ts'
 import { ControlPlane } from './runtime.ts'
 
 export interface AdminConsoleOptions {
@@ -84,6 +87,22 @@ export interface PlatformOptions {
    * 工具必须同时在治理域能力注册表登记为 `trusted` 才会被路由执行（G2）。
    */
   readonly tools?: readonly PlatformTool[]
+  /**
+   * Artifact Store（O1–O4）。
+   * 默认跟随 dataDir 落盘（`<dataDir>/artifacts`），无 dataDir 时内存。
+   * 二进制只进产物库，不进治理台账与会话日志。
+   */
+  readonly artifacts?: {
+    /** 注入既有存储（测试/嵌入方复用）；省略时按 dir / dataDir 新建。 */
+    readonly store?: ArtifactStore
+    readonly dir?: string
+    readonly maxBytes?: number
+    readonly retentionMs?: number
+    /** 下载票据 HMAC 密钥；缺省读 `POBUDDY_SECRET_KEY`，再缺省进程内随机（重启后旧票据失效）。 */
+    readonly ticketKey?: string
+  }
+  /** 登记产物链自检工具 `platform.artifact.demo`（POBUDDY_TOOLS=artifact-demo）。 */
+  readonly artifactDemo?: boolean
   /**
    * MCP 连接器（M1–M5）。
    * `allowedCommands` 为 stdio 启动命令白名单；缺省读 `POBUDDY_MCP_ALLOWED_COMMANDS`，再缺省只允许 node。
@@ -135,13 +154,31 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
   const backend = await createSessionBackend(storeMode, mysqlDatabase, dataDir, log)
   const store = await CommitLineStore.open(backend)
 
+  // 产物库：内容寻址、只存二进制；治理台账只留元数据快照，二者不混存。
+  const artifactOptions = options.artifacts ?? {}
+  const artifactDir = artifactOptions.dir ?? (options.dataDir === undefined ? undefined : join(options.dataDir, 'artifacts'))
+  const artifactTuning = {
+    ...(artifactOptions.maxBytes === undefined ? {} : { maxBytes: artifactOptions.maxBytes }),
+    ...(artifactOptions.retentionMs === undefined ? {} : { retentionMs: artifactOptions.retentionMs }),
+    logger: log,
+  }
+  const artifactStore: ArtifactStore =
+    artifactOptions.store ??
+    (artifactDir === undefined
+      ? new MemoryArtifactStore(artifactTuning)
+      : await FileArtifactStore.open({ ...artifactTuning, dir: artifactDir }))
+  const artifactTickets = new ArtifactTicketSigner(
+    artifactOptions.ticketKey ?? process.env['POBUDDY_SECRET_KEY'] ?? options.admin?.secretKey ?? randomBytes(32).toString('hex'),
+  )
+
   const adminDir =
     options.admin?.dataDir ?? (options.dataDir === undefined ? undefined : join(options.dataDir, 'admin'))
   const devTokens = options.admin?.devTokens ?? options.admin?.token === undefined
 
   // 前向引用：内核在治理服务构造前就要装配，模型上下文 / MCP 工具 / 执行端通过闭包在启动后解析。
   const adminRef: { current: GovernanceService | null } = { current: null }
-  const platformTools = options.tools ?? []
+  const platformTools: PlatformTool[] = [...(options.tools ?? [])]
+  if (options.artifactDemo === true) platformTools.push(createArtifactDemoTool({ store: artifactStore }))
   const execHost =
     platformTools.length === 0
       ? undefined
@@ -445,6 +482,7 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
       workspace,
       envLabel: options.clientApp?.envLabel ?? '测试环境',
       version: options.clientApp?.version ?? options.admin?.dshVersion ?? '0.1.0',
+      artifacts: { store: artifactStore, tickets: artifactTickets },
       logger: log,
     }
   }
@@ -522,6 +560,7 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
       await plane.close()
       await governance?.flushAudit()
       await governance?.close()
+      await artifactStore.close()
       await store.close()
       await mysqlDatabase?.close()
       await new Promise<void>((resolve, reject) => {

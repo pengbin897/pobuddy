@@ -76,6 +76,17 @@ describe('DshKernelHost（真实 DSH 内核 + 网关适配器）', () => {
     expect(emissions.some((emission) => emission.status === 'idle')).toBe(true)
   })
 
+  it('会话身份注入网关请求：sessionId + 归属成员（X2/T8）', async () => {
+    const script = new ScriptedUpstream({ turns: [{ text: 'ok' }] })
+    await startHost(script)
+    const sessionId = asSessionId('sess-identity') as SessionId
+    await host.ensureSession({ sessionId, agent: { model: 'test-model', tools: [], cwd: dir }, owner: 'u-chen' })
+    await host.submit(sessionId, '你好')
+
+    expect(script.received[0]?.sessionId).toBe('sess-identity')
+    expect(script.received[0]?.userId).toBe('u-chen')
+  })
+
   it('流式输出：先发未提交增量，落库条目携带思考内容', async () => {
     await startHost(new ScriptedUpstream({ turns: [{ reasoning: '先想清楚再回答', text: '最终答案' }] }))
     const streams: KernelStreamDelta[] = []

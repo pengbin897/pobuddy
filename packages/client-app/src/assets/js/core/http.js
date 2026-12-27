@@ -96,5 +96,7 @@ export function createApi(options = {}) {
     entries: (id, params = {}) => request(`/sessions/${encodeURIComponent(id)}/entries${query(params)}`),
     archive: (id) => request(`/sessions/${encodeURIComponent(id)}/archive`, { method: 'POST' }),
     resume: (id) => request(`/sessions/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+    artifact: (id) => request(`/artifacts/${encodeURIComponent(id)}`),
+    artifactTicket: (id) => request(`/artifacts/${encodeURIComponent(id)}/ticket`, { method: 'POST' }),
   }
 }

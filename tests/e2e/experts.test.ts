@@ -139,7 +139,7 @@ describe('E1–E8 专家 / 自定义 Agent', () => {
         displayName: '案件办理助手',
         version: '1.0.0',
       })
-      expect(first.json.modelId).toBe('deepseek-chat')
+      expect(first.json.modelId).toBe('prov-deepseek/deepseek-flash')
       expect(first.json.title).toBe('案件办理助手')
 
       // 发布新版本：配置冻结为 v1.1.0。
@@ -149,7 +149,7 @@ describe('E1–E8 专家 / 自定义 Agent', () => {
           version: '1.1.0',
           message: '收紧定性口径',
           config: {
-            modelId: 'deepseek-chat',
+            modelId: 'prov-deepseek/deepseek-flash',
             systemPrompt: 'MARK-EXPERT-V2 你是案件办理辅助专家，只做流程提示。',
             reasoningEffort: null,
             greeting: '新版本问候',
@@ -280,7 +280,7 @@ describe('E1–E8 专家 / 自定义 Agent', () => {
         name: 'draft-helper',
         displayName: '研判草稿助手',
         category: '治安管理',
-        modelId: 'deepseek-chat',
+        modelId: 'prov-deepseek/deepseek-flash',
       })
       expect(draft.json.draft.systemPrompt).toContain('研判草稿助手')
       expect(draft.json.note).toContain('尚未保存')
@@ -290,7 +290,7 @@ describe('E1–E8 专家 / 自定义 Agent', () => {
       // 显式保存为草稿（不自动发布）。
       const saved = await clientWrite(test, 'u-chen', '/app/api/experts', 'POST', {
         ...draftPayload,
-        modelId: 'deepseek-chat',
+        modelId: 'prov-deepseek/deepseek-flash',
       })
       expect(saved.status).toBe(201)
       expect(saved.json).toMatchObject({ status: 'draft', mine: true, canEdit: true, canUse: false })
@@ -337,7 +337,7 @@ describe('E1–E8 专家 / 自定义 Agent', () => {
         method: 'POST',
         body: {
           displayName: '临时草稿',
-          config: { modelId: 'deepseek-chat', systemPrompt: '临时' },
+          config: { modelId: 'prov-deepseek/deepseek-flash', systemPrompt: '临时' },
         },
       })
       expect(disposable.status).toBe(201)

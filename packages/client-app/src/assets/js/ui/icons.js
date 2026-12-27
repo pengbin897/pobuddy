@@ -49,6 +49,7 @@ const PATHS = {
   stop: ['M7.5 7.5h9v9h-9Z'],
   building: ['M5 20V5.5A1.5 1.5 0 0 1 6.5 4h7A1.5 1.5 0 0 1 15 5.5V20', 'M15 9h3.5A1.5 1.5 0 0 1 20 10.5V20', 'M3 20h18', 'M8 8h4', 'M8 12h4', 'M8 16h4'],
   chart: ['M4 20V6', 'M4 20h16', 'M8 16v-4', 'M12 16V8', 'M16 16v-6'],
+  download: ['M12 4v10', 'm7.5 9.5 4.5 4.5 4.5-4.5', 'M5 20h14'],
 }
 
 function createSvg(size) {

@@ -261,7 +261,7 @@ interface QuotaPolicy {
 - 每次模型请求前按预估用量预检，结束后按实际用量结算；被拒绝的请求不消耗 token 额度。
 - 排队只适用于并发维度；token 预算超限始终拒绝，不进入队列。
 - 超限提示必须说明“配额已用尽”和可重试时间，不得描述为上下文溢出或模型不可用。
-- 控制面预检与网关侧请求频率限流同时生效，任一拒绝即视为超限；成员/会话维度的出口强制与模型短期票据尚未接入（见 [`TODO.md`](TODO.md) T8）。
+- 控制面预检与网关出口强制同时生效，任一拒绝即视为超限；四维配额随目录快照下发，网关按 session > member > model > org 预检并按实际 usage 结算（超限 429 + `retry-after`，见 [`TODO-agent-capabilities.md`](TODO-agent-capabilities.md) §7.1）。模型短期票据尚未接入（见 [`TODO.md`](TODO.md) T8 剩余项）。
 
 #### 6.8.3 配额预演与孤儿配额
 

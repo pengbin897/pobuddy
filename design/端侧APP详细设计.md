@@ -456,11 +456,11 @@ GET /models
 ```json
 {
   "models": [
-    { "id": "deepseek-chat", "displayName": "DeepSeek Chat", "provider": "DeepSeek",
+    { "id": "prov-deepseek/deepseek-flash", "displayName": "DeepSeek Chat", "provider": "DeepSeek",
       "contextWindow": 65536, "maxOutputTokens": 8192,
       "supportsTools": true, "supportsReasoning": false }
   ],
-  "default": "deepseek-chat"
+  "default": "prov-deepseek/deepseek-flash"
 }
 ```
 
@@ -649,7 +649,7 @@ GET /models
 - 未提供“剩余配额”接口时不展示剩余额度，避免编造；只在 429 时展示服务端给出的 `retry-after`。
 - 上下文用量不展示伪造的百分比进度条；仅在 `MODEL_CONTEXT_EXCEEDED` 的 `detail` 中展示估算值与窗口。
 - 配额预警通知（功能清单 §1）由服务端推送触发，点击跳转到对应会话；客户端不轮询配额。
-- 配额判定以服务端为准；成员/会话维度的出口强制仍在收敛中（见 [`TODO.md`](TODO.md) T8），端侧不得据此推断“未超限”。
+- 配额判定以服务端为准；四维配额已随目录快照在网关出口强制（超限 429 + `retry-after`，见 [`TODO-agent-capabilities.md`](TODO-agent-capabilities.md) §7.1），端侧不得据本地状态推断“未超限”。
 
 ### 2.12 会话内工具审批（P1）
 

@@ -1,4 +1,5 @@
 import { PobuddyError } from '@pobuddy/protocol'
+import type { QuotaPolicy } from '@pobuddy/governance/quota'
 
 /**
  * 网关侧模型目录（管理端 §6.5 / §6.7）。
@@ -32,6 +33,8 @@ export interface GatewayCatalogSnapshot {
   readonly etag: string
   readonly generatedAt: string
   readonly models: readonly GatewayModelRoute[]
+  /** 四维配额策略：网关在出口按 session > member > model > org 预检（X2/T8）。 */
+  readonly quotas: readonly QuotaPolicy[]
 }
 
 export interface LoadedCatalog {
@@ -51,15 +54,25 @@ export class StaticCatalogSource implements CatalogSource {
   readonly kind = 'static' as const
   private models: readonly GatewayModelRoute[]
   private etag: string
+  private quotas: readonly QuotaPolicy[]
 
-  constructor(models: readonly GatewayModelRoute[], etag = 'static') {
+  constructor(
+    models: readonly GatewayModelRoute[],
+    options: { etag?: string; quotas?: readonly QuotaPolicy[] } = {},
+  ) {
     this.models = models
-    this.etag = etag
+    this.etag = options.etag ?? 'static'
+    this.quotas = options.quotas ?? []
   }
 
   setModels(models: readonly GatewayModelRoute[], etag = `static-${Date.now()}`): void {
     this.models = models
     this.etag = etag
+  }
+
+  setQuotas(quotas: readonly QuotaPolicy[]): void {
+    this.quotas = quotas
+    this.etag = `static-${Date.now()}`
   }
 
   describe(): string {
@@ -68,7 +81,12 @@ export class StaticCatalogSource implements CatalogSource {
 
   async load(): Promise<LoadedCatalog> {
     return {
-      snapshot: { etag: this.etag, generatedAt: new Date().toISOString(), models: this.models },
+      snapshot: {
+        etag: this.etag,
+        generatedAt: new Date().toISOString(),
+        models: this.models,
+        quotas: this.quotas,
+      },
       stale: false,
       ageSeconds: 0,
     }
@@ -158,7 +176,9 @@ export class HttpCatalogSource implements CatalogSource {
       if (payload === null || typeof payload !== 'object' || !Array.isArray(payload.models)) {
         throw new Error('invalid catalog payload')
       }
-      this.cache = { snapshot: payload, fetchedAt: now }
+      // 旧版控制面不携带 quotas：按「未配置配额」处理，保持向后兼容。
+      const quotas = Array.isArray(payload.quotas) ? payload.quotas : []
+      this.cache = { snapshot: { ...payload, quotas }, fetchedAt: now }
       this.lastError = null
       return this.result(this.cache, now, false)
     } catch (error) {

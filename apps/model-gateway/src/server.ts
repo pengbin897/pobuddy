@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { encodeGatewayChunk, toErrorShape, type GatewayChunk, type GatewayRequest } from '@pobuddy/protocol'
+import { QuotaGovernor, selectQuotaPolicy } from '@pobuddy/governance/quota'
 import type { CatalogSource, GatewayModelRoute, LoadedCatalog } from './catalog.ts'
 import type { CredentialStore } from './credentials.ts'
 import type { TokenBucketRateLimiter } from './rate-limit.ts'
@@ -15,6 +16,13 @@ export interface GatewayServerOptions {
   readonly upstream: Upstream
   /** 控制面到网关的共享令牌；未设置表示不做本层鉴权（仅测试用）。 */
   readonly bearerToken?: string
+  /**
+   * 四维配额（X2/T8）：复用治理域的 `QuotaGovernor`。
+   * 省略时新建实例；时钟与测试可注入。
+   */
+  readonly quota?: QuotaGovernor
+  /** `onExceed: 'queue'` 时并发排队的上限（毫秒），默认 5s；超时按 429 拒绝。 */
+  readonly quotaQueueTimeoutMs?: number
   /** 监听端口；省略时绑定随机端口（测试用）。 */
   readonly port?: number
   readonly host?: string
@@ -33,6 +41,14 @@ interface ModelError {
   readonly message: string
   readonly retryable: boolean
   readonly detail?: unknown
+  /** 429 时的可重试秒数，写入 `retry-after` 响应头。 */
+  readonly retryAfterSeconds?: number
+}
+
+/** 配额运行态：判定器 + 各策略当前并发（并发维度只在网关侧可见）。 */
+interface QuotaRuntime {
+  readonly governor: QuotaGovernor
+  readonly active: Map<string, number>
 }
 
 /**
@@ -42,11 +58,17 @@ interface ModelError {
  * - 只认模型 ID：Provider、接入地址、密钥全部来自控制面下发的目录快照；
  * - 上下文与输出硬约束在这里执行：超限 422、`max_tokens` 截断，不静默放行；
  * - 取消传播：客户端断开 → 本请求 abort → 上游 fetch abort；
- * - 用户级速率限制：超限返回 `GATEWAY_RATE_LIMITED` 错误帧。
+ * - 用户级速率限制：超限返回 `GATEWAY_RATE_LIMITED` 错误帧；
+ * - 四维配额：目录快照携带策略，按 session > member > model > org 预检与结算，
+ *   超限返回 `QUOTA_EXCEEDED` + `retry-after`（X2/T8）。
  */
 export async function startModelGateway(options: GatewayServerOptions): Promise<RunningGateway> {
+  const quota: QuotaRuntime = {
+    governor: options.quota ?? new QuotaGovernor(),
+    active: new Map<string, number>(),
+  }
   const server = createServer((req, res) => {
-    void handle(req, res, options)
+    void handle(req, res, options, quota)
   })
 
   const host = options.host ?? '127.0.0.1'
@@ -63,7 +85,12 @@ export async function startModelGateway(options: GatewayServerOptions): Promise<
   }
 }
 
-async function handle(req: IncomingMessage, res: ServerResponse, options: GatewayServerOptions): Promise<void> {
+async function handle(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: GatewayServerOptions,
+  quota: QuotaRuntime,
+): Promise<void> {
   const log = options.logger ?? (() => undefined)
   if (req.method === 'GET' && req.url === '/healthz') {
     try {
@@ -77,6 +104,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: Gatewa
             detail: options.catalog.describe(),
             etag: loaded.snapshot.etag,
             models: loaded.snapshot.models.length,
+            quotas: loaded.snapshot.quotas.length,
             stale: loaded.stale,
             ageSeconds: loaded.ageSeconds,
           },
@@ -126,6 +154,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: Gatewa
       code: 'GATEWAY_RATE_LIMITED',
       message: `rate limit exceeded for ${subject}; retry in ${limit.retryAfterMs}ms`,
       retryable: true,
+      retryAfterSeconds: Math.max(1, Math.ceil(limit.retryAfterMs / 1_000)),
     })
   }
 
@@ -197,6 +226,47 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: Gatewa
     })
   }
 
+  // 四维配额（X2/T8）：session > member > model > org；超限 429 + retry-after。
+  // 未携带 sessionId/userId 的请求只会命中 model/org 维度（与治理域口径一致）。
+  const quotas = loaded.snapshot.quotas
+  const quotaInput = {
+    memberId: request.userId === undefined ? '' : String(request.userId),
+    sessionId: request.sessionId === undefined ? '' : String(request.sessionId),
+    model: request.model,
+    tokens: estimatedInput,
+  }
+  const quotaPolicy = selectQuotaPolicy(quotas, quotaInput)
+  const quotaKey = quotaPolicy === undefined ? undefined : `${quotaPolicy.scope}:${quotaPolicy.subject}`
+  const concurrency = quotaKey === undefined ? 0 : (quota.active.get(quotaKey) ?? 0)
+  let currentConcurrency = concurrency
+  let quotaDecision = quota.governor.check(quotas, { ...quotaInput, concurrency }, false)
+  // 排队只适用于并发维度：token 超限由治理域直接判 reject-429。
+  const queueDeadline = Date.now() + (options.quotaQueueTimeoutMs ?? 5_000)
+  while (!quotaDecision.allowed && quotaDecision.decision === 'queue' && Date.now() < queueDeadline) {
+    await sleep(50)
+    currentConcurrency = quotaKey === undefined ? 0 : (quota.active.get(quotaKey) ?? 0)
+    quotaDecision = quota.governor.check(quotas, { ...quotaInput, concurrency: currentConcurrency }, false)
+  }
+  if (!quotaDecision.allowed) {
+    // 被拒绝的请求不消耗 token 额度，但计入请求数（防止超限后无限重试）。
+    quota.governor.check(quotas, { ...quotaInput, concurrency: currentConcurrency }, true)
+    return fail(res, {
+      status: 429,
+      code: 'QUOTA_EXCEEDED',
+      message: `配额已用尽：${quotaDecision.reason}，约 ${quotaDecision.retryAfterSeconds} 秒后可重试`,
+      retryable: true,
+      retryAfterSeconds: quotaDecision.retryAfterSeconds,
+    })
+  }
+  quota.governor.check(quotas, { ...quotaInput, concurrency: currentConcurrency }, true)
+  if (quotaKey !== undefined) quota.active.set(quotaKey, currentConcurrency + 1)
+  const releaseQuota = (): void => {
+    if (quotaKey === undefined) return
+    const current = quota.active.get(quotaKey) ?? 0
+    if (current <= 1) quota.active.delete(quotaKey)
+    else quota.active.set(quotaKey, current - 1)
+  }
+
   res.writeHead(200, {
     'content-type': 'application/x-ndjson',
     'cache-control': 'no-store',
@@ -211,6 +281,8 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: Gatewa
 
   const started = Date.now()
   let errorFrame: Extract<GatewayChunk, { type: 'error' }> | undefined
+  /** 上游最终 usage；请求结束后按实际用量修正预占（X2/T8）。 */
+  let actualTokens: number | undefined
   try {
     for await (const chunk of options.upstream.stream({
       request,
@@ -222,6 +294,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: Gatewa
       maxTokens,
     })) {
       res.write(encodeGatewayChunk(chunk))
+      if (chunk.type === 'usage') actualTokens = chunk.inputTokens + chunk.outputTokens
       if (chunk.type === 'error') {
         errorFrame = chunk
         break
@@ -239,8 +312,14 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: Gatewa
   } finally {
     req.off('close', onClose)
     res.end()
+    // 实际用量与预估值有差额时结算；未拿到 usage（失败/中止）保留预占，避免漏计。
+    if (actualTokens !== undefined) {
+      quota.governor.adjust(quotas, quotaInput, actualTokens - estimatedInput)
+    }
+    releaseQuota()
     log(
       `gateway.request model=${request.model} upstream=${route.upstreamModel} provider=${route.providerId} maxTokens=${maxTokens} ` +
+        `quota=${quotaDecision.policyId ?? '-'} tokens=${actualTokens ?? estimatedInput} ` +
         `stale=${loaded.stale} ms=${Date.now() - started}` +
         (errorFrame === undefined
           ? ''
@@ -251,7 +330,11 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: Gatewa
 
 /** 统一错误出口：NDJSON 单帧 + 对应 HTTP 状态码，便于适配器直接抛出。 */
 function fail(res: ServerResponse, error: ModelError): void {
-  res.writeHead(error.status, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' })
+  res.writeHead(error.status, {
+    'content-type': 'application/x-ndjson',
+    'cache-control': 'no-store',
+    ...(error.retryAfterSeconds === undefined ? {} : { 'retry-after': String(error.retryAfterSeconds) }),
+  })
   res.write(
     encodeGatewayChunk({
       type: 'error',
@@ -280,6 +363,10 @@ async function closeServer(server: Server): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     server.close((error) => (error === undefined || error === null ? resolve() : reject(error)))
   })
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 export type { GatewayChunk }

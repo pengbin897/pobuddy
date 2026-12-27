@@ -17,6 +17,7 @@ interface Recorded {
   readonly tool: string
   readonly ok: boolean
   readonly paramsSummary: string
+  readonly artifactRefs?: readonly { readonly id: string; readonly digest: string; readonly size: number; readonly mime: string }[]
 }
 
 function fakeHost(
@@ -203,6 +204,39 @@ describe('KernelToolRuntime（G1–G3）', () => {
       runtime.definitions[0]!.execute({ text: 'x' }, { callId: asCallId('c1'), signal: new AbortController().signal } as never),
     ).rejects.toMatchObject({ code: 'EXEC_TIMEOUT' })
     expect(records[0]).toMatchObject({ ok: false, errorCode: 'EXEC_TIMEOUT' })
+  })
+
+  it('工具产物只以引用进入结果记录与 tool.result 投影', async () => {
+    const ref = {
+      id: 'art-1',
+      digest: 'a'.repeat(64),
+      size: 12,
+      mime: 'text/plain',
+      name: '报告.txt',
+    }
+    const artifactHost = fakeHost((request) => ({
+      callId: request.callId,
+      ok: true,
+      output: { artifactId: ref.id },
+      artifacts: [ref],
+    }))
+    const { runtime, records } = build({ host: artifactHost.host })
+    await runtime.definitions[0]!.execute(
+      { text: 'x' },
+      { callId: asCallId('call-art'), signal: new AbortController().signal } as never,
+    )
+    expect(records[0]?.artifactRefs).toEqual([ref])
+
+    const projected = projectKernelEvent(
+      sessionId,
+      {
+        type: 'tool/result',
+        data: { message: { callId: 'call-art', content: [{ type: 'text', text: '{"artifactId":"art-1"}' }] } },
+      },
+      () => 'platform.echo',
+      (callId) => (callId === 'call-art' ? [ref] : undefined),
+    )
+    expect(projected?.entry?.data).toMatchObject({ artifactRefs: [ref] })
   })
 
   it('tool/call 的工具名可回填到 tool/result 投影', () => {

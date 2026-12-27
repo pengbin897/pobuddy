@@ -214,6 +214,16 @@ export function statusFor(code: string): number {
   if (code === 'QUOTA_EXCEEDED') return 429
   if (code === 'MODEL_CONTEXT_EXCEEDED') return 422
   if (code === 'SECRET_STORE_UNAVAILABLE') return 503
+  if (code === 'ARTIFACT_NOT_FOUND') return 404
+  if (code === 'ARTIFACT_EXPIRED') return 410
+  if (code === 'ARTIFACT_INTEGRITY_FAILED') return 502
+  if (code === 'ARTIFACT_QUOTA_EXCEEDED' || code === 'OFFICE_BUSY') return 429
+  if (code === 'ARTIFACT_TOO_LARGE') return 413
+  if (code === 'ARTIFACT_BAD_REQUEST' || code === 'ARTIFACT_TICKET_INVALID') return 400
+  if (code === 'OFFICE_SPEC_INVALID' || code === 'OFFICE_LIMIT_EXCEEDED' || code === 'OFFICE_UNSUPPORTED_FORMAT') return 422
+  if (code === 'OFFICE_COMPILE_FAILED') return 502
+  if (code === 'OFFICE_TIMEOUT') return 504
+  if (code === 'OFFICE_DISABLED') return 503
   return 400
 }
 

@@ -522,10 +522,10 @@ describe('2.1 端侧工作台（WebUI 测试形态）', () => {
     try {
       const chen = await appFetch(test, '/app/api/models', { member: 'u-chen' })
       expect(chen.status).toBe(200)
-      expect(chen.json.default).toBe('deepseek-chat')
+      expect(chen.json.default).toBe('prov-deepseek/deepseek-flash')
       const chenIds = chen.json.models.map((model: { id: string }) => model.id)
-      expect(chenIds).toEqual(expect.arrayContaining(['deepseek-chat', 'deepseek-reasoner', 'test-model']))
-      expect(chenIds).not.toContain('qwen2.5-32b-instruct')
+      expect(chenIds).toEqual(expect.arrayContaining(['prov-deepseek/deepseek-flash', 'prov-deepseek/deepseek-v4-pro', 'test-model']))
+      expect(chenIds).not.toContain('prov-internal/qwen2.5-32b-instruct')
       expect(chen.text).not.toContain('baseUrl')
       expect(chen.text).not.toContain('apiKey')
       expect(chen.text).not.toContain('sk-')
@@ -552,7 +552,7 @@ describe('2.1 端侧工作台（WebUI 测试形态）', () => {
       expect(withPrivate.json.models.map((model: { id: string }) => model.id)).toContain('private-model')
       const he = await appFetch(test, '/app/api/models', { member: 'u-he' })
       expect(he.json.models.map((model: { id: string }) => model.id)).not.toContain('private-model')
-      expect(he.json.default).toBe('deepseek-chat')
+      expect(he.json.default).toBe('prov-deepseek/deepseek-flash')
     } finally {
       await test.close()
     }

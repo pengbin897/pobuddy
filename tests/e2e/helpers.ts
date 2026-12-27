@@ -6,7 +6,7 @@ import {
   type GatewayModelRoute,
   type RunningGateway,
 } from '@pobuddy/model-gateway'
-import { startPlatform, type Platform, type PlatformTool } from '@pobuddy/control-plane'
+import { startPlatform, type Platform, type PlatformOptions, type PlatformTool } from '@pobuddy/control-plane'
 import { ScriptedUpstream } from '@pobuddy/test-support'
 import type { AttachClientFrame, AttachServerFrame } from '@pobuddy/protocol'
 
@@ -36,7 +36,7 @@ function testCatalog(): GatewayModelRoute[] {
     status: 'enabled',
     providerStatus: 'enabled',
   })
-  return [route('test-model'), route('deepseek-chat'), route('deepseek-reasoner')]
+  return [route('test-model'), route('prov-deepseek/deepseek-flash'), route('prov-deepseek/deepseek-v4-pro')]
 }
 
 /**
@@ -76,6 +76,8 @@ export async function startTestPlatform(options: {
   admin?: { enabled?: boolean; token?: string; devTokens?: boolean; dshVersion?: string; secretKey?: string; validateModelIds?: boolean }
   clientApp?: { enabled?: boolean; envLabel?: string; workspace?: string; version?: string }
   tools?: readonly PlatformTool[]
+  artifacts?: PlatformOptions['artifacts']
+  artifactDemo?: boolean
   mcp?: { allowedCommands?: readonly string[]; defaultToolCallTimeoutMs?: number }
 }): Promise<TestPlatform> {
   const script = new ScriptedUpstream({
@@ -99,6 +101,8 @@ export async function startTestPlatform(options: {
       : { admin: { validateModelIds: false, ...options.admin } }),
     ...(options.clientApp === undefined ? {} : { clientApp: options.clientApp }),
     ...(options.tools === undefined ? {} : { tools: options.tools }),
+    ...(options.artifacts === undefined ? {} : { artifacts: options.artifacts }),
+    ...(options.artifactDemo === undefined ? {} : { artifactDemo: options.artifactDemo }),
     ...(options.mcp === undefined ? {} : { mcp: options.mcp }),
   })
   if (options.admin?.enabled !== false) {

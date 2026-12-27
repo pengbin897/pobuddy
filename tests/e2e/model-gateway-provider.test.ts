@@ -190,11 +190,11 @@ describe('Provider 与模型目录（管理端 §6）', () => {
       const created = await fetch(`${test.platform.url}/sessions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: 'deepseek-chat', cwd: '/tmp' }),
+        body: JSON.stringify({ model: 'prov-deepseek/deepseek-flash', cwd: '/tmp' }),
       })
       const sessionId = ((await created.json()) as { sessionId: string }).sessionId
 
-      await adminFetch(test.platform, '/admin/api/models/deepseek-chat/status', {
+      await adminFetch(test.platform, '/admin/api/models/prov-deepseek%2Fdeepseek-flash/status', {
         method: 'PUT',
         body: { status: 'disabled' },
       })
@@ -205,7 +205,7 @@ describe('Provider 与模型目录（管理端 §6）', () => {
       })
       expect(denied.status).toBe(409)
 
-      await adminFetch(test.platform, '/admin/api/models/deepseek-chat/status', {
+      await adminFetch(test.platform, '/admin/api/models/prov-deepseek%2Fdeepseek-flash/status', {
         method: 'PUT',
         body: { status: 'enabled' },
       })
@@ -223,7 +223,7 @@ describe('Provider 与模型目录（管理端 §6）', () => {
       const blocked = await fetch(`${test.platform.url}/sessions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: 'deepseek-chat', cwd: '/tmp' }),
+        body: JSON.stringify({ model: 'prov-deepseek/deepseek-flash', cwd: '/tmp' }),
       })
       expect(blocked.status).toBe(409)
 
@@ -231,7 +231,7 @@ describe('Provider 与模型目录（管理端 §6）', () => {
       const restored = await fetch(`${test.platform.url}/sessions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: 'deepseek-chat', cwd: '/tmp' }),
+        body: JSON.stringify({ model: 'prov-deepseek/deepseek-flash', cwd: '/tmp' }),
       })
       expect(restored.status).toBe(201)
     } finally {
@@ -294,7 +294,7 @@ describe('模型网关按目录路由（管理端 §6.5 / §6.11）', () => {
         })
 
       const ok = await post({
-        model: 'deepseek-chat',
+        model: 'prov-deepseek/deepseek-flash',
         messages: [{ role: 'user', content: '你好' }],
         maxTokens: 999_999,
       })
@@ -303,8 +303,8 @@ describe('模型网关按目录路由（管理端 §6.5 / §6.11）', () => {
       expect(calls).toHaveLength(1)
       expect(calls[0]?.apiKey).toBe('sk-e2e-catalog')
       expect(calls[0]?.baseUrl).toBe('https://api.deepseek.com/v1')
-      // 目录模型 ID 与上游模型 ID 一致时按目录值转发。
-      expect(calls[0]?.upstreamModel).toBe('deepseek-chat')
+      // 目录模型 ID 是别名，转发时使用 Provider 侧登记的上游模型 ID。
+      expect(calls[0]?.upstreamModel).toBe('deepseek-flash')
       // 输出上限被模型目录截断，不原样透传。
       expect(calls[0]?.maxTokens).toBe(8_192)
 
@@ -591,7 +591,7 @@ describe('模型网关按目录路由（管理端 §6.5 / §6.11）', () => {
       const created = await adminFetch(test.platform, '/admin/api/models', {
         method: 'POST',
         body: {
-          modelId: 'deepseek-flash',
+          modelId: 'mock-flash',
           providerId: 'prov-deepseek',
           displayName: '',
           contextWindow: 8_192,
@@ -599,9 +599,9 @@ describe('模型网关按目录路由（管理端 §6.5 / §6.11）', () => {
         },
       })
       expect(created.status).toBe(201)
-      expect(created.json.id).toBe('prov-deepseek/deepseek-flash')
-      expect(created.json.modelId).toBe('deepseek-flash')
-      expect(created.json.displayName).toBe('prov-deepseek/deepseek-flash')
+      expect(created.json.id).toBe('prov-deepseek/mock-flash')
+      expect(created.json.modelId).toBe('mock-flash')
+      expect(created.json.displayName).toBe('prov-deepseek/mock-flash')
 
       const encoded = encodeURIComponent(created.json.id as string)
       const visible = await adminFetch(test.platform, `/admin/api/models/${encoded}/visibility`, {
@@ -629,17 +629,17 @@ describe('模型网关按目录路由（管理端 §6.5 / §6.11）', () => {
       const explicit = await adminFetch(test.platform, '/admin/api/models', {
         method: 'POST',
         body: {
-          id: 'prov-deepseek/deepseek-v4-pro',
-          modelId: 'deepseek-v4-pro',
+          id: 'prov-deepseek/mock-pro',
+          modelId: 'mock-pro',
           providerId: 'prov-deepseek',
-          displayName: 'DeepSeek V4 Pro',
+          displayName: 'Mock Pro',
           contextWindow: 8_192,
           maxOutputTokens: 4_096,
         },
       })
       expect(explicit.status).toBe(201)
-      expect(explicit.json.id).toBe('prov-deepseek/deepseek-v4-pro')
-      expect(explicit.json.modelId).toBe('deepseek-v4-pro')
+      expect(explicit.json.id).toBe('prov-deepseek/mock-pro')
+      expect(explicit.json.modelId).toBe('mock-pro')
     } finally {
       await test.close()
     }

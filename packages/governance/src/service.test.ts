@@ -47,7 +47,7 @@ class FakeSessions {
     const document = createDocument({
       sessionId: asSessionId(id),
       owner: (options.owner ?? 'u-chen') as never,
-      agent: { model: 'deepseek-chat', tools: [], cwd: '/Users/chen/secret-workspace' },
+      agent: { model: 'prov-deepseek/deepseek-flash', tools: [], cwd: '/Users/chen/secret-workspace' },
       now: new Date(T0).toISOString(),
       ...(options.mode === undefined ? {} : { executionMode: options.mode }),
     })
@@ -496,7 +496,7 @@ describe('治理域：门禁与降级', () => {
     const owner = await h.ctx('dev-owner-token')
     await h.service.updateSystemState(owner, 'read-only')
     await expect(
-      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'deepseek-chat' }),
+      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'prov-deepseek/deepseek-flash' }),
     ).rejects.toMatchObject({ code: 'ADMIN_READ_ONLY' })
     await expect(h.service.guard.assertSubmit('sess-x')).rejects.toMatchObject({ code: 'ADMIN_READ_ONLY' })
     await h.service.updateSystemState(owner, 'normal')
@@ -507,15 +507,15 @@ describe('治理域：门禁与降级', () => {
     const h = await harness()
     const owner = await h.ctx('dev-owner-token')
     await expect(
-      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'deepseek-chat', executionMode: 'local' }),
+      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'prov-deepseek/deepseek-flash', executionMode: 'local' }),
     ).rejects.toMatchObject({ code: 'ADMIN_POLICY_DENIED' })
 
     await h.service.updatePersonalPolicy(owner, { enabled: true, allowedMembers: ['u-chen'] })
     await expect(
-      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'deepseek-chat', executionMode: 'local' }),
+      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'prov-deepseek/deepseek-flash', executionMode: 'local' }),
     ).resolves.toBeUndefined()
     await expect(
-      h.service.guard.assertSessionCreate({ owner: 'u-he', model: 'deepseek-chat', executionMode: 'local' }),
+      h.service.guard.assertSessionCreate({ owner: 'u-he', model: 'prov-deepseek/deepseek-flash', executionMode: 'local' }),
     ).rejects.toMatchObject({ code: 'ADMIN_POLICY_DENIED' })
   })
 
@@ -526,22 +526,22 @@ describe('治理域：门禁与降级', () => {
       h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'other-model' }),
     ).rejects.toMatchObject({ code: 'MODEL_NOT_FOUND' })
 
-    // deepseek-reasoner 种子只授权给 u-chen；u-he 看不到。
+    // prov-deepseek/deepseek-v4-pro 种子只授权给 u-chen；u-he 看不到。
     await expect(
-      h.service.guard.assertSessionCreate({ owner: 'u-he', model: 'deepseek-reasoner' }),
+      h.service.guard.assertSessionCreate({ owner: 'u-he', model: 'prov-deepseek/deepseek-v4-pro' }),
     ).rejects.toMatchObject({ code: 'MODEL_NOT_VISIBLE' })
     await expect(
-      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'deepseek-reasoner' }),
+      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'prov-deepseek/deepseek-v4-pro' }),
     ).resolves.toBeUndefined()
 
     // 需要工具的会话不能选不支持工具的模型。
     await expect(
-      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'deepseek-reasoner', tools: ['fs.read'] }),
+      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'prov-deepseek/deepseek-v4-pro', tools: ['fs.read'] }),
     ).rejects.toMatchObject({ code: 'MODEL_DISABLED' })
 
-    await h.service.setModelStatus(owner, 'deepseek-chat', 'disabled')
+    await h.service.setModelStatus(owner, 'prov-deepseek/deepseek-flash', 'disabled')
     await expect(
-      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'deepseek-chat' }),
+      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'prov-deepseek/deepseek-flash' }),
     ).rejects.toMatchObject({ code: 'MODEL_DISABLED' })
 
     const denied = h.store.listAudit({ action: 'model.select.denied' })
@@ -552,12 +552,12 @@ describe('治理域：门禁与降级', () => {
     const h = await harness()
     const owner = await h.ctx('dev-owner-token')
     // prov-internal 未配密钥 → qwen 模型即使已授权也不可用。
-    await h.service.setModelVisibility(owner, 'qwen2.5-32b-instruct', { allMembers: true })
+    await h.service.setModelVisibility(owner, 'prov-internal/qwen2.5-32b-instruct', { allMembers: true })
     await expect(
-      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'qwen2.5-32b-instruct' }),
+      h.service.guard.assertSessionCreate({ owner: 'u-chen', model: 'prov-internal/qwen2.5-32b-instruct' }),
     ).rejects.toMatchObject({ code: 'MODEL_DISABLED' })
     const models = h.service.listMemberModels('u-chen')
-    expect(models.models.map((model) => model.id)).not.toContain('qwen2.5-32b-instruct')
+    expect(models.models.map((model) => model.id)).not.toContain('prov-internal/qwen2.5-32b-instruct')
   })
 })
 
@@ -653,7 +653,7 @@ describe('治理域：配额与审计导出', () => {
       h.service.checkQuota(owner, {
         memberId: 'u-chen',
         sessionId: 's',
-        model: 'deepseek-chat',
+        model: 'prov-deepseek/deepseek-flash',
         tokens: 500,
       }),
     ).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' })
@@ -843,7 +843,7 @@ describe('治理域：技能包（S1–S7）', () => {
 
 describe('治理域：专家（E1–E8）', () => {
   const config = (overrides: Record<string, unknown> = {}): never =>
-    ({ modelId: 'deepseek-chat', systemPrompt: '你是测试专家', ...overrides }) as never
+    ({ modelId: 'prov-deepseek/deepseek-flash', systemPrompt: '你是测试专家', ...overrides }) as never
 
   it('草稿 → 发布：版本冻结、已发布不可原地改配置、删除只允许未发布草稿', async () => {
     const h = await harness()
@@ -859,7 +859,7 @@ describe('治理域：专家（E1–E8）', () => {
     const published = await h.service.publishExpert(owner, created.id, { message: '首次发布' })
     expect(published).toMatchObject({ status: 'published', version: '1.0.0', publishedVersion: '1.0.0' })
     expect(published.versionHistory).toHaveLength(1)
-    expect(published.versionHistory[0]).toMatchObject({ current: true, modelId: 'deepseek-chat' })
+    expect(published.versionHistory[0]).toMatchObject({ current: true, modelId: 'prov-deepseek/deepseek-flash' })
 
     // 已发布：配置变更必须走新版本，元数据仍可更新。
     await expect(

@@ -26,6 +26,8 @@ import type {
   SharedResource,
   SessionResourceRef,
 } from '@pobuddy/governance'
+import { ArtifactStoreError, type ArtifactRecord, type ArtifactStore } from '@pobuddy/artifact-store'
+import type { ArtifactTicketSigner } from './artifact-ticket.ts'
 
 export type ClientRole = 'owner' | 'editor' | 'viewer'
 export type ClientStatus = 'running' | 'idle' | 'waiting_worker' | 'waiting_approval' | 'paused' | 'archived' | 'read-only'
@@ -177,6 +179,16 @@ export interface ClientGovernance {
     },
   ): Promise<MemberExpertView>
   expertRefOf(binding: { id: string; version: string } | undefined): SessionExpertRef | null
+  /** 产物下载票据 TTL（治理域 `artifactPolicy.presignedTtlSeconds`）。 */
+  artifactTicketTtlSeconds(): number
+  /** 下载审计；实现可省略（例如最小化部署）。 */
+  recordArtifactDownload?(input: {
+    readonly memberId: string
+    readonly artifactId: string
+    readonly sessionId: string
+    readonly bytes: number
+    readonly via: 'ticket' | 'session'
+  }): Promise<void>
   isReadOnly(): boolean
 }
 
@@ -188,6 +200,10 @@ export interface ClientHttpOptions {
   readonly workspace: string
   readonly envLabel: string
   readonly version: string
+  readonly artifacts?: {
+    readonly store: ArtifactStore
+    readonly tickets: ArtifactTicketSigner
+  }
   readonly logger?: (line: string) => void
 }
 
@@ -253,11 +269,23 @@ export async function handleClientApi(
         accounts,
         readOnly: options.governance.isReadOnly(),
         warnings: ['开发身份，非生产可用', '设备准入未启用'],
-        features: { attachments: false, execHost: false, approvals: false, multiUser: false, connectors: true, skills: true, experts: true },
+        features: {
+          attachments: false,
+          artifacts: options.artifacts !== undefined,
+          execHost: false,
+          approvals: false,
+          multiUser: false,
+          connectors: true,
+          skills: true,
+          experts: true,
+        },
         workspaceLabel: '测试工作区',
         limits: { maxInputChars: MAX_INPUT_CHARS },
       })
     }
+
+    const artifactMatch = /^\/app\/api\/artifacts\/([^/]+)(?:\/(ticket|content))?$/.exec(path)
+    if (artifactMatch !== null) return await handleArtifactRoute(req, res, url, options, artifactMatch)
 
     const member = requireMember(req, options)
 
@@ -546,6 +574,169 @@ export async function handleClientApi(
     log(`app.http_error ${req.method} ${path} ${shape.code}: ${shape.message}`)
     return json(res, statusFor(shape.code), { error: shape })
   }
+}
+
+/** 产物下载可内联返回的 MIME；白名单外一律降级为 octet-stream。 */
+const ARTIFACT_INLINE_MIMES = new Set([
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+])
+
+/**
+ * 产物路由：`/app/api/artifacts/:id`（元数据）、`/ticket`（签发下载票据）、
+ * `/content?ticket=`（下载字节）。
+ *
+ * 权限不独立授权：产物记录只带会话 ID，读取会话 Document 后按 owner 判定；
+ * 非 owner 一律按“不存在”处理，不泄露他人产物是否存在。
+ */
+async function handleArtifactRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  options: ClientHttpOptions,
+  match: RegExpExecArray,
+): Promise<boolean> {
+  const log = options.logger ?? (() => undefined)
+  const artifacts = options.artifacts
+  if (artifacts === undefined) throw new PobuddyError('ARTIFACT_NOT_FOUND', 'artifact store is not configured')
+  const action = match[2]
+  let artifactId: string
+  try {
+    artifactId = decodeURIComponent(match[1] as string)
+  } catch {
+    throw new PobuddyError('ARTIFACT_BAD_REQUEST', 'artifact id is not valid')
+  }
+  try {
+    if (action === undefined) {
+      if (req.method !== 'GET') throw new PobuddyError('ARTIFACT_BAD_REQUEST', 'use GET for artifact metadata')
+      const member = requireMember(req, options)
+      const record = await loadOwnedArtifact(artifactId, member, options)
+      return json(res, 200, { artifact: projectArtifact(record) })
+    }
+
+    if (action === 'ticket') {
+      if (req.method !== 'POST') throw new PobuddyError('ARTIFACT_BAD_REQUEST', 'use POST to issue a ticket')
+      const member = requireMember(req, options)
+      const record = await loadOwnedArtifact(artifactId, member, options)
+      if (record.status === 'deleted') throw new PobuddyError('ARTIFACT_NOT_FOUND', 'artifact not found')
+      if (record.status !== 'available') throw new PobuddyError('ARTIFACT_EXPIRED', 'artifact is no longer available')
+      const ttlSeconds = options.governance.artifactTicketTtlSeconds()
+      const issued = artifacts.tickets.issue({ artifactId, memberId: member.id, ttlSeconds })
+      log(`app.artifact.ticket ${artifactId} member=${member.id} ttl=${ttlSeconds}`)
+      return json(res, 200, {
+        artifactId,
+        name: record.name,
+        mime: record.mime,
+        size: record.size,
+        expiresAt: issued.expiresAt,
+        token: issued.token,
+        url: issued.url,
+      })
+    }
+
+    if (req.method !== 'GET') throw new PobuddyError('ARTIFACT_BAD_REQUEST', 'use GET to download artifact content')
+    const ticketRaw = url.searchParams.get('ticket')
+    let member: ClientMember
+    let via: 'ticket' | 'session'
+    if (ticketRaw !== null && ticketRaw.length > 0) {
+      const ticket = artifacts.tickets.verify(ticketRaw, artifactId)
+      if (ticket === null) throw new PobuddyError('ARTIFACT_TICKET_INVALID', 'ticket is invalid or expired')
+      const resolved = options.governance.lookupMember(ticket.memberId)
+      if (resolved === null || resolved.status !== 'active') {
+        throw new PobuddyError('ARTIFACT_TICKET_INVALID', 'ticket member is unavailable')
+      }
+      member = resolved
+      via = 'ticket'
+    } else {
+      member = requireMember(req, options)
+      via = 'session'
+    }
+
+    await loadOwnedArtifact(artifactId, member, options)
+    const loaded = await artifacts.store.read(artifactId)
+    if (options.governance.recordArtifactDownload !== undefined) {
+      try {
+        await options.governance.recordArtifactDownload({
+          memberId: member.id,
+          artifactId,
+          sessionId: loaded.record.sessionId,
+          bytes: loaded.bytes.byteLength,
+          via,
+        })
+      } catch (error) {
+        // 审计失败不阻断已授权的下载，但必须留痕供排障。
+        log(`app.artifact.audit_failed ${artifactId} ${String(error)}`)
+      }
+    }
+    sendArtifactBytes(res, loaded.record, loaded.bytes)
+    return true
+  } catch (error) {
+    if (error instanceof ArtifactStoreError) throw new PobuddyError(error.code, error.message)
+    throw error
+  }
+}
+
+async function loadOwnedArtifact(
+  artifactId: string,
+  member: ClientMember,
+  options: ClientHttpOptions,
+): Promise<ArtifactRecord> {
+  const artifacts = options.artifacts
+  if (artifacts === undefined) throw new PobuddyError('ARTIFACT_NOT_FOUND', 'artifact store is not configured')
+  const record = await artifacts.store.get(artifactId)
+  if (record === undefined) throw new PobuddyError('ARTIFACT_NOT_FOUND', 'artifact not found')
+  let owner: string
+  try {
+    owner = (await options.store.readDocument(asSessionId(record.sessionId))).owner
+  } catch {
+    throw new PobuddyError('ARTIFACT_NOT_FOUND', 'artifact not found')
+  }
+  if (owner !== member.id) throw new PobuddyError('ARTIFACT_NOT_FOUND', 'artifact not found')
+  return record
+}
+
+function projectArtifact(record: ArtifactRecord): Record<string, unknown> {
+  return {
+    id: record.id,
+    sessionId: record.sessionId,
+    name: record.name,
+    mime: record.mime,
+    size: record.size,
+    digest: record.digest,
+    createdAt: record.createdAt,
+    expiresAt: record.expiresAt,
+    status: record.status,
+    tool: record.tool ?? null,
+    parentId: record.parentId ?? null,
+  }
+}
+
+function sendArtifactBytes(res: ServerResponse, record: ArtifactRecord, bytes: Uint8Array): void {
+  const base = record.mime.split(';')[0]?.trim().toLowerCase() ?? ''
+  const mime = ARTIFACT_INLINE_MIMES.has(base) ? record.mime : 'application/octet-stream'
+  const ascii = record.name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')
+  // RFC 5987 ext-value：encodeURIComponent 不转义 ' ( ) *，需补一次百分号编码。
+  const encoded = encodeURIComponent(record.name).replace(
+    /['()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  )
+  res.writeHead(200, {
+    'content-type': mime,
+    'content-length': String(bytes.byteLength),
+    'content-disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`,
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+  })
+  res.end(Buffer.from(bytes))
 }
 
 function requireMember(req: IncomingMessage, options: ClientHttpOptions): ClientMember {

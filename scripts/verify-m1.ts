@@ -44,6 +44,16 @@ const ITEMS: readonly AcceptanceItem[] = [
     title: '专家 / Agent：发布→授权→会话绑定与版本锁定、下架、草稿生成',
     file: 'tests/e2e/experts.test.ts',
   },
+  {
+    id: 'O1',
+    title: '产物链：工具产物引用、票据下载、跨成员 404、下载审计',
+    file: 'tests/e2e/artifacts.test.ts',
+  },
+  {
+    id: 'X2',
+    title: '四维配额出口强制：session > member > model > org、429 + retry-after、用量结算',
+    file: 'tests/e2e/quota-gateway.test.ts',
+  },
 ]
 
 function run(file: string): boolean {

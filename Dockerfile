@@ -18,6 +18,7 @@ COPY packages/mysql/package.json packages/mysql/
 COPY packages/session-store/package.json packages/session-store/
 COPY packages/durable-task/package.json packages/durable-task/
 COPY packages/exec-host/package.json packages/exec-host/
+COPY packages/artifact-store/package.json packages/artifact-store/
 COPY packages/dsh-kernel/package.json packages/dsh-kernel/
 COPY packages/governance/package.json packages/governance/
 COPY packages/client-app/package.json packages/client-app/

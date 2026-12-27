@@ -29,6 +29,11 @@ export interface GatewayAdapterOptions {
   readonly contextWindow?: number
   /** 从模型目录解析上下文与默认输出上限；未命中返回 undefined。 */
   readonly resolveModelContext?: (model: string) => ModelContextInfo | undefined
+  /**
+   * 会话身份（X2/T8）：网关按 `sessionId + userId` 判定 session/member 维度配额。
+   * 由 `DshKernelHost.ensureSession` 注入；缺失时只保留 model/org 维度。
+   */
+  readonly resolveIdentity?: (sessionId: string) => { readonly userId?: string } | undefined
   readonly fetchImpl?: typeof fetch
 }
 
@@ -93,10 +98,15 @@ export class GatewayLlmAdapter extends LlmAdapter {
 
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const messages = (options.messages ?? []) as unknown as readonly MessageLike[]
+    const sessionId = options.sessionId === undefined ? undefined : String(options.sessionId)
+    const userId =
+      sessionId === undefined ? undefined : this.options.resolveIdentity?.(sessionId)?.userId
     const request: GatewayRequest = {
       provider: this.options.upstreamProvider ?? this.route,
       model: options.model,
       messages: toGatewayMessages(messages),
+      ...(sessionId === undefined ? {} : { sessionId: sessionId as NonNullable<GatewayRequest['sessionId']> }),
+      ...(userId === undefined ? {} : { userId: userId as NonNullable<GatewayRequest['userId']> }),
       ...(options.tools === undefined
         ? {}
         : {

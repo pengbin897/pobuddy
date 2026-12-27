@@ -1,9 +1,10 @@
 # TODO —— 连接器（MCP）/ 专家（AgentProfile）/ 插件（SKILLS）工作项跟踪
 
-> 建立于 2026-12-25。与 [`TODO.md`](TODO.md) 的分工：
-> - `TODO.md` 只跟踪 M1 已交付能力的欠账（T1–T10），口径是「已上线但未收敛」；
-> - 本文件跟踪**尚未交付的三项用户能力**（G/M/E/S/X），包含它们共同的前置链路（工具执行）。
-> 两者不重复登记；同一问题只在归属文件维护一次。
+> 建立于 2026-12-25。与其它两份 TODO 的分工：
+> - [`TODO.md`](TODO.md) 只跟踪 M1 已交付能力的欠账（T1–T10），口径是「已上线但未收敛」；
+> - 本文件跟踪**尚未交付的三项用户能力**（G/M/E/S/X），包含它们共同的前置链路（工具执行）；
+> - [`TODO-office.md`](TODO-office.md) 跟踪产物链与 Office 文档套件（O 组，2026-12-27 迁出）。
+> 三者不重复登记；同一问题只在归属文件维护一次。
 >
 > 状态图例：`todo` 未开工 · `doing` 进行中 · `done` 已收敛 · `blocked` 被外部依赖阻塞 · `dropped` 取消
 > 估算单位：人周（pw），含联调不含评审；上游按 `@deepseek-ai/dsh-*@0.3.0-rc.4` 复用折算。
@@ -36,8 +37,10 @@
 | M | 连接器 / MCP | 7 | 5–7 pw | 7/7 done |
 | E | 专家 / 自定义 Agent | 8 | 5–7 pw | 8/8 done |
 | S | 插件 / SKILLS | 7 | 6–8 pw | 7/7 done |
-| X | 横切（管理端板块、配额出口、文档验收） | 3 | 2–3 pw | 2/3 done（X2 待 T8） |
-| **合计** | | **31** | **24.5–33.5 pw** | 29/31 done |
+| X | 横切（管理端板块、配额出口、文档验收） | 3 | 2–3 pw | 3/3 done |
+| **合计** | | **31** | **24.5–33.5 pw** | 30/31 done |
+
+> O 组（产物与 Office 文档套件，`office-suite.md`）已于 2026-12-27 迁出至 [`TODO-office.md`](TODO-office.md)，本文件不再登记。
 
 ## 3. G. 共用前置（P0）
 
@@ -307,8 +310,43 @@
 | ID | 工作项 | 依赖 | 完成判据 | 估算 | 状态 |
 |---|---|---|---|---|---|
 | X1 | 管理台新增「专家」「连接器」板块与权限位 | E2/M2 | 导航 14 个板块；专家/连接器权限位生效，越权 403 | 1 pw | done |
-| X2 | 四维配额与用量在出口强制（T8），用于技能/连接器计量 | T8 | 超限 429 且 `retry-after` 存在 | 1 pw | todo |
+| X2 | 四维配额与用量在出口强制（T8），用于技能/连接器计量 | T8 | 超限 429 且 `retry-after` 存在 | 1 pw | done |
 | X3 | 更新功能清单、验收矩阵与开关文档 | 各组 | 三份清单状态与代码一致 | 0.5 pw | done（连接器/技能/专家口径已同步，`verify:m1` 增 E 行） |
+
+### 7.1 X2 交付记录（2026-12-27）
+
+**实现位置**
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| 治理类型 | `packages/governance/src/types.ts` | `GatewayConfigSnapshot.quotas`：四维配额随目录快照下发 |
+| 治理服务 | `packages/governance/src/service.ts` | `gatewayConfig()` 输出 `state.quotas`；etag 同时覆盖 models 与 quotas（只改配额也会刷新） |
+| 配额判定 | `packages/governance/src/quota.ts` | 导出 `selectQuotaPolicy`；新增 `adjust()` 结算实际用量；`QuotaDecision.dimension` 标明命中维度；`queue` 仅限并发维度，token 超限始终 `reject-429` |
+| 网关目录 | `apps/model-gateway/src/catalog.ts` | `GatewayCatalogSnapshot.quotas`；静态目录支持注入配额；HTTP 目录兼容缺省字段（按未配置处理） |
+| 网关出口 | `apps/model-gateway/src/server.ts` | 请求前按 `session > member > model > org` 预检（估算输入 tokens + 当前并发），结束后按上游 `usage` 结算；超限 429 + `retry-after` + `QUOTA_EXCEEDED` 错误帧；`onExceed: 'queue'` 只在并发维度做有界排队 |
+| 内核适配器 | `packages/dsh-kernel/src/gateway-adapter.ts` | `GatewayRequest` 带 `sessionId`（DSH `GenerateOptions.sessionId`）与 `userId`（`resolveIdentity`） |
+| 内核宿主 | `packages/dsh-kernel/src/host.ts` | `KernelSessionSpec.owner` 与 `owners` 映射，逐出即回收；适配器按会话解析成员身份 |
+| 控制面 | `apps/control-plane/src/runtime.ts` | 提交时把 `document.owner` 传入 `ensureSession` |
+| 构建面 | `packages/governance/package.json`、`vitest.config.ts`、`tsconfig.base.json` | 新增 `@pobuddy/governance/quota` 子路径导出，网关只加载配额模块，不引入管理台服务面 |
+
+**口径**
+
+1. 预检按输入估算（`estimateInputTokens`）占用额度，结算按上游最终 `usage`（输入+输出）修正差额；未拿到 usage（失败/中止）保留预占，避免漏计。
+2. 被拒绝的请求不消耗 token 额度，但计入请求数（防止超限后无限重试）；`retry-after` 取当前分钟窗口剩余秒数。
+3. 未携带 `sessionId/userId` 的请求只命中 model/org 维度；技能正文与连接器工具结果进入后续 prompt，且每次工具回环都会再发起一次模型请求，因此技能/连接器用量同时体现在 tokens 与请求数上，不需要旁路计数（“技能/连接器计量”）。
+4. 配额计数与治理域一致，仍是进程内滚动窗口；多实例共享额度需要后续把桶持久化（与 T8 的票据/多实例议题一并跟进）。
+
+**验收**
+
+- `tests/e2e/quota-gateway.test.ts`（4）：控制面提交把 `sessionId/userId` 带到网关；成员配额第 2 次请求 429 且 `retry-after > 0`、被拒请求不调用上游；会话配额（10）优先于成员配额（1000）按会话拒绝；`onExceed: 'queue'` 时并发第二请求等待槽位而非 429。
+- `packages/governance/src/quota.test.ts`（4）：四维优先级、token 超限不排队、预检+结算差额、未配置配额默认放行与负值归零。
+- `packages/dsh-kernel/src/host.test.ts` 新增身份注入用例。
+- `pnpm verify:m1` 新增 `X2` 行。
+
+**残余**
+
+- 模型短期票据（T8 收敛动作 3）未包含在 X2：网关仍以共享 bearer token + 内网边界认证，成员/会话身份来自内核请求且可被持有共享令牌者伪造，需由 T8 继续收口。
+- 网关用量回传控制面（T8 收敛动作 5）未包含在 X2：管理台的配额消耗/对账仍以控制面预演或手工上报为准，看不到网关侧真实计数；配额桶也仍是进程内滚动窗口。
 
 ## 8. 建议实施顺序
 
@@ -388,3 +426,20 @@
 - 用例：`tests/e2e/experts.test.ts`（4）、`packages/governance/src/service.test.ts` 专家段（6）；`pnpm verify:m1` 增至 20 项（新增 `E1–E8` 行）。
 - 校验：`pnpm typecheck` 通过；`pnpm test` 218 passed / 3 skipped；`pnpm check:dsh` 通过；`pnpm verify:m1` 20 项全 PASS。
 - 记录：E 组 8/8 done（累计 29/31）；X1 管理台 14 板块、X3 专家口径已同步；余 G2a 与 X2。
+
+### 2026-12-27 · O 组迁出（产物与 Office 文档套件）
+
+- O1–O4 全部移出本文件，改由 [`TODO-office.md`](TODO-office.md) 跟踪；原 §7a 整节删除，§2 汇总调整为 31 项 / 24.5–33.5 pw / 29 done。
+- 迁出时按代码复核补入三项缺口：O3 拆为 O3a（Spec 持久化 + `office.inspect`/`office.list` + `office.revise` + 版本徽标）与 O3b（DOCX/XLSX、chart/image、DLP）；新增 O5 契约补章；新增改稿语义边界（Spec 级重编译，本地手改不回流）。
+- O1 交付记录（Artifact Store、票据、产物卡、`artifact.download` 审计、`tests/e2e/artifacts.test.ts`）随之迁到新文件 §3。
+- 本文件此后只维护 G/M/E/S/X；O 项状态变化不再在此登记。
+
+### 2026-12-27 · X2 交付（四维配额出口强制）
+
+- 治理域：`GatewayConfigSnapshot` 新增 `quotas`，`gatewayConfig()` 输出 `state.quotas` 并把配额纳入 etag；`QuotaGovernor` 导出 `selectQuotaPolicy`、新增 `adjust()` 结算实际用量，`QuotaDecision.dimension` 标明命中维度；`queue` 仅限并发维度，token 超限始终 `reject-429`。
+- 网关：目录快照携带配额（静态/HTTP 两种来源，旧控制面缺字段按未配置兼容）；`/v1/stream` 请求前按 session > member > model > org 预检（估算输入 + 当前并发），结束后按上游 `usage` 结算差额；超限返回 429 + `retry-after` 与 `QUOTA_EXCEEDED` 错误帧；`onExceed: 'queue'` 只在并发维度做有界排队；`/healthz` 暴露配额条数。
+- 内核：`GatewayRequest` 带 `sessionId` 与 `userId`；`DshKernelHost` 维护会话归属映射并按会话解析；控制面提交时传入 `document.owner`。
+- 依赖面：新增 `@pobuddy/governance/quota` 子路径导出，网关只加载配额模块；`vitest`/`tsconfig` 增加对应别名。
+- 用例：`tests/e2e/quota-gateway.test.ts`（4：身份注入、成员配额 429 + `retry-after` + 不调用上游、会话优先于成员、并发排队）、`packages/governance/src/quota.test.ts`（4）、`packages/dsh-kernel/src/host.test.ts` 新增身份用例；`pnpm verify:m1` 增至 22 项（新增 `X2` 行）。
+- 校验：`pnpm typecheck` 通过；`pnpm test` 250 passed / 3 skipped；`pnpm check:dsh` 通过。
+- 记录：X 组 3/3 done（累计 30/31）；X2 只覆盖 T8 的配额出口，模型短期票据仍留在 [`TODO.md`](TODO.md) T8；余 G2a。

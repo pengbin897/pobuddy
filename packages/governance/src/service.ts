@@ -2471,9 +2471,11 @@ export class GovernanceService {
       })
     }
     return {
-      etag: `"${sha256(JSON.stringify(models))}"`,
+      // 配额也参与 etag：只改配额、不改模型时，网关同样会刷新快照。
+      etag: `"${sha256(JSON.stringify({ models, quotas: state.quotas }))}"`,
       generatedAt: nowIso(this.clock),
       models,
+      quotas: state.quotas,
     }
   }
 
@@ -6901,6 +6903,42 @@ export class GovernanceService {
       },
       note: '大产物旁路 Artifact Store，不进 invoke 通道；下载经控制面鉴权代理。',
     }
+  }
+
+  /**
+   * 端侧产物下载票据 TTL（秒）：由治理策略 `artifactPolicy.presignedTtlSeconds`
+   * 决定，异常值回落到 300 秒，上限 3600 秒。
+   */
+  artifactTicketTtlSeconds(): number {
+    const ttl = this.store.state.artifactPolicy.presignedTtlSeconds
+    if (!Number.isFinite(ttl) || ttl < 30) return 300
+    return Math.min(3600, Math.floor(ttl))
+  }
+
+  /**
+   * 端侧产物下载审计：票据下载与本机会话身份下载都记一条，便于对账
+   * 「产物卡点击 → 实际传输字节数」；审计失败不阻断下载（由调用方兜底）。
+   */
+  async recordArtifactDownload(input: {
+    readonly memberId: string
+    readonly artifactId: string
+    readonly sessionId: string
+    readonly bytes: number
+    readonly via: 'ticket' | 'session'
+  }): Promise<void> {
+    const member = this.lookupMember(input.memberId)
+    await this.auditEvent({
+      actor: { id: input.memberId, name: member?.name ?? input.memberId, role: member?.role ?? 'system' },
+      source: 'control-plane',
+      action: 'artifact.download',
+      targetType: 'artifact',
+      targetId: input.artifactId,
+      sessionId: input.sessionId,
+      result: 'success',
+      evidence: input.via === 'ticket' ? 'strong' : 'weak',
+      summary: `下载产物 ${input.artifactId}（${input.bytes} bytes，via=${input.via}）`,
+      detail: { bytes: input.bytes, via: input.via, sessionId: input.sessionId },
+    })
   }
 
   async reportArtifact(

@@ -1,5 +1,7 @@
 import type { QuotaPolicy } from './types.ts'
 
+export type { QuotaPolicy } from './types.ts'
+
 export interface QuotaCheckInput {
   readonly memberId: string
   readonly sessionId: string
@@ -10,6 +12,9 @@ export interface QuotaCheckInput {
   readonly concurrency?: number
 }
 
+/** 命中的配额维度；`queue` 只允许出现在并发维度（token 超限始终拒绝）。 */
+export type QuotaDimension = 'concurrency' | 'requests' | 'tokens-per-minute' | 'tokens-per-day'
+
 export interface QuotaDecision {
   readonly allowed: boolean
   readonly decision: 'allow' | 'reject-429' | 'queue'
@@ -17,6 +22,8 @@ export interface QuotaDecision {
   readonly reason: string
   readonly remainingTokens: number
   readonly retryAfterSeconds: number
+  /** 拒绝/排队命中的维度；放行或未配置配额时为 null。 */
+  readonly dimension: QuotaDimension | null
 }
 
 interface Bucket {
@@ -43,7 +50,7 @@ export class QuotaGovernor {
   }
 
   check(policies: readonly QuotaPolicy[], input: QuotaCheckInput, commit: boolean): QuotaDecision {
-    const policy = selectPolicy(policies, input)
+    const policy = selectQuotaPolicy(policies, input)
     if (policy === undefined) {
       return {
         allowed: true,
@@ -52,6 +59,7 @@ export class QuotaGovernor {
         reason: '未配置适用配额（默认放行）',
         remainingTokens: Number.POSITIVE_INFINITY,
         retryAfterSeconds: 0,
+        dimension: null,
       }
     }
 
@@ -60,16 +68,43 @@ export class QuotaGovernor {
     const bucket = this.roll(this.buckets.get(key), now, policy)
 
     if ((input.concurrency ?? 0) >= policy.concurrency) {
-      return this.exceeded(policy, bucket, `并发上限 ${policy.concurrency} 已占满`, commit, key, input.tokens, now)
+      return this.exceeded(
+        policy,
+        bucket,
+        'concurrency',
+        `并发上限 ${policy.concurrency} 已占满`,
+        commit,
+        key,
+        input.tokens,
+        now,
+      )
     }
     if (bucket.requests >= policy.requestsPerSecond * 60) {
-      return this.exceeded(policy, bucket, '每分钟请求数超过配额', commit, key, input.tokens, now)
+      return this.exceeded(policy, bucket, 'requests', '每分钟请求数超过配额', commit, key, input.tokens, now)
     }
     if (bucket.tokensInWindow + input.tokens > policy.tokensPerMinute) {
-      return this.exceeded(policy, bucket, `每分钟 token 配额 ${policy.tokensPerMinute} 不足`, commit, key, input.tokens, now)
+      return this.exceeded(
+        policy,
+        bucket,
+        'tokens-per-minute',
+        `每分钟 token 配额 ${policy.tokensPerMinute} 不足`,
+        commit,
+        key,
+        input.tokens,
+        now,
+      )
     }
     if (bucket.tokensToday + input.tokens > policy.tokensPerDay) {
-      return this.exceeded(policy, bucket, `每日 token 配额 ${policy.tokensPerDay} 不足`, commit, key, input.tokens, now)
+      return this.exceeded(
+        policy,
+        bucket,
+        'tokens-per-day',
+        `每日 token 配额 ${policy.tokensPerDay} 不足`,
+        commit,
+        key,
+        input.tokens,
+        now,
+      )
     }
 
     if (commit) {
@@ -85,7 +120,24 @@ export class QuotaGovernor {
       reason: '配额充足',
       remainingTokens: Math.max(0, policy.tokensPerMinute - bucket.tokensInWindow),
       retryAfterSeconds: 0,
+      dimension: null,
     }
+  }
+
+  /**
+   * 结算实际用量（T8）：预检时按估算值计入，请求结束后按上游 usage 修正差额。
+   * 差额为负时回退预占，计数器不出现负值；未配置配额时忽略。
+   */
+  adjust(policies: readonly QuotaPolicy[], input: QuotaCheckInput, deltaTokens: number): void {
+    if (!Number.isFinite(deltaTokens) || deltaTokens === 0) return
+    const policy = selectQuotaPolicy(policies, input)
+    if (policy === undefined) return
+    const now = this.clock()
+    const key = `${policy.scope}:${policy.subject}`
+    const bucket = this.roll(this.buckets.get(key), now, policy)
+    bucket.tokensInWindow = Math.max(0, bucket.tokensInWindow + deltaTokens)
+    bucket.tokensToday = Math.max(0, bucket.tokensToday + deltaTokens)
+    this.buckets.set(key, bucket)
   }
 
   snapshot(policies: readonly QuotaPolicy[]): {
@@ -118,6 +170,7 @@ export class QuotaGovernor {
   private exceeded(
     policy: QuotaPolicy,
     bucket: Bucket,
+    dimension: QuotaDimension,
     reason: string,
     commit: boolean,
     key: string,
@@ -131,11 +184,13 @@ export class QuotaGovernor {
     }
     return {
       allowed: false,
-      decision: policy.onExceed === 'queue' ? 'queue' : 'reject-429',
+      // 排队只适用于并发维度；token 预算超限始终拒绝。
+      decision: policy.onExceed === 'queue' && dimension === 'concurrency' ? 'queue' : 'reject-429',
       policyId: policy.id,
       reason,
       remainingTokens: Math.max(0, policy.tokensPerMinute - bucket.tokensInWindow - tokens),
       retryAfterSeconds,
+      dimension,
     }
   }
 
@@ -160,7 +215,11 @@ export class QuotaGovernor {
   }
 }
 
-function selectPolicy(policies: readonly QuotaPolicy[], input: QuotaCheckInput): QuotaPolicy | undefined {
+/**
+ * 选出本次请求适用的策略：session > member > model > org。
+ * 网关结算（`adjust`）与并发计数需要与 `check` 命中的同一条策略对齐，因此单独导出。
+ */
+export function selectQuotaPolicy(policies: readonly QuotaPolicy[], input: QuotaCheckInput): QuotaPolicy | undefined {
   const matches = (scope: QuotaPolicy['scope'], subject: string): QuotaPolicy | undefined =>
     policies.find((policy) => policy.scope === scope && policy.subject === subject)
   return (

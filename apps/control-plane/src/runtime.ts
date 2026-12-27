@@ -256,7 +256,7 @@ export class ControlPlane {
       }
       this.phase.set(sessionId, 'running')
       try {
-        await this.kernel.ensureSession({ sessionId, agent: document.agent })
+        await this.kernel.ensureSession({ sessionId, agent: document.agent, owner: String(document.owner) })
         await this.kernel.submit(sessionId, text)
       } catch (error) {
         await this.recordTurnFailure(sessionId, error)

@@ -17,7 +17,7 @@
 | T4 | Worker 连接方向与生产执行端形态 | 执行工具的程序现在只能被动等连接，放在内网就连不上；改成它主动连出来，任何网络都能接活。 | P2 | 设计 §3.3、§3.4 | open |
 | T5 | 性能门槛未量化（10 万条目首屏 < 2s） | 还没人实测过「10 万条消息打开会话要多久」；做完会有一组基准数字，超标就调。 | P2 | 设计 §7 | open |
 | T6 | 执行面与治理执行链路未实现 | 真正执行工具、卡住审批、存产物的那一段还没开工，属于下一阶段，这里只标明「尚未交付」。 | —— | 设计 §5 阶段 2/3 | 范围外 |
-| T8 | 网关只强制组织/模型配额与速率，成员/会话维度与短期票据未接入 | 配额现在只在后台算、出口不拦；做完超额请求会被真正挡住，网关也只认短期凭证。 | P1 | 管理端详细设计 §6.8、§6.11 | open |
+| T8 | 四维配额已出口强制，但模型短期票据未接入 | 超额请求现在会被网关真正挡住；剩下的问题是网关只认共享令牌，身份可伪造。 | P1 | 管理端详细设计 §6.8、§6.11 | doing（配额已收敛，票据未接入） |
 | T9 | 端侧 P1 剩余能力未交付（OIDC/设备准入、附件产物、本机执行端、会话内审批） | 端侧现在只是联调版：身份可冒充、工具只显示不执行；做完能凭登录 + 公司设备批准正式使用，工具在本机执行并逐次审批。 | P1 | 端侧设计 §0.6、§1.4–§1.7、§2.12、第 4/5 章 | open |
 | T10 | 端侧 `/app` 开关与客户端边界未分离（WebUI 与 Electron 共用入口、无认证暴露面） | 端侧应用和浏览器测试页共用一个开关，开一个就等于开另一个；做完两条入口分开，默认只在本机可用。 | P1 | 端侧设计 §1.4–§1.6、部署安全 | open |
 
@@ -123,7 +123,9 @@ attach 首屏已是「游标 + 尾部窗口 + 超窗 resync」，禁止全量重
 - Capability Registry 的实际调度落地、`ContainerExecHost` / `ManagedWorkerExecHost`、容器池与镜像策略
 - PEP 内联：把 DLP 规则挂到内核工具调用链（工具审批已内联，见 G3/G3a；DLP 目前只有策略台账与在线测试/预演接口）
 - MCP / worker 工具级短期令牌签发（Provider 密钥已改为加密文件存储，见 `packages/governance/src/secrets.ts`；Vault/KMS 适配属后续）
-- Artifact Store 的真实对象存储与预签名/鉴权代理（当前只有台账、保留策略与清理预演）
+- ~~Artifact Store 的真实对象存储与预签名/鉴权代理~~（2026-12-27 已交付本地内容寻址存储 + 票据下载：
+  `packages/artifact-store`、`/app/api/artifacts/*`、端侧产物卡，见 [`office-suite.md`](office-suite.md) §9–§10）；
+  剩余：S3/MinIO 后端、治理保留策略与 Store 对齐、管理台产物页
 
 管理台 v1、治理台账（RBAC/策略版本化/配额/审批/审计导出）已落地，见 `packages/governance` 与 README「管理控制台」。
 
@@ -131,32 +133,39 @@ attach 首屏已是「游标 + 尾部窗口 + 超窗 resync」，禁止全量重
 
 ---
 
-## T8 网关只强制组织/模型配额与速率，成员/会话维度与短期票据未接入
+## T8 四维配额已出口强制，但模型短期票据未接入
+
+> 2026-12-27 更新：四维配额已在网关出口强制（X2 交付，见 [`TODO-agent-capabilities.md`](TODO-agent-capabilities.md) §7.1）：
+> 目录快照携带 `quotas`，内核请求带 `sessionId/userId`，网关按 session > member > model > org 预检并按实际 usage 结算，
+> 超限返回 429 + `retry-after`。**仍缺**短期 Model Ticket；`GatewayRequest` 的成员/会话身份仍可被持有共享令牌者伪造。
 
 **现状**
 - 控制面的 `QuotaGovernor` 支持 org / member / session / model 四维，管理台可预演与读写（`POST /admin/api/quotas/check`）。
-- 网关按请求频率做令牌桶限流（`TokenBucketRateLimiter`），配额策略尚未随目录快照下发；
-  `GatewayRequest` 只有可选的 `userId` / `sessionId`，内核适配器当前不填，网关无法判定成员/会话维度。
+- 网关按请求频率做令牌桶限流（`TokenBucketRateLimiter`）；四维配额已随目录快照下发并在出口强制（session > member > model > org，429 + `retry-after`）。
 - 网关与控制面之间只靠 `GATEWAY_BEARER_TOKEN` + 内网边界，未实现「模型短期票据」。
   目录快照已带 etag 与 `maxStaleSeconds`（超期返回 `GATEWAY_CONFIG_STALE` 503）。
 
 **影响**
-- 成员/会话维度的配额只在管理端预演与 API 预检生效，不能在出口强制；
-  跨模型共享的成员额度无法阻止单模型刷量。
-- 单机部署下若网关端口暴露，持有共享令牌即可直接调用任意已登记模型。
+- 四维配额的出口强制已生效；剩余风险是认证面：持有共享令牌即可直接调用任意已登记模型，
+  并可自报 `userId/sessionId` 绕过成员/会话配额。
+- 配额计数仍是网关进程内滚动窗口，重启归零；多实例下各实例独立计数；
+  管理台的配额消耗与用量对账仍以控制面预演/手工上报为准，看不到网关侧真实计数。
 
 **收敛动作**
-1. 内核适配器在 `GatewayRequest` 中带上 `sessionId` 与 `userId`（由 `DshKernelHost` 在 `ensureSession` 时注入会话上下文）。
-2. 目录快照增加 `quotas` 字段；网关复用 `@pobuddy/governance` 的 `QuotaGovernor`，在请求前按 `session > member > model > org` 判定，超限返回 `QUOTA_EXCEEDED` 与 `retry-after`。
+1. ~~内核适配器在 `GatewayRequest` 中带上 `sessionId` 与 `userId`（由 `DshKernelHost` 在 `ensureSession` 时注入会话上下文）。~~（2026-12-27 已交付）
+2. ~~目录快照增加 `quotas` 字段；网关复用 `@pobuddy/governance` 的 `QuotaGovernor`，在请求前按 `session > member > model > org` 判定，超限返回 `QUOTA_EXCEEDED` 与 `retry-after`。~~（2026-12-27 已交付）
 3. 控制面签发短期 Model Ticket（HMAC，绑定 sessionId / memberId / model / exp），网关校验后才调用上游；票据失效返回 `GATEWAY_UNAUTHORIZED`。
+4. 配额桶持久化（可选，随多实例 T3 一并评估），避免网关重启或多实例下额度不共享。
+5. 网关用量自动回传控制面（模型维度 tokens/requests），让管理台对账与配额消耗反映出口真实用量。
 
 **完成判据**
-- 新增 e2e：成员配额设为 100 tokens/分，连续两次请求触发 429 且 `retry-after` 存在；会话配额优先于成员配额。
-- 票据过期/模型不匹配时网关返回 401 且不发起上游调用。
+- 四维配额（已满足）：新增 e2e「成员配额设为 100 tokens/分，连续两次请求触发 429 且 `retry-after` 存在；会话配额优先于成员配额」；`tests/e2e/quota-gateway.test.ts`。
+- 票据（待补）：票据过期/模型不匹配时网关返回 401 且不发起上游调用。
+- 用量回传（待补）：完成一轮模型请求后，`/admin/api/reconciliation` 的网关侧计数自动更新，无需手工上报。
 - `pnpm test` 全绿，`packages/governance/src/service.test.ts` 的配额断言不变。
 
 **关联位置**
-`apps/model-gateway/src/server.ts`、`packages/dsh-kernel/src/gateway-adapter.ts`、`packages/governance/src/quota.ts`、`design/管理端WEB功能详细设计.md` §6.8
+`apps/model-gateway/src/server.ts`、`apps/model-gateway/src/catalog.ts`、`packages/dsh-kernel/src/gateway-adapter.ts`、`packages/governance/src/quota.ts`、`design/管理端WEB功能详细设计.md` §6.8
 
 ---
 
@@ -169,7 +178,8 @@ attach 首屏已是「游标 + 尾部窗口 + 超窗 resync」，禁止全量重
 
 - **身份**：仍用 `x-pobuddy-user` 开发账号（仅审计字段，不是认证）；无 OIDC 授权码 + PKCE（§1.4）。
 - **设备准入**：无设备注册、证书签发/吊销与准入门禁（§1.5–§1.6）。
-- **附件与产物**：无对象存储、预签名上传/下载与保留策略；界面只标注「未启用」（第 4 章）。
+- **附件与产物**：产物**下载**已交付（Artifact Store + 票据 + 端侧产物卡，2026-12-27）；仍缺附件上传、预览、
+  预签名上传与保留策略对齐（见 [`office-suite.md`](office-suite.md) §9、§13）。
 - **本机执行端**：控制面无 `/worker` 端点（另见 T4），桌面壳不注册执行端；工具调用只投影不执行（§1.7、第 5 章）。
 - **会话内审批**：PEP 未内联到工具调用链（另见 T6），无审批卡与决策回传（§2.12）。
 - 设计 §0.6 的阶段一验收要求「至少 3 名成员同时在线、以 Electron 形态为准」，当前只有单机 WebUI 形态的自动化覆盖。
@@ -190,7 +200,7 @@ attach 首屏已是「游标 + 尾部窗口 + 超窗 resync」，禁止全量重
 **完成判据**
 - OIDC：未登录访问 `/app/api/sessions` 返回 401；登录、过期、登出 e2e 全绿；`client-http.ts` 中 `x-pobuddy-user` 只出现在显式开发分支。
 - 设备准入：未准入设备的 attach 与 `/app/api` 写入被拒（结构化错误码 + 审计），准入后可正常使用，吊销后立即失效。
-- 附件与产物：端侧 e2e 覆盖「上传 → 提交引用 → 产物出现在会话中 → 下载」，审计含 `artifact.*` 记录。
+- 附件与产物：下载半程已交付（`tests/e2e/artifacts.test.ts`，审计含 `artifact.download`）；待补「上传 → 提交引用 → 预览」，审计覆盖 `artifact.*` 全链。
 - 本机执行端：桌面壳注册后，一轮含工具调用的 turn 在本机执行成功；审批卡批准/拒绝分别产生对应执行结果。
 - 3 名成员同时在线（Electron 形态）完成各自会话，互相不可见；`pnpm verify:m1` 增加对应条目并通过。
 

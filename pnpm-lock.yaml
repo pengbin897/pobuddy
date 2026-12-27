@@ -190,6 +190,9 @@ importers:
       '@modelcontextprotocol/client':
         specifier: 2.2.0
         version: 2.2.0
+      '@pobuddy/artifact-store':
+        specifier: workspace:*
+        version: link:../../packages/artifact-store
       '@pobuddy/client-app':
         specifier: workspace:*
         version: link:../../packages/client-app
@@ -229,9 +232,14 @@ importers:
 
   apps/model-gateway:
     dependencies:
+      '@pobuddy/governance':
+        specifier: workspace:*
+        version: link:../../packages/governance
       '@pobuddy/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
+
+  packages/artifact-store: {}
 
   packages/client-app: {}
 

@@ -3,6 +3,7 @@ import { LAST_SESSION_KEY, writeStored } from '../core/config.js'
 import { describeError, isAuthError, isModelError } from '../core/errors.js'
 import { formatTime, formatTokens, relativeTime } from '../core/format.js'
 import { applyCommitEvent, applyStreamDelta, buildItems, endsTurn, streamFromSnapshot, thinkingLabel, toolStatus } from '../core/projection.js'
+import { createArtifactCard } from '../ui/artifact.js'
 import { createComposer } from '../ui/composer.js'
 import { badge, button, el, spinner, statusDot } from '../ui/dom.js'
 import { brandMark, icon } from '../ui/icons.js'
@@ -1007,12 +1008,17 @@ export function createSessionDetailView(ctx, sessionId) {
       for (const tool of tools) {
         const status = toolStatus(tool.result)
         const detail = tool.result === null ? '' : String(tool.result.data?.summary ?? '')
+        const refs =
+          ctx.meta?.features?.artifacts === true && Array.isArray(tool.result?.data?.artifactRefs)
+            ? tool.result.data.artifactRefs
+            : []
         list.append(
           el('div', { class: 'step' }, [
             el('span', { class: `step-icon step-${status.tone}` }, status.tone === 'ok' ? icon('check', 11) : icon(status.tone === 'failed' ? 'x' : 'sparkles', 11)),
             el('div', { class: 'step-main' }, [
               el('div', { class: 'step-title' }, tool.tool),
               el('div', { class: 'step-detail' }, [el('span', {}, status.label), detail.length === 0 ? null : el('span', { class: 'mono' }, ` · ${detail}`)]),
+              refs.length === 0 ? null : el('div', { class: 'step-artifacts' }, refs.map((ref) => createArtifactCard(ref, { api: ctx.api }))),
             ]),
           ]),
         )

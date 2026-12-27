@@ -290,7 +290,7 @@ export interface ModelVisibility {
  */
 export interface ModelEntry {
   readonly id: string
-  /** 上游模型 ID：调用 LLM API 时作为 `model` 传参（如 `deepseek-chat`）。 */
+  /** 上游模型 ID：调用 LLM API 时作为 `model` 传参（如 `deepseek-flash`）。 */
   readonly modelId: string
   readonly providerId: string
   readonly displayName: string
@@ -378,6 +378,11 @@ export interface GatewayConfigSnapshot {
   readonly etag: string
   readonly generatedAt: string
   readonly models: readonly GatewayConfigModel[]
+  /**
+   * 四维配额策略（X2/T8）：随目录快照下发，网关在出口按
+   * session > member > model > org 预检；空数组表示未配置配额（默认放行）。
+   */
+  readonly quotas: readonly QuotaPolicy[]
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired'

@@ -1,4 +1,4 @@
-import { configFromEnv, startPlatform, type Platform } from '@pobuddy/control-plane'
+import { configFromEnv, createEchoTool, startPlatform, type Platform } from '@pobuddy/control-plane'
 import {
   HttpCatalogSource,
   OpenAiCompatibleUpstream,
@@ -43,6 +43,10 @@ const gatewayUrl = `http://${loopback}:${gatewayPort}`
 let platform: Platform | undefined
 let gateway: RunningGateway | undefined
 
+const tools = config.toolNames
+  .filter((name) => name === 'echo')
+  .map(() => createEchoTool())
+
 try {
   platform = await startPlatform({
     port: controlPort,
@@ -53,6 +57,9 @@ try {
     ...(config.dataDir === undefined ? {} : { dataDir: config.dataDir }),
     ...(config.sessionStore === undefined ? {} : { sessionStore: config.sessionStore }),
     ...(config.mysql === undefined ? {} : { mysql: config.mysql }),
+    ...(tools.length === 0 ? {} : { tools }),
+    ...(config.artifacts === undefined ? {} : { artifacts: config.artifacts }),
+    ...(config.artifactDemo === true ? { artifactDemo: true } : {}),
     admin: config.admin,
     clientApp: config.app,
     logger: log,

@@ -26,6 +26,10 @@ export interface ControlPlaneEnvConfig {
   readonly app: ClientAppConfig
   /** 技能包选项（POBUDDY_SKILL_ALLOW_SCRIPTS）；默认拒绝包内脚本。 */
   readonly skills?: { readonly allowScripts?: boolean }
+  /** 产物链自检工具（POBUDDY_TOOLS=artifact-demo）。 */
+  readonly artifactDemo?: boolean
+  /** 产物库选项；票据密钥来自 POBUDDY_SECRET_KEY。 */
+  readonly artifacts?: { readonly ticketKey?: string }
   /** 启用的内置工具名（POBUDDY_TOOLS，逗号分隔）；默认空。 */
   readonly toolNames: readonly string[]
 }
@@ -54,7 +58,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ControlPlan
     .map((name) => name.trim())
     .filter((name) => name.length > 0)
   for (const name of toolNames) {
-    if (name !== 'echo') throw new Error(`POBUDDY_TOOLS contains unknown tool "${name}" (supported: echo)`)
+    if (name !== 'echo' && name !== 'artifact-demo') {
+      throw new Error(`POBUDDY_TOOLS contains unknown tool "${name}" (supported: echo, artifact-demo)`)
+    }
   }
   return {
     port: Number(env['PORT'] ?? 8787),
@@ -84,6 +90,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ControlPlan
       ...(env['POBUDDY_APP_VERSION'] === undefined ? {} : { version: env['POBUDDY_APP_VERSION'] }),
     },
     ...(allowSkillScripts === undefined ? {} : { skills: { allowScripts: allowSkillScripts } }),
+    ...(toolNames.includes('artifact-demo') ? { artifactDemo: true } : {}),
+    ...(env['POBUDDY_SECRET_KEY'] === undefined ? {} : { artifacts: { ticketKey: env['POBUDDY_SECRET_KEY'] } }),
     toolNames,
   }
 }
@@ -91,7 +99,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ControlPlan
 /** 独立进程启动（`pnpm dev:control`）。 */
 export async function main(env: NodeJS.ProcessEnv = process.env): Promise<Platform> {
   const config = configFromEnv(env)
-  const tools = config.toolNames.map((name) => (name === 'echo' ? createEchoTool() : undefined)).filter((tool) => tool !== undefined)
+  const tools = config.toolNames
+    .filter((name) => name === 'echo')
+    .map(() => createEchoTool())
   const platform = await startPlatform({
     port: config.port,
     host: config.host,
@@ -102,6 +112,8 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<Platfo
     ...(config.sessionStore === undefined ? {} : { sessionStore: config.sessionStore }),
     ...(config.mysql === undefined ? {} : { mysql: config.mysql }),
     ...(tools.length === 0 ? {} : { tools }),
+    ...(config.artifacts === undefined ? {} : { artifacts: config.artifacts }),
+    ...(config.artifactDemo === true ? { artifactDemo: true } : {}),
     admin: config.admin,
     clientApp: config.app,
     ...(config.skills === undefined ? {} : { skills: config.skills }),

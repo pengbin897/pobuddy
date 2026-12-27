@@ -2,6 +2,7 @@ import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { JsonSchemaNode, ToolDefinition } from '@deepseek-ai/dsh-tools'
 import {
   asCallId,
+  type ArtifactRef,
   type ExecHost,
   type JsonObject,
   type SessionId,
@@ -57,6 +58,8 @@ export interface KernelToolResult {
   /** 与受理时一致的参数摘要，用于把一次性审批兑换成已使用。 */
   readonly paramsSummary: string
   readonly errorCode?: string
+  /** 工具产出的大对象只回传引用（设计 §3.6）；由控制面投影进 tool.result。 */
+  readonly artifactRefs?: readonly ArtifactRef[]
   readonly durationMs: number
 }
 
@@ -337,6 +340,9 @@ function toToolDefinition(descriptor: KernelToolDescriptor, context: DefinitionC
         ok: true,
         summary: renderToolValue(output),
         paramsSummary,
+        ...(result.artifacts === undefined || result.artifacts.length === 0
+          ? {}
+          : { artifactRefs: result.artifacts }),
         durationMs,
       })
       return output

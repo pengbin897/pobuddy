@@ -3458,7 +3458,7 @@
 
     var fields = [
       { type: 'section', label: '模型' },
-      { name: 'modelId', label: '模型 ID（调用 LLM API 时作为 model 传参）', required: true, value: model ? model.modelId || model.id : '', help: '必须是上游 GET /models 返回的 id，而非展示名 name；例如 deepseek-chat' },
+      { name: 'modelId', label: '模型 ID（调用 LLM API 时作为 model 传参）', required: true, value: model ? model.modelId || model.id : '', help: '必须是上游 GET /models 返回的 id，而非展示名 name；例如 deepseek-flash' },
       {
         name: 'catalogId',
         label: '目录 ID（自动生成）',
@@ -3777,7 +3777,7 @@
       fields: [
         { name: 'memberId', label: '成员 ID', required: true, value: 'u-chen' },
         { name: 'sessionId', label: '会话 ID', required: true, value: 'manual-check' },
-        { name: 'model', label: '模型', required: true, value: 'deepseek-chat' },
+        { name: 'model', label: '模型', required: true, value: 'prov-deepseek/deepseek-flash' },
         { name: 'tokens', label: '计划 tokens', type: 'number', required: true, value: 1000, min: 1 },
         { name: 'concurrency', label: '当前并发', type: 'number', value: 0, min: 0 },
         { name: 'commit', label: '实际记入窗口', type: 'checkbox', span: true }
@@ -3809,7 +3809,7 @@
       title: '上报网关计数',
       description: '用于与运行时 usage 对账；差异超过阈值会告警。',
       fields: [
-        { name: 'model', label: '模型', required: true, value: 'deepseek-chat' },
+        { name: 'model', label: '模型', required: true, value: 'prov-deepseek/deepseek-flash' },
         { name: 'tokens', label: 'Tokens', type: 'number', required: true, min: 0 },
         { name: 'requests', label: '请求数', type: 'number', required: true, min: 0 }
       ]
