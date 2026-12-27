@@ -2184,6 +2184,38 @@ select {
   white-space: nowrap;
 }
 
+.artifact-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.artifact-name-row .artifact-name {
+  min-width: 0;
+}
+
+.artifact-version {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #eef2ff;
+  color: #3730a3;
+  font-size: var(--text-2xs);
+  line-height: 16px;
+}
+
+.artifact-lineage {
+  margin-top: 4px;
+  font-size: var(--text-2xs);
+  color: var(--slate-400);
+}
+
+.artifact-version[hidden],
+.artifact-lineage[hidden] {
+  display: none;
+}
+
 .artifact-meta {
   margin-top: 1px;
   font-size: var(--text-2xs);

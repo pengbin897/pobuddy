@@ -152,7 +152,8 @@ export async function handleHttp(req: IncomingMessage, res: ServerResponse, deps
     const shape = toErrorShape(error)
     const status = statusFor(shape.code)
     log(`http.error ${req.method} ${path} ${shape.code}: ${shape.message}`)
-    json(res, status, { error: shape })
+    // 429 统一带 retry-after（含 OFFICE_BUSY / QUOTA_EXCEEDED），客户端可据此退避。
+    json(res, status, { error: shape }, status === 429 ? { 'retry-after': '30' } : undefined)
   }
 }
 
@@ -234,8 +235,8 @@ function header(req: IncomingMessage, name: string): string {
   return ''
 }
 
-function json(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json' })
+function json(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void {
+  res.writeHead(status, { 'content-type': 'application/json', ...(headers ?? {}) })
   res.end(JSON.stringify(body))
 }
 

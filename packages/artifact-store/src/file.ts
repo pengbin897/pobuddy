@@ -44,7 +44,7 @@ export class FileArtifactStore implements ArtifactStore {
   private readonly indexPath: string
   private readonly objectsDir: string
   private readonly tmpDir: string
-  private readonly retentionMs: number
+  private retentionMs: number
   private readonly maxBytes: number
   private readonly now: () => number
   private readonly log: (line: string) => void
@@ -157,6 +157,15 @@ export class FileArtifactStore implements ArtifactStore {
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
   }
 
+  async list(limit = 50): Promise<readonly ArtifactRecord[]> {
+    const now = this.now()
+    const bounded = Math.min(Math.max(Math.floor(limit), 1), 500)
+    return [...this.records.values()]
+      .reverse()
+      .slice(0, bounded)
+      .map((record) => withEffectiveStatus(record, now))
+  }
+
   async remove(id: string): Promise<boolean> {
     return this.runExclusive(async () => {
       const record = this.records.get(id)
@@ -185,6 +194,13 @@ export class FileArtifactStore implements ArtifactStore {
       for (const digest of digests) await this.collectGarbage(digest)
       return { removed, bytes }
     })
+  }
+
+  setDefaultRetention(retentionMs: number): void {
+    if (!Number.isFinite(retentionMs) || retentionMs <= 0) {
+      throw new ArtifactStoreError('ARTIFACT_BAD_REQUEST', `invalid retention ${retentionMs}`)
+    }
+    this.retentionMs = Math.floor(retentionMs)
   }
 
   async stats(): Promise<ArtifactStats> {

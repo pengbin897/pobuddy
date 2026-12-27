@@ -78,6 +78,7 @@ export async function startTestPlatform(options: {
   tools?: readonly PlatformTool[]
   artifacts?: PlatformOptions['artifacts']
   artifactDemo?: boolean
+  office?: PlatformOptions['office']
   mcp?: { allowedCommands?: readonly string[]; defaultToolCallTimeoutMs?: number }
   /** 网关到上游的超时（毫秒）；用于复现超时提示。 */
   routeTimeoutMs?: number
@@ -105,6 +106,7 @@ export async function startTestPlatform(options: {
     ...(options.tools === undefined ? {} : { tools: options.tools }),
     ...(options.artifacts === undefined ? {} : { artifacts: options.artifacts }),
     ...(options.artifactDemo === undefined ? {} : { artifactDemo: options.artifactDemo }),
+    ...(options.office === undefined ? {} : { office: options.office }),
     ...(options.mcp === undefined ? {} : { mcp: options.mcp }),
   })
   if (options.admin?.enabled !== false) {

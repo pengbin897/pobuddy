@@ -33,6 +33,7 @@
       "@pobuddy/durable-task": ["packages/durable-task/src/index.ts"],
       "@pobuddy/exec-host": ["packages/exec-host/src/index.ts"],
       "@pobuddy/artifact-store": ["packages/artifact-store/src/index.ts"],
+      "@pobuddy/office-compiler": ["packages/office-compiler/src/index.ts"],
       "@pobuddy/dsh-kernel": ["packages/dsh-kernel/src/index.ts"],
       "@pobuddy/governance/quota": ["packages/governance/src/quota.ts"],
       "@pobuddy/governance": ["packages/governance/src/index.ts"],

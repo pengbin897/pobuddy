@@ -704,6 +704,11 @@ async function loadOwnedArtifact(
 }
 
 function projectArtifact(record: ArtifactRecord): Record<string, unknown> {
+  const meta = record.meta
+  const version =
+    typeof meta === 'object' && meta !== null && typeof (meta as Record<string, unknown>)['version'] === 'number'
+      ? (meta as Record<string, unknown>)['version']
+      : 1
   return {
     id: record.id,
     sessionId: record.sessionId,
@@ -716,6 +721,7 @@ function projectArtifact(record: ArtifactRecord): Record<string, unknown> {
     status: record.status,
     tool: record.tool ?? null,
     parentId: record.parentId ?? null,
+    version,
   }
 }
 

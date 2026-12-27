@@ -18,6 +18,7 @@
     "@pobuddy/exec-host": "workspace:*",
     "@pobuddy/governance": "workspace:*",
     "@pobuddy/mysql": "workspace:*",
+    "@pobuddy/office-compiler": "workspace:*",
     "@pobuddy/protocol": "workspace:*",
     "@pobuddy/session-store": "workspace:*",
     "ws": "^8.18.0"

@@ -1,6 +1,8 @@
 # 端侧对话生成 Office 文档套件（契约 v1）
 
-> 状态：契约冻结于 2026-12-27；O1（产物链）已交付，Office 编译器按 §13 分阶段落地。
+> 状态：契约冻结于 2026-12-27；O1（产物链）已交付，O5 补充 Spec 存储、`inspect`/`list` 与改稿语义后，
+> O2（PPTX）、O3a（改稿链）、O3b（DOCX/XLSX + chart/image + DLP）已交付；O4 已收敛主题白名单、
+> 并发池、保留期与管理台产物页，预览/S3/视觉反馈仍待外部依赖。
 > 关联：[`端侧APP详细设计.md`](端侧APP详细设计.md) 第 4 章（产物）、[`TODO.md`](TODO.md) T6/T9、
 > [`enterprise-agent-platform-on-dsh.md`](enterprise-agent-platform-on-dsh.md) §5（Capability / Artifact）、
 > [`TODO-office.md`](TODO-office.md)（O 组工作项、O5 契约补章清单）。
@@ -98,7 +100,7 @@
 - 单个 Spec ≤ **512 KiB**（UTF-8 JSON），超出 `OFFICE_LIMIT_EXCEEDED`。
 - 所有 `title` ≤ 60 字；`bullets[].text` ≤ 120 字；表格单元格 ≤ 500 字。
 
-### 4.2 pptx：8 种版式（v1 实现 6 种，chart/image 在 M-B）
+### 4.2 pptx：8 种版式（M-A 交付 6 种，chart/image 随 M-B 交付）
 
 ```jsonc
 { "layout": "cover",    "title": "…", "subtitle": "…", "date": "2026-09-30", "presenter": "…" }
@@ -160,7 +162,9 @@
 | `office.write` | `{ docId, ops: [{ op: "set" \| "append" \| "remove", path, value? }] }` | `{ docId, revision, summary }` | JSON Pointer 子集；`append` 只支持数组容器（`/slides`、`/blocks`、`/sheets`、`/slides/0/bullets` …） |
 | `office.validate` | `{ docId }` | `{ ok, issues: LintIssue[], stats }` | 只跑 schema + lint，不编译；模型自检用 |
 | `office.render` | `{ docId, fileName?, parentId? }` | `{ artifactId, name, mime, size, digest, pages, issues }` | 编译并写入 Artifact Store；同 `docId + revision + compilerVersion` 幂等 |
-| `office.revise` | `{ artifactId, ops: [...] }` | 同 `render` | 读回原 Spec（服务端保存 7 天或随产物保留期），应用补丁后生成新版本，`parentId` 指向旧产物 |
+| `office.inspect` | `{ artifactId }` | `{ kind, revision, version, theme, outline }` | 读回已落库 Spec，只返回大纲（`{ path, layout\|type, title, count }`），输出 ≤ 8 KiB；不返回正文 |
+| `office.list` | `{ limit? }` | `{ artifacts: [{ artifactId, name, kind, version, parentId, createdAt, expiresAt }] }` | 本会话最近产物，默认 10、上限 50；只含当前会话 |
+| `office.revise` | `{ artifactId, ops: [...], fileName? }` | 同 `render`，附 `version` | 读回原 Spec，应用 JSON Pointer 补丁后重编译，`parentId` 指向旧产物 |
 
 约定：
 
@@ -170,6 +174,11 @@
   不产出文件，返回 `OFFICE_SPEC_INVALID` 且 `detail.issues` 带全部问题，最多 20 条。
 - 文件名由 `office.render` 的 `fileName` 或 `title` 派生，扩展名由 `kind` 强制；服务端
   `sanitizeArtifactName` 再清洗一次，模型给的路径分隔符不会进入存储。
+- `office.revise` 的 `kind` 不可变：补丁试图改 `/kind` 时返回 `OFFICE_SPEC_INVALID` 并带 `path`；
+  `artifactId` 必须属于当前会话，跨会话与不存在一律按 `ARTIFACT_NOT_FOUND`（404），不区分「不存在」与「无权」；
+  `ops[].path` 不存在或父容器类型不符时返回 `OFFICE_SPEC_INVALID` 并带 `path`。
+- 同一 `artifactId` 允许并发分叉：两个 turn 同时改稿会得到两个 `parentId` 相同的产物，不引入服务端锁；
+  端侧按 `parentId` 展示版本链，而不是线性「第 N 版」。
 
 ## 6. 编译器实现要求
 
@@ -241,10 +250,23 @@
 - 权限：**只随会话 owner**。产物记录只有 `sessionId`，每次访问读会话 Document 判定 owner；
   非 owner 一律 404（不区分「不存在」与「无权」）。
 - 保留期：Artifact Store 默认 30 天（`retentionMs` 可配）；到期的记录 `status=expired`，
-  内容在 `purgeExpired()` 或再次访问时回收。治理台账的 `artifactPolicy` 与 Store 的对齐在 M-C 完成（§13 风险）。
+  内容在 `purgeExpired()` 或再次访问时回收。治理台账的 `artifactPolicy` 与 Store 的对齐由 O4 统一（§15 风险 3）：
+  管理台 `GET /admin/api/artifacts` 返回 Store `stats()` 实况与最近 20 条产物元数据（`storeArtifacts`，不含内容），
+  `POST /admin/api/artifacts/cleanup` 非演练时同步 `purgeExpired()`，并把 `storeRemoved` / `storeFreedBytes` 写进响应与 `cleanup.run` 审计。
 - 幂等：同一 `sessionId + callId` 重复 `put` 返回首次记录（工具重试不产生重复产物）。
 - 存储布局（文件后端）：`<dataDir>/artifacts/objects/<sha256>` + `tmp/` + append-only `index.ndjson`；
   写入顺序「临时文件 → rename → 追加索引并 fsync」，回放时丢弃尾部半行。
+
+### 9.1 Spec 旁路存储（O3a）
+
+- 布局：`<dataDir>/office/specs/<sha256>.json`，内容寻址、只存规范化 Spec 的 UTF-8 字节；
+  同一 Spec 重复写入无副作用。无 `dataDir` 时退化为进程内存储（重启后改稿链不可用）。
+- 引用：`office.render` / `office.revise` 成功时把 `meta.specRef = { digest, bytes }` 写进产物元数据；
+  产物正文与 Spec 正文都不进治理台账、会话日志与审计。
+- 保留期：Spec **随产物 `expiresAt`**；产物过期或 `purgeExpired()` 回收后，Spec 不再保证可读。
+  读取已过期的 `artifactId` 返回 `ARTIFACT_EXPIRED`，提示模型重新生成，不回退为新建。
+- `office.inspect` / `office.revise` 只按 `artifactId` 回读：先校验会话归属，再按 `meta.specRef.digest`
+  取 Spec；缺 `specRef` 或 Spec 已回收时返回 `OFFICE_SPEC_INVALID`。
 
 ## 10. 下载与鉴权（已交付，O1）
 
@@ -286,15 +308,17 @@ GET  /app/api/artifacts/:id/content?ticket=…   # 票据即凭证，不需要�
 
 | action | 触发 | detail（不含正文） |
 |---|---|---|
-| `artifact.create` | `office.render` 成功（O1 目前由工具结果审计覆盖，M-A 补独立事件） | `{ artifactId, kind, pages, bytes, digest, compilerVersion, ms }` |
+| `artifact.create` | `office.render` / `office.revise` 成功 | `{ artifactId, kind, pages, bytes, digest, compilerVersion, ms }` |
 | `artifact.download` | 每次下载（已交付） | `{ bytes, via, sessionId }` |
 | `artifact.ticket.issue` | 签发票据（**只写运行日志**，不写审计，避免每点一次多一条） | —— |
 | `office.render.failed` | 编译失败 / lint error | `{ kind, code, issueCodes[], specDigest, ms }` |
+| `office.revise` | 改稿成功 | `{ artifactId, parentId, ops, specDigest, ms }`（不记正文） |
 | `office.spec.denied` | 能力/审批/合规拒绝 | `{ reason, sessionId }` |
+| `cleanup.run` | 管理台执行/演练产物清理 | `{ kind, dryRun, freedBytes, storeRemoved?, storeFreedBytes?, storeError? }` |
 
 ## 13. 分阶段落地计划
 
-### M-A（PPTX 优先，3–4 pw）
+### M-A（PPTX 优先，3–4 pw）—— 已交付
 
 - `packages/office-compiler`：zip 写入器 + pptx 6 版式（cover/section/bullets/two-column/table/summary）+ 主题 1 套；
 - lint 引擎（§7 全表，chart 相关除外）；`office.begin/write/validate/render` 四工具；
@@ -302,20 +326,23 @@ GET  /app/api/artifacts/:id/content?ticket=…   # 票据即凭证，不需要�
 - e2e：对话 → 生成 → 下载 → 用 `unzip -t` 校验包结构 + `sha256` 复现；
 - 验收：同一 Spec 两次 render 的 digest 相同；超限/非法 Spec 返回结构化 issues 且不产文件。
 
-### M-B（DOCX + XLSX + 改稿，3–4 pw）
+### M-B（DOCX + XLSX + 改稿，3–4 pw）—— 已交付
 
 - docx 6 种块、xlsx 表/列类型与数值格式；chart/image 版式；
 - `office.revise` 与 `parentId` 链（产物卡显示「第 N 版」）；
 - DLP 预检接入；`artifact.create` 独立审计；
 - e2e：改稿生成新产物且旧产物仍可下载；xlsx 公式被拒绝。
 
-### M-C（模板 / 预览 / 规模化，3–5 pw）
+### M-C（模板 / 预览 / 规模化，3–5 pw）—— 部分交付
 
 - 模板与主题来自治理策略（部署侧白名单，禁止模型自定义主题）；
 - 预览：LibreOffice 侧车（可选，失败不影响下载）生成缩略图；
 - 视觉反馈：需模型目录增加 `supportsVision`（当前 `ModelRecord` 无此字段），用 VLM 判断「是否溢出」；
-- Artifact Store 后端扩展（S3/MinIO）与保留策略对齐、管理台产物页；
+- Artifact Store 后端扩展（S3/MinIO）；保留策略对齐与管理台产物页已交付，见下方注记；
 - 并发 worker 池（编译进程隔离），`OFFICE_BUSY` 背压。
+
+> 2026-12-27：M-C 的主题白名单、并发池、保留期对齐与管理台产物页已随 O4 落地；
+> LibreOffice 预览、S3/MinIO 与 `supportsVision` 视觉反馈仍未启用，见 [`TODO-office.md`](TODO-office.md) §8。
 
 合计 **9–13 pw**（未含产物链 O1 的 1.5 pw，也未含改稿前置的 Spec 持久化与 `office.inspect`/`list`，后者见 [`TODO-office.md`](TODO-office.md) O3a/O5）；若只做「PPTX 演示版」约 2 pw。
 
@@ -324,18 +351,21 @@ GET  /app/api/artifacts/:id/content?ticket=…   # 票据即凭证，不需要�
 | 编号 | 验收 | 位置 |
 |---|---|---|
 | O1 | 工具产物引用、票据下载、跨成员 404、下载审计 | `tests/e2e/artifacts.test.ts`（已交付） |
-| O2 | PPTX 生成：6 版式、确定性 digest、lint 反馈 | M-A 新增 `tests/e2e/office-pptx.test.ts` |
-| O3a | 跨轮改稿：`parentId` 正确、旧产物仍可下载、跨会话 404、`inspect`/`list` 可用 | M-B 新增 `tests/e2e/office-revise.test.ts` |
-| O3b | DOCX/XLSX 生成、公式拒绝、chart/image 限额 | M-B 新增 `tests/e2e/office-docs.test.ts` |
-| O4 | 模板白名单、预览失败降级、配额与背压 | M-C 新增用例 |
+| O2 | PPTX 生成：8 版式、确定性 digest、lint 反馈 | `tests/e2e/office-pptx.test.ts`（已交付） |
+| O3a | 跨轮改稿：`parentId` 正确、旧产物仍可下载、跨会话 404、`inspect`/`list` 可用 | `tests/e2e/office-revise.test.ts`（已交付） |
+| O5 | 契约补充：Spec 存储、`inspect`/`list` 工具面、`revise` 语义 | 本文 §5 / §9.1 / §12 |
+| O3b | DOCX/XLSX 生成、公式拒绝、chart/image 限额 | `tests/e2e/office-docs.test.ts`（已交付） |
+| O4 | 模板白名单、预览失败降级、配额与背压、管理台产物页 | 白名单/并发池/保留期/产物页已交付；预览与 S3 待外部依赖 |
 
 ## 15. 风险与未决
 
 1. **CJK 字体度量**：`TEXT_OVERFLOW` 是估算，真实渲染可能仍溢出。缓解：保守槽位容量 + M-C 视觉反馈。
 2. **OOXML 兼容性**：WPS/Office/Google Slides 对 chart 与主题的容错不同；M-A 用最小元素集，逐版本回归。
-3. **保留期双写**：治理 `artifactPolicy.retentionDays` 与 Store `retentionMs` 目前各自生效，
-   M-C 统一为「治理策略下发 → Store 执行」，避免台账显示已过期而内容还在。
+3. **保留期双写**：治理 `artifactPolicy.retentionDays` 与 Store `retentionMs` 曾各自生效，
+   **O4** 已统一为「治理策略下发 → Store 执行」；管理台产物页直接读 Store `stats()`，执行清理时同步 `purgeExpired()`，
+   台账（显式登记项）与 Store（实际对象）的差异并排展示，不互相掩盖。
 4. **视觉反馈前置条件**：模型目录没有 `supportsVision`，M-C 前无法做 VLM 自检（不阻塞 M-A/M-B）。
 5. **能力双开关摩擦**：部署侧登记工具 + 治理侧登记能力是刻意设计，但会让新环境首次使用失败；
-   管理台在「工具」板块展示未注册能力的会话创建错误，M-A 补引导文案。
+   管理台「能力与路由」页已展示部署工具、漏登记工具与两条失败路径（创建会话 `unknown tools`、
+   执行 `CAPABILITY_NOT_REGISTERED`）的修复步骤（2026-12-27）。
 6. **图片/图表的资产来源**：v1 无附件上传，image 版式只能引用同会话已有产物；M-B 视附件能力（T9）进度决定是否开放。

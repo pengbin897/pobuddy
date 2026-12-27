@@ -929,7 +929,7 @@ async function handleApi(
   if (bypassMatch !== null && method === 'POST') {
     await service.denyBoundary(ctx, 'approvals.bypass', decodeURIComponent(bypassMatch[1] as string))
   }
-  if (method === 'GET' && subpath === '/artifacts') return json(res, 200, service.listArtifacts())
+  if (method === 'GET' && subpath === '/artifacts') return json(res, 200, await service.listArtifacts())
   if (method === 'POST' && subpath === '/artifacts') {
     const data = await body()
     return json(res, 201, await service.reportArtifact(ctx, {

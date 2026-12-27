@@ -8,7 +8,7 @@
 
 在此之上已落地**管理控制台 v1 与治理域台账**（阶段 3 主线）：RBAC、策略版本化、DLP/egress 检查、配额令牌桶、审批 fail-closed、只读投影、审计查询与 SIEM 导出，以及 14 个板块的 Web 管理台（含连接器 / MCP 与专家 / Agent）。
 端侧以 **WebUI 测试形态**同源托管在 `/app`（默认关闭；Electron 壳只提供窗口与安全基线，加载同一地址），覆盖 [`design/端侧APP详细设计.md`](design/端侧APP详细设计.md) 第 2 章会话工作台与第 7 章全局状态；设备准入、OIDC、附件与产物、本机执行端、会话内审批未启用，见 T9；端侧入口与浏览器入口未分离的暴露面问题见 T10。
-尚未落地的部分：阶段 2 执行面（容器/Managed Worker 路由调度，含技能脚本沙箱）、模型短期票据（T8 剩余项）、provider 凭证入 Vault、产物对象存储的 S3/MinIO 后端；连接器 / 专家 / 技能包已按组交付，四维配额已在网关出口强制（X2），产物旁路存储与下载链路已交付（见「产物链与 Office 文档」），残余项见 [`design/TODO-agent-capabilities.md`](design/TODO-agent-capabilities.md)。
+尚未落地的部分：阶段 2 执行面（容器/Managed Worker 路由调度，含技能脚本沙箱）、模型短期票据（T8 剩余项）、provider 凭证入 Vault、产物对象存储的 S3/MinIO 后端与 Office 预览侧车；连接器 / 专家 / 技能包已按组交付，四维配额已在网关出口强制（X2），产物旁路存储、下载链路与 PPTX/DOCX/XLSX 生成、跨轮改稿已交付（见「产物链与 Office 文档」），残余项见 [`design/TODO-agent-capabilities.md`](design/TODO-agent-capabilities.md) 与 [`design/TODO-office.md`](design/TODO-office.md)。
 
 ## 一条命令验收
 
@@ -282,42 +282,50 @@ curl -sX POST localhost:8787/app/api/experts/draft \
 - **界面**：管理台「执行面 → 专家 / Agent」支持创建/编辑/发布/下架/授权/排序/删除与版本历史；端侧「专家」页支持广场/我的、领域筛选与分页、详情、使用专家创建会话、描述生成草稿。
 - **验收**：`tests/e2e/experts.test.ts`（4）、`packages/governance/src/service.test.ts` 专家段（6），纳入 `pnpm verify:m1` 的 `E1–E8` 行。
 
-## 产物链与 Office 文档（O1 已交付 / O2–O4 规划）
+## 产物链与 Office 文档（O1–O3 已交付 / O4 部分）
 
 工具生成的文件不再塞进 `tool.result` 摘要，而是写入 **Artifact Store**（内容寻址），
 结果里只留引用 `artifactRefs`；端侧渲染产物卡，点「下载」先换短期票据再取字节。
 完整契约（Spec v1、编译器、lint、限额、安全清单）见 [`design/office-suite.md`](design/office-suite.md)。
 
 ```bash
-# 打开产物链自检工具（写一个 txt 产物，不开 Office 编译器）
-POBUDDY_TOOLS=artifact-demo POBUDDY_APP_UI_ENABLED=1 \
+# 打开 Office 套件（PPTX/DOCX/XLSX 生成 + 跨轮改稿）
+POBUDDY_TOOLS=office POBUDDY_APP_UI_ENABLED=1 \
 POBUDDY_DATA_DIR=./.data POBUDDY_SECRET_KEY=$(openssl rand -hex 24) pnpm dev
 
-# 登记能力（默认种子已含 platform.artifact.demo；旧台账需手动登记）
-curl -sX POST localhost:8787/admin/api/capabilities \
-  -H "authorization: Bearer $POBUDDY_ADMIN_TOKEN" -H 'content-type: application/json' \
-  -d '{"name":"platform.artifact.demo","trustLevel":"trusted"}'
+# 登记能力（默认种子已含 7 个 office.*；旧台账需手动登记）
+for tool in office.begin office.write office.validate office.render office.inspect office.list office.revise; do
+  curl -sX POST localhost:8787/admin/api/capabilities \
+    -H "authorization: Bearer $POBUDDY_ADMIN_TOKEN" -H 'content-type: application/json' \
+    -d "{\"name\":\"$tool\",\"trustLevel\":\"trusted\"}"
+done
 
 # 建会话并声明工具
 curl -sX POST localhost:8787/sessions -H 'content-type: application/json' \
-  -d '{"owner":"u-chen","model":"prov-deepseek/deepseek-flash","cwd":"/tmp","tools":["platform.artifact.demo"]}'
-
-# 产物卡背后的三条接口（端侧身份 = 会话 owner）
-curl -s localhost:8787/app/api/artifacts/<artifactId> -H 'x-pobuddy-user: u-chen'
-curl -sX POST localhost:8787/app/api/artifacts/<artifactId>/ticket -H 'x-pobuddy-user: u-chen'
-curl -sJ -o out.txt "localhost:8787/app/api/artifacts/<artifactId>/content?ticket=<token>"
+  -d '{"owner":"u-chen","model":"prov-deepseek/deepseek-flash","cwd":"/tmp","tools":["office.begin","office.write","office.validate","office.render","office.inspect","office.list","office.revise"]}'
 ```
 
-- **存储**：`<POBUDDY_DATA_DIR>/artifacts/objects/<sha256>` + append-only `index.ndjson`；写入走
-  「临时文件 → rename → 索引 fsync」，回放丢弃尾部半行，重启不丢、不重。无 dataDir 时退化为内存。
-- **权限**：产物只带 `sessionId`，每次访问读会话 Document 判 owner；非 owner 一律 404。没有独立 ACL，
-  所以 fork/权限变更不会留下旁路。
-- **下载**：票据 HMAC 绑定 `artifactId + memberId + 过期时间`（TTL 取治理 `artifactPolicy.presignedTtlSeconds`，
-  默认 300s），`<a download>` 无需请求头；响应 `no-store` + `nosniff` + `Content-Disposition: attachment`。
-  也支持带 `x-pobuddy-user` 的会话身份直连（脚本场景）。
-- **审计**：`artifact.download`（含字节数与 `via=ticket|session`）；工具授权与结果仍走 `tool.authorize` / `tool.result`。
-- **事件投影**：`tool.result.artifactRefs` 由内核从工具结果写入记录并投影到端侧，二进制不进会话日志与治理台账。
-- **验收**：`tests/e2e/artifacts.test.ts`（2），纳入 `pnpm verify:m1` 的 `O1` 行。
+- **模型只写 Spec**：`office.begin` 建草稿 → `office.write` 用 JSON Pointer 补丁填 `slides` / `blocks` /
+  `sheets` → `office.validate` 自检 → `office.render` 编译成 OOXML 并落产物卡。模型不接触 XML、坐标与文件名。
+- **确定性**：固定 zip 条目顺序、固定 `mtime`、不写时间戳；同一 Spec + 同一编译器版本 → 同一 `sha256`。
+  重复 `render` 在同一去重键下直接返回首次产物。
+- **改稿链**：`office.inspect` 读大纲、`office.list` 找回最近产物、`office.revise` 按补丁重编译；
+  新产物 `parentId` 指向旧产物，端侧显示 `v2` 徽标与「本地修改不包含在内」。Spec 存
+  `<POBUDDY_DATA_DIR>/office/specs/<sha256>.json`，保留期随产物。
+- **格式**：PPTX 8 版式（含 chart/image）、DOCX 6 块、XLSX 多表/冻结表头；xlsx 公式（`=` 开头）直接拒绝，
+  image 只接受同会话 `image/png|jpeg|webp` 产物，不解析远程 URL。
+- **安全**：能力/工具/审批/审计四道闸门同样生效；高合规会话随 `toolRoute` 拒绝；生成前跑 DLP 预检，
+  审计只记元数据（`artifact.create` / `office.render.failed` / `office.revise`），不记正文。
+- **O4 现状**：主题白名单、编译并发池（`OFFICE_BUSY` 结构化背压，HTTP 429 + `retry-after`）、治理保留期下发、
+  管理台产物页（`/admin/api/artifacts` 展示 Store 实况与最近产物，执行清理同步 `purgeExpired()`）与未注册能力引导已落地；
+  LibreOffice 预览、S3/MinIO 后端与 VLM 视觉反馈仍待外部依赖，见
+  [`design/TODO-office.md`](design/TODO-office.md) §8。
+- **验收**：`tests/e2e/office-pptx.test.ts`（3）、`tests/e2e/office-revise.test.ts`（2）、
+  `tests/e2e/office-docs.test.ts`（4）、`packages/office-compiler/src/office.test.ts`（8），
+  纳入 `pnpm verify:m1` 的 `O2` / `O2a` / `O3a` / `O3b` / `O4` / `O4a` 行。
+- **产物下载**：`GET /app/api/artifacts/:id` 元数据、`POST /ticket` 换短期票据、`GET /content?ticket=` 下载；
+  权限只随会话 owner，非 owner 一律 404。`tests/e2e/artifacts.test.ts`（2）对应 `O1` 行。
+
 
 ## 端侧形态（WebUI 测试形态 + Electron 壳）
 
@@ -335,7 +343,7 @@ POBUDDY_APP_UI_ENABLED=1 pnpm dev
 控制面默认监听 `0.0.0.0`（`pnpm dev*` 与 Compose 都是），Compose 又把 `8787` 发布到宿主机全部网卡，所以开启 `/app` 后同一局域网即可打开 `http://<本机IP>:8787/app`。不需要外部访问时用 `POBUDDY_HOST=127.0.0.1` 收回回环，或把 Compose 端口映射改成 `127.0.0.1:8787:8787`；`/app` 不构成认证，不要暴露到公网。
 
 - **已覆盖**：会话列表（我的/归档、状态筛选、游标分页）、新建会话（按 Provider 分组，只展示已授权且就绪的模型）、会话详情（attach 续传与断线重连、提交/取消、归档/恢复、运行状态与用量徽标、已挂载资源侧栏、turn 失败以 `system.notice` 呈现）、技能页（全部/已挂载筛选、详情、挂载到已有/新会话、卸载、升级提示）、连接器页（全部/已连接筛选、工具清单与本人断开）、只读降级与全局只读横幅、设置页。
-- **未启用**：设备准入与证书、OIDC、附件与产物、本机执行端、会话内审批、多人协作。界面与设置页显式标注「未启用」，欠账见 [`design/TODO.md`](design/TODO.md) T9。
+- **未启用**：设备准入与证书、OIDC、附件上传、本机执行端、会话内审批、多人协作。界面与设置页显式标注「未启用」，欠账见 [`design/TODO.md`](design/TODO.md) T9。
 - **Electron 壳**（窗口基线、单实例、同源导航与外链拦截、渲染进程隔离；加载服务端 `/app`，不内置本地页面，**需服务端同时开启 `POBUDDY_APP_UI_ENABLED`**）：
 
 ```bash
@@ -377,7 +385,7 @@ POBUDDY_APP_URL=http://<控制面地址>:8787/app pnpm desktop:dev # 远程控�
 | `POBUDDY_APP_WORKSPACE` | 端侧新建会话的测试工作区（作为会话 cwd，投影时脱敏为 `<workspace>`） | `<系统临时目录>/pobuddy-client` |
 | `POBUDDY_APP_VERSION` | 端侧界面展示的版本号 | 控制面版本 |
 | `POBUDDY_APP_URL` | Electron 壳加载的入口地址（仅 http/https） | `http://127.0.0.1:8787/app` |
-| `POBUDDY_TOOLS` | 启用的内置工具（逗号分隔：`echo` / `artifact-demo`；仍需在能力注册表登记为 trusted） | 无 |
+| `POBUDDY_TOOLS` | 启用的内置工具（逗号分隔：`echo` / `artifact-demo` / `office` 或 `office.begin` 等；仍需在能力注册表登记为 trusted） | 无 |
 | `POBUDDY_MCP_ALLOWED_COMMANDS` | 连接器 stdio 启动命令白名单（逗号分隔，按 basename 匹配；空值等同不允许） | `node` |
 | `POBUDDY_SKILL_ALLOW_SCRIPTS` | 允许登记含脚本扩展名的技能包（无容器沙箱，默认拒绝；技能脚本永不执行） | 关闭 |
 
@@ -398,6 +406,7 @@ POBUDDY_APP_URL=http://<控制面地址>:8787/app pnpm desktop:dev # 远程控�
 | `packages/durable-task` | 任务状态机、检查点、启动扫描续跑、重试策略 | §3.1 第 4 条、§3.5 |
 | `packages/exec-host` | ExecHost 抽象 + 进程内实现 + WS 远程实现 + Worker 帧协议 | §3.3、§3.4 |
 | `packages/artifact-store` | 产物旁路存储：内容寻址、append-only 索引、保留期/配额/清理；内存与文件后端 | §3.6、[`office-suite.md`](design/office-suite.md) §9 |
+| `packages/office-compiler` | 纯 TS OOXML 编译器：确定性 zip、Spec 校验/lint、PPTX 8 版式、DOCX 6 块、XLSX 多表；无第三方运行时 | [`office-suite.md`](design/office-suite.md) §6 |
 | `packages/dsh-kernel` | **唯一** import `@deepseek-ai/dsh-*` 之处：内核组合、网关适配器、agent 作用域、LRU 逐出 | §3.2、§6 |
 | `apps/model-gateway` | 唯一出模型口：凭证存储、NDJSON 流、限流、取消传播 | §3.2、§3.4 |
 | `apps/control-plane` | HTTP API、Attach WS（续传/只读/inbox）、运行时装配、冷启动恢复 | §3.7、§4 |

@@ -900,6 +900,8 @@
     var capabilities = d.capabilities || []
     var members = d.members || []
     var pools = d.pools || []
+    var tools = d.tools || []
+    var unregisteredTools = d.unregisteredTools || []
     var counts = { trusted: 0, code: 0, device: 0 }
     capabilities.forEach(function (cap) {
       counts[cap.trustLevel] = (counts[cap.trustLevel] || 0) + 1
@@ -927,14 +929,22 @@
         '<div class="small muted">' + sim.result.decisions.map(function (check) { return esc(check.check + ': ' + check.detail) }).join('<br/>') + '</div></div>'
       : '<div class="muted small">输入能力与会话上下文，预览路由结果与拒绝原因。模拟不改变任何会话状态，但会写入审计。</div>'
 
+    var alignment = tools.length === 0
+      ? '<div class="banner weak"><span>当前部署未登记任何工具（<span class="mono">POBUDDY_TOOLS</span> 为空）：会话无法声明工具。先部署侧登记（<span class="mono">POBUDDY_TOOLS</span> 或连接器），再回到本页登记能力。</span></div>'
+      : unregisteredTools.length === 0
+        ? '<div class="banner strong"><span>部署工具 ' + n(tools.length) + ' 个，均已在治理侧登记能力。</span></div>'
+        : '<div class="banner danger"><span>部署侧已登记但治理侧缺能力：' + unregisteredTools.map(function (tool) { return '<span class="mono">' + esc(tool) + '</span>' }).join('、') +
+          '。会话声明这些工具后，执行会按 <span class="mono">CAPABILITY_NOT_REGISTERED</span> fail-closed 拒绝；部署目录里没有的工具则更早一步，创建会话就报 <span class="mono">unknown tools</span>。修复：在「登记能力」为每个工具补一条 <span class="mono">trusted</span> 记录，或从部署侧移除该工具。</span></div>'
+
     return (
       pageHead('能力注册表与路由', '路由 = 能力信任级别 × 放置标签，均为服务端策略，永远不是模型参数。', '<button class="btn primary" data-action="add-capability">登记能力</button>') +
       '<div class="grid grid-4" style="margin-bottom:14px">' +
-      stat('能力总数', n(capabilities.length), '未注册能力 fail-closed') +
+      stat('能力总数', n(capabilities.length), '部署工具 ' + n(tools.length) + ' · 未登记能力 ' + n(unregisteredTools.length)) +
       stat('trusted', n(counts.trusted), '进程内强审计') +
       stat('code', n(counts.code), '沙箱容器') +
       stat('device', n(counts.device), '桌面 / 无头 / SSH') +
       '</div>' +
+      '<div style="margin-bottom:14px">' + alignment + '</div>' +
       cardPlain('能力清单', '版本、信任级别、放置标签与拒绝原因', table(['能力', '信任级别', '状态', '允许放置', '桌面', 'SSH', '拒绝原因', ''], rows, {
         emptyTitle: '暂无能力',
         emptyText: '未登记的能力一律拒绝，不会隐式回退到任意执行端。'
@@ -1794,6 +1804,9 @@
     var artifactCounts = (d.artifacts && d.artifacts.counts) || {}
     var artifactPolicy = (d.artifacts && d.artifacts.policy) || {}
     var cleanupTasks = (d.artifacts && d.artifacts.cleanupTasks) || []
+    var artifactStore = (d.artifacts && d.artifacts.store) || null
+    var artifactStoreError = (d.artifacts && d.artifacts.storeError) || null
+    var storeArtifacts = (d.artifacts && d.artifacts.storeArtifacts) || null
     var pending = approvals.filter(function (a) { return a.status === 'pending' })
     var rows = approvals.map(function (approval) {
       return {
@@ -1828,12 +1841,33 @@
           esc(fmt(task.createdAt)),
           esc(task.kind),
           task.dryRun ? badge('演练', 'warn') : badge('执行', 'ok'),
-          n(task.removed),
-          bytes(task.freedBytes),
+          n(task.removed) + (task.storeRemoved === undefined ? '' : '<div class="cell-sub">store ' + n(task.storeRemoved) + '</div>'),
+          bytes(task.freedBytes) + (task.storeFreedBytes === undefined ? '' : '<div class="cell-sub">store ' + bytes(task.storeFreedBytes) + '</div>'),
           esc(task.actor)
         ]
       }
     })
+    var storeHtml = artifactStore === null
+      ? '<div class="muted small">' + (artifactStoreError === null
+        ? '未接线 Artifact Store：只展示治理台账，清理不回收到对象存储。'
+        : 'Store 读取失败：' + esc(artifactStoreError) + '。台账仍可查看，清理会记录失败原因。') + '</div>'
+      : kv([
+        ['记录总数', n(artifactStore.count)],
+        ['可用 / 过期 / 删除', n(artifactStore.available) + ' / ' + n(artifactStore.expired) + ' / ' + n(artifactStore.deleted)],
+        ['可用字节', bytes(artifactStore.bytes)],
+        ['台账可用', n(artifactCounts.available) + ' 个 · ' + bytes(artifactCounts.bytes)]
+      ]) + (artifactStoreError === null ? '' : '<div class="small muted" style="margin-top:8px">读取告警：' + esc(artifactStoreError) + '</div>') +
+        (storeArtifacts === null
+          ? ''
+          : storeArtifacts.length === 0
+            ? '<div class="small muted" style="margin-top:10px">Store 内暂无产物。</div>'
+            : '<div class="small muted" style="margin-top:10px">最近产物（最多 20 条，只读元数据）</div>' +
+              storeArtifacts.map(function (item) {
+                var status = item.status === 'available' ? badge('可用', 'ok') : item.status === 'expired' ? badge('过期', 'warn') : badge('已删除', 'neutral')
+                return '<div class="split between" style="padding:6px 0;border-top:1px solid var(--border)">' +
+                  '<span class="small">' + esc(item.name) + '<div class="cell-sub mono">' + esc(item.id) + '</div></span>' +
+                  '<span class="small muted">' + bytes(item.size) + ' · ' + status + '</span></div>'
+              }).join(''))
 
     return (
       pageHead('审批与产物治理', '未审批调用不执行；审批超时 fail-closed，产物走旁路存储。', '<button class="btn" data-action="sweep-approvals">扫描超时</button><button class="btn primary" data-action="report-approval">登记审批请求</button>') +
@@ -1841,7 +1875,7 @@
       stat('待审批', n(counts.pending), '超时自动拒绝') +
       stat('已通过', n(counts.approved), '决策全部审计') +
       stat('已拒绝', n(counts.denied), '含超时') +
-      stat('产物占用', bytes(artifactCounts.bytes), '可用 ' + n(artifactCounts.available) + ' 个') +
+      stat('产物占用', bytes(artifactStore === null ? artifactCounts.bytes : artifactStore.bytes), artifactStore === null ? '台账可用 ' + n(artifactCounts.available) + ' 个' : 'Store 可用 ' + n(artifactStore.available) + ' 个') +
       '</div>' +
       cardPlain('审批队列', '谁、何时、参数摘要、结果摘要与审批链', table(['工具 / callId', '会话 / 发起人', '信任级别', '参数摘要', '状态', '时长 / 超时', ''], rows, {
         emptyTitle: '审批队列为空',
@@ -1850,19 +1884,20 @@
       }), '<a class="btn sm" href="#/policies">审批策略</a>') +
       '<div style="height:14px"></div>' +
       '<div class="grid grid-main">' +
-      cardPlain('Artifact Store', '大产物旁路 invoke 通道；预签名令牌短 TTL', table(['产物', '会话', 'MIME', '大小', '状态', '过期'], artifactRows, {
-        emptyTitle: '暂无产物',
-        emptyText: '产物元数据由 Artifact Store 上报，管理台不读取内容。'
+      cardPlain('Artifact Store 台账', '治理域登记的产物元数据；内容不进台账', table(['产物', '会话', 'MIME', '大小', '状态', '过期'], artifactRows, {
+        emptyTitle: '暂无台账记录',
+        emptyText: 'Office/tool 产物在 Store 内直接落库；本表只含显式登记项，实况看右侧 Store。'
       }), '<button class="btn sm" data-action="report-artifact">登记产物</button>') +
       '<div class="stack">' +
+      card('Artifact Store 实况', 'Store stats()：记录、可用占用与过期回收对账', storeHtml) +
       card('保留与令牌策略', '保留期、配额、预签名 TTL、鉴权代理', kv([
         ['保留期', n(artifactPolicy.retentionDays) + ' 天'],
         ['存储配额', n(artifactPolicy.quotaGiB) + ' GiB'],
         ['预签名 TTL', duration(artifactPolicy.presignedTtlSeconds)],
         ['鉴权代理', artifactPolicy.authProxy ? badge('开启', 'ok') : badge('关闭', 'danger')]
       ]), '<button class="btn sm" data-action="edit-artifact-policy">编辑</button>') +
-      card('清理任务', '过期产物与归档会话', '<div class="btn-group" style="margin-bottom:10px"><button class="btn sm" data-action="cleanup-artifacts">演练过期产物</button><button class="btn sm danger" data-action="cleanup-artifacts-apply">执行清理</button><button class="btn sm ghost" data-action="cleanup-sessions">统计归档会话</button></div>' +
-        table(['时间', '类型', '模式', '数量', '释放', '操作人'], cleanupRows, { emptyTitle: '暂无清理记录' })) +
+      card('清理任务', '过期产物与归档会话；执行清理同时回收 Store 对象', '<div class="btn-group" style="margin-bottom:10px"><button class="btn sm" data-action="cleanup-artifacts">演练过期产物</button><button class="btn sm danger" data-action="cleanup-artifacts-apply">执行清理</button><button class="btn sm ghost" data-action="cleanup-sessions">统计归档会话</button></div>' +
+        table(['时间', '类型', '模式', '台账', '台账释放', '操作人'], cleanupRows, { emptyTitle: '暂无清理记录' })) +
       '</div></div>'
     )
   }

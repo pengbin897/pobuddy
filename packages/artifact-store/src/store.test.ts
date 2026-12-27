@@ -52,6 +52,31 @@ describe('ArtifactStore 契约', () => {
     expect((await store.stats()).deleted).toBe(1)
   })
 
+  it('全局清单：最新在前、limit 截断、状态按当前时间计算', async () => {
+    let clock = 1_000
+    const store = new MemoryArtifactStore({ now: () => clock })
+    const first = await store.put({
+      sessionId: 'sess-a',
+      name: 'first.txt',
+      mime: 'text/plain',
+      bytes: text('first'),
+      ttlMs: 10,
+    })
+    clock = 1_005
+    const second = await store.put({
+      sessionId: 'sess-b',
+      name: 'second.txt',
+      mime: 'text/plain',
+      bytes: text('second'),
+    })
+    clock = 2_000
+    expect((await store.list(1)).map((item) => item.id)).toEqual([second.id])
+    const all = await store.list()
+    expect(all.map((item) => item.id)).toEqual([second.id, first.id])
+    expect(all.find((item) => item.id === first.id)?.status).toBe('expired')
+    expect(all.find((item) => item.id === second.id)?.status).toBe('available')
+  })
+
   it('callId 幂等：重试同一调用返回首次产物', async () => {
     const store = new MemoryArtifactStore()
     const first = await store.put({
@@ -123,6 +148,8 @@ describe('ArtifactStore 契约', () => {
         'available',
         'deleted',
       ])
+      // 全局清单同样按写入顺序倒排，删除状态保留。
+      expect((await reopened.list()).map((item) => item.id)).toEqual([removed.id, kept.id])
     } finally {
       await reopened.close()
     }

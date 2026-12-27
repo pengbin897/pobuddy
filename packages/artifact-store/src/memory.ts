@@ -25,7 +25,7 @@ export class MemoryArtifactStore implements ArtifactStore {
   readonly kind = 'memory' as const
   private readonly records = new Map<string, ArtifactRecord>()
   private readonly blobs = new Map<string, Uint8Array>()
-  private readonly retentionMs: number
+  private retentionMs: number
   private readonly maxBytes: number
   private readonly now: () => number
   private readonly log: (line: string) => void
@@ -118,6 +118,15 @@ export class MemoryArtifactStore implements ArtifactStore {
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
   }
 
+  async list(limit = 50): Promise<readonly ArtifactRecord[]> {
+    const now = this.now()
+    const bounded = Math.min(Math.max(Math.floor(limit), 1), 500)
+    return [...this.records.values()]
+      .reverse()
+      .slice(0, bounded)
+      .map((record) => withEffectiveStatus(record, now))
+  }
+
   async remove(id: string): Promise<boolean> {
     const record = this.records.get(id)
     if (record === undefined || record.status === 'deleted') return false
@@ -140,6 +149,13 @@ export class MemoryArtifactStore implements ArtifactStore {
     }
     for (const digest of digests) this.collectGarbage(digest)
     return { removed, bytes }
+  }
+
+  setDefaultRetention(retentionMs: number): void {
+    if (!Number.isFinite(retentionMs) || retentionMs <= 0) {
+      throw new ArtifactStoreError('ARTIFACT_BAD_REQUEST', `invalid retention ${retentionMs}`)
+    }
+    this.retentionMs = Math.floor(retentionMs)
   }
 
   async stats(): Promise<ArtifactStats> {

@@ -77,11 +77,21 @@ export class InProcessExecHost implements ExecHost {
       }
     } catch (error) {
       const aborted = controller.signal.aborted
+      // 工具主动抛出的 PobuddyError 保留结构化错误码（如 OFFICE_SPEC_INVALID），
+      // 不再压成 EXEC_REMOTE_ERROR；内部异常仍按执行端失败处理。
+      const code =
+        timedOut
+          ? 'EXEC_TIMEOUT'
+          : aborted
+            ? 'EXEC_CANCELLED'
+            : error instanceof PobuddyError
+              ? error.code
+              : 'EXEC_REMOTE_ERROR'
       return {
         callId: request.callId,
         ok: false,
         error: {
-          code: timedOut ? 'EXEC_TIMEOUT' : aborted ? 'EXEC_CANCELLED' : 'EXEC_REMOTE_ERROR',
+          code,
           message: error instanceof Error ? error.message : String(error),
         },
       }

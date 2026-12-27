@@ -175,6 +175,39 @@ export interface GovernanceServiceOptions {
     readonly has: (name: string) => boolean
     readonly names?: () => readonly string[]
   }
+  /**
+   * Artifact Store 端口（O4）：管理台产物页读取真实占用，清理动作同步回收对象。
+   * 省略时管理台只展示治理台账（嵌入方未接产物库）。
+   */
+  readonly artifactStore?: ArtifactStorePort
+}
+
+/** Artifact Store 的结构化端口；与 `@pobuddy/artifact-store` 同形，避免治理包反向依赖。 */
+export interface ArtifactStorePort {
+  readonly stats: () => Promise<{
+    readonly count: number
+    readonly available: number
+    readonly expired: number
+    readonly deleted: number
+    readonly bytes: number
+  }>
+  readonly purgeExpired: () => Promise<{ readonly removed: number; readonly bytes: number }>
+  /** 最近产物元数据（不含内容）；省略时管理台只展示统计。 */
+  readonly list?: (limit: number) => Promise<readonly ArtifactStoreRow[]>
+}
+
+/** 管理台产物总览行：只读元数据，不带存储路径与内容。 */
+export interface ArtifactStoreRow {
+  readonly id: string
+  readonly sessionId: string
+  readonly name: string
+  readonly mime: string
+  readonly size: number
+  readonly status: string
+  readonly createdAt: string
+  readonly expiresAt: string
+  readonly tool?: string
+  readonly parentId?: string
 }
 
 export interface LoginResult {
@@ -1287,8 +1320,14 @@ export class GovernanceService {
 
   listCapabilities(): Record<string, unknown> {
     const state = this.store.state
+    const tools = this.options.toolCatalog?.names?.() ?? []
+    const registered = new Set(state.capabilities.map((capability) => capability.name))
     return {
       capabilities: state.capabilities,
+      /** 部署侧登记的工具目录（POBUDDY_TOOLS / 连接器）；缺目录时为空。 */
+      tools,
+      /** 部署侧已登记、治理侧未登记能力的工具：写进会话就会 fail-closed。 */
+      unregisteredTools: tools.filter((tool) => !registered.has(tool)),
       pools: state.pools.map((pool) => ({ id: pool.id, name: pool.name, kind: pool.kind, draining: pool.draining })),
       members: state.members
         .filter((member) => member.status === 'active')
@@ -6889,8 +6928,9 @@ export class GovernanceService {
     return { expired: expired.length, approvals: expired }
   }
 
-  listArtifacts(): Record<string, unknown> {
+  async listArtifacts(): Promise<Record<string, unknown>> {
     const state = this.store.state
+    const store = await this.artifactStoreView()
     return {
       artifacts: state.artifacts,
       policy: state.artifactPolicy,
@@ -6901,7 +6941,31 @@ export class GovernanceService {
         deleted: state.artifacts.filter((artifact) => artifact.status === 'deleted').length,
         bytes: state.artifacts.filter((artifact) => artifact.status === 'available').reduce((sum, artifact) => sum + artifact.size, 0),
       },
+      /** Artifact Store 实际占用（含未被台账登记的产物）；未接线时为 null。 */
+      store: store.stats,
+      /** Store 内最近产物元数据（最新在前）；未接线或端口未提供 list 时为 null。 */
+      storeArtifacts: store.artifacts,
+      storeError: store.error,
       note: '大产物旁路 Artifact Store，不进 invoke 通道；下载经控制面鉴权代理。',
+    }
+  }
+
+  /** 读取 Store 实况；未接线或读取失败都不阻断管理台（台账仍可看）。 */
+  private async artifactStoreView(): Promise<{
+    stats: { count: number; available: number; expired: number; deleted: number; bytes: number } | null
+    artifacts: readonly ArtifactStoreRow[] | null
+    error: string | null
+  }> {
+    const port = this.options.artifactStore
+    if (port === undefined) return { stats: null, artifacts: null, error: null }
+    try {
+      const [stats, artifacts] = await Promise.all([
+        port.stats(),
+        port.list === undefined ? Promise.resolve(null) : port.list(20),
+      ])
+      return { stats, artifacts, error: null }
+    } catch (error) {
+      return { stats: null, artifacts: null, error: error instanceof Error ? error.message : String(error) }
     }
   }
 
@@ -6941,8 +7005,103 @@ export class GovernanceService {
     })
   }
 
-  async reportArtifact(
-    ctx: RequestContext,
+  /** 产物保留期唯一事实来源：治理策略（天）→ 毫秒；控制面在启动与生成时下发。 */
+  artifactRetentionMs(): number {
+    return Math.max(1, this.store.state.artifactPolicy.retentionDays) * 86_400_000
+  }
+
+  /** O2：Office 产物生成审计；只记元数据，不记文档正文。 */
+  async recordArtifactCreate(input: {
+    readonly sessionId: string
+    readonly artifactId: string
+    readonly kind: string
+    readonly pages: number
+    readonly bytes: number
+    readonly digest: string
+    readonly compilerVersion: string
+    readonly ms: number
+  }): Promise<void> {
+    await this.auditEvent({
+      actor: systemActor(),
+      source: 'control-plane',
+      action: 'artifact.create',
+      targetType: 'artifact',
+      targetId: input.artifactId,
+      sessionId: input.sessionId,
+      result: 'success',
+      evidence: 'strong',
+      summary: `生成 ${input.kind} 产物 ${input.artifactId}（${input.pages} 页 / ${input.bytes} bytes）`,
+      detail: {
+        artifactId: input.artifactId,
+        kind: input.kind,
+        pages: input.pages,
+        bytes: input.bytes,
+        digest: input.digest,
+        compilerVersion: input.compilerVersion,
+        ms: input.ms,
+      },
+    })
+  }
+
+  /** O2：编译/校验失败审计；issueCodes 只放错误码，不放 Spec 正文。 */
+  async recordOfficeRenderFailed(input: {
+    readonly sessionId: string
+    readonly kind: string
+    readonly code: string
+    readonly issueCodes: readonly string[]
+    readonly specDigest: string
+    readonly ms: number
+  }): Promise<void> {
+    await this.auditEvent({
+      actor: systemActor(),
+      source: 'control-plane',
+      action: 'office.render.failed',
+      targetType: 'office',
+      targetId: input.specDigest,
+      sessionId: input.sessionId,
+      result: 'failure',
+      evidence: 'strong',
+      summary: `Office 生成失败（${input.kind} / ${input.code}）`,
+      detail: {
+        kind: input.kind,
+        code: input.code,
+        issueCodes: [...input.issueCodes],
+        specDigest: input.specDigest,
+        ms: input.ms,
+      },
+    })
+  }
+
+  /** O3a：改稿成功审计；ops 只记数量，不记补丁内容。 */
+  async recordOfficeRevise(input: {
+    readonly sessionId: string
+    readonly artifactId: string
+    readonly parentId: string | null
+    readonly ops: number
+    readonly specDigest: string
+    readonly ms: number
+  }): Promise<void> {
+    await this.auditEvent({
+      actor: systemActor(),
+      source: 'control-plane',
+      action: 'office.revise',
+      targetType: 'artifact',
+      targetId: input.artifactId,
+      sessionId: input.sessionId,
+      result: 'success',
+      evidence: 'strong',
+      summary: `基于 ${input.parentId ?? 'unknown'} 改稿生成 ${input.artifactId}`,
+      detail: {
+        artifactId: input.artifactId,
+        parentId: input.parentId,
+        ops: input.ops,
+        specDigest: input.specDigest,
+        ms: input.ms,
+      },
+    })
+  }
+
+  async reportArtifact(    ctx: RequestContext,
     input: { sessionId: string; digest: string; size: number; mime: string; id?: string },
   ): Promise<ArtifactRecord> {
     assertCan(ctx.principal.role, 'artifacts:write')
@@ -7030,6 +7189,19 @@ export class GovernanceService {
       removed = archived.length
       freedBytes = 0
     }
+    // 台账标记删除后同步回收 Store 对象（O4）：演练不动 Store，失败不阻断台账清理但要留痕。
+    let storeRemoved: number | null = null
+    let storeFreedBytes: number | null = null
+    let storeError: string | null = null
+    if (kind === 'artifacts' && !dryRun && this.options.artifactStore !== undefined) {
+      try {
+        const purged = await this.options.artifactStore.purgeExpired()
+        storeRemoved = purged.removed
+        storeFreedBytes = purged.bytes
+      } catch (error) {
+        storeError = error instanceof Error ? error.message : String(error)
+      }
+    }
     const task: CleanupTask = {
       id: newId('clean'),
       kind,
@@ -7038,6 +7210,8 @@ export class GovernanceService {
       freedBytes,
       createdAt: new Date(now).toISOString(),
       actor: ctx.principal.id,
+      ...(storeRemoved === null ? {} : { storeRemoved }),
+      ...(storeFreedBytes === null ? {} : { storeFreedBytes }),
     }
     await this.store.mutate((state) => {
       state.cleanupTasks.push(task)
@@ -7056,6 +7230,8 @@ export class GovernanceService {
         kind,
         dryRun,
         freedBytes,
+        ...(storeRemoved === null ? {} : { storeRemoved, storeFreedBytes }),
+        ...(storeError === null ? {} : { storeError }),
         note: kind === 'archived-sessions' ? '归档会话只统计不删除（提交线不可变）' : null,
       },
     })

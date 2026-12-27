@@ -58,9 +58,26 @@ export function formatBytes(size) {
   return `${(value / (1024 * 1024)).toFixed(1)} MB`
 }
 
+/** 版本徽标：只有改稿产物（v2+）才显示，普通产物保持原样。 */
+export function artifactVersionLabel(meta) {
+  const version = Number(meta?.version)
+  if (!Number.isInteger(version) || version < 2) return ''
+  return `v${version}`
+}
+
+/** 改稿链说明：本地修改不会回流，避免用户误以为下载后手改会影响下一版。 */
+export function artifactLineageText(meta) {
+  if (meta?.parentId === undefined || meta?.parentId === null) return ''
+  const version = Number(meta?.version)
+  if (Number.isInteger(version) && version > 1) {
+    return `第 ${version} 版 · 基于上一版重新生成，本地修改不包含在内`
+  }
+  return '基于上一版重新生成，本地修改不包含在内'
+}
+
 /**
- * @param {{ id?: unknown, name?: unknown, mime?: unknown, size?: unknown }} ref
- * @param {{ api: { artifactTicket: (id: string) => Promise<unknown> } }} options
+ * @param {{ id?: unknown, name?: unknown, mime?: unknown, size?: unknown, version?: unknown, parentId?: unknown }} ref
+ * @param {{ api: { artifactTicket: (id: string) => Promise<unknown>, artifact?: (id: string) => Promise<unknown> } }} options
  */
 export function createArtifactCard(ref, options) {
   const artifactId = String(ref?.id ?? '')
@@ -68,7 +85,29 @@ export function createArtifactCard(ref, options) {
   const displayName = name.length > 0 ? name : `产物 ${artifactId.slice(-8)}`
   const kind = artifactKind(ref)
   const hint = el('div', { class: 'artifact-hint' })
+  const versionBadge = el('span', { class: 'artifact-version', hidden: true })
+  const lineage = el('div', { class: 'artifact-lineage', hidden: true })
   let busy = false
+
+  const applyMeta = (meta) => {
+    const label = artifactVersionLabel(meta)
+    if (label.length > 0) {
+      versionBadge.textContent = label
+      versionBadge.hidden = false
+    }
+    const text = artifactLineageText(meta)
+    if (text.length > 0) {
+      lineage.textContent = text
+      lineage.hidden = false
+    }
+  }
+  applyMeta(ref)
+  // tool.result 只带引用；版本链在产物元数据里，卡片挂载后补一次（失败不影响下载）。
+  if (artifactId.length > 0 && typeof options.api?.artifact === 'function') {
+    void Promise.resolve(options.api.artifact(artifactId))
+      .then((detail) => applyMeta(detail?.artifact))
+      .catch(() => undefined)
+  }
 
   const download = el(
     'button',
@@ -117,11 +156,15 @@ export function createArtifactCard(ref, options) {
     el('div', { class: 'artifact-card' }, [
       el('span', { class: `artifact-badge is-${kind.tone}`, attrs: { 'aria-hidden': 'true' } }, kind.badge),
       el('div', { class: 'artifact-main' }, [
-        el('div', { class: 'artifact-name', title: displayName }, displayName),
+        el('div', { class: 'artifact-name-row' }, [
+          el('div', { class: 'artifact-name', title: displayName }, displayName),
+          versionBadge,
+        ]),
         el('div', { class: 'artifact-meta' }, `${kind.label} · ${formatBytes(ref?.size)}`),
       ]),
       download,
     ]),
+    lineage,
     hint,
   ])
 }

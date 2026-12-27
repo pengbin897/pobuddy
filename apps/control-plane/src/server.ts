@@ -38,6 +38,7 @@ import { ArtifactTicketSigner } from './artifact-ticket.ts'
 import { handleClientApi, type ClientHttpOptions } from './client-http.ts'
 import { handleHttp } from './http.ts'
 import { createArtifactDemoTool, toToolDescriptor, type PlatformTool } from './platform-tools.ts'
+import { createOfficeSuite, FileSpecStore, MemorySpecStore } from './office/index.ts'
 import { ControlPlane } from './runtime.ts'
 
 export interface AdminConsoleOptions {
@@ -103,6 +104,22 @@ export interface PlatformOptions {
   }
   /** 登记产物链自检工具 `platform.artifact.demo`（POBUDDY_TOOLS=artifact-demo）。 */
   readonly artifactDemo?: boolean
+  /**
+   * Office 文档生成（O2–O4）。
+   * 工具默认信任级别 `trusted`，仍需治理域能力注册表登记；未登记时按 G2 拒绝。
+   */
+  readonly office?: {
+    readonly enabled?: boolean
+    /** 只登记列出的 office.* 工具；省略时登记全部。 */
+    readonly toolNames?: readonly string[]
+    /** 主题白名单；缺省只允许 gov-blue。 */
+    readonly themeWhitelist?: readonly string[]
+    /** Spec 旁路存储目录（内部再建 specs/）；省略时跟随 dataDir，无 dataDir 则内存。 */
+    readonly specDir?: string
+    readonly compilerVersion?: string
+    readonly concurrency?: number
+    readonly queueLimit?: number
+  }
   /**
    * MCP 连接器（M1–M5）。
    * `allowedCommands` 为 stdio 启动命令白名单；缺省读 `POBUDDY_MCP_ALLOWED_COMMANDS`，再缺省只允许 node。
@@ -179,6 +196,32 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
   const adminRef: { current: GovernanceService | null } = { current: null }
   const platformTools: PlatformTool[] = [...(options.tools ?? [])]
   if (options.artifactDemo === true) platformTools.push(createArtifactDemoTool({ store: artifactStore }))
+  if (options.office?.enabled === true) {
+    const officeSpecDir =
+      options.office.specDir ?? (options.dataDir === undefined ? undefined : join(options.dataDir, 'office'))
+    const specStore =
+      officeSpecDir === undefined ? new MemorySpecStore() : await FileSpecStore.open({ dir: officeSpecDir, logger: log })
+    const allowed = options.office.toolNames === undefined ? undefined : new Set(options.office.toolNames)
+    const suite = createOfficeSuite({
+      store: artifactStore,
+      specStore,
+      ...(options.office.compilerVersion === undefined ? {} : { compilerVersion: options.office.compilerVersion }),
+      ...(options.office.themeWhitelist === undefined ? {} : { themeWhitelist: options.office.themeWhitelist }),
+      ...(options.office.concurrency === undefined ? {} : { concurrency: options.office.concurrency }),
+      ...(options.office.queueLimit === undefined ? {} : { queueLimit: options.office.queueLimit }),
+      logger: log,
+      audit: {
+        artifactCreate: (input) => adminRef.current?.recordArtifactCreate(input),
+        renderFailed: (input) => adminRef.current?.recordOfficeRenderFailed(input),
+        revise: (input) => adminRef.current?.recordOfficeRevise(input),
+      },
+      dlp: (text) => adminRef.current?.testDlp(text, 'tool-output') ?? { blocked: false, matches: [] },
+      retentionMs: () => adminRef.current?.artifactRetentionMs(),
+    })
+    for (const tool of suite.tools) {
+      if (allowed === undefined || allowed.has(tool.name)) platformTools.push(tool)
+    }
+  }
   const execHost =
     platformTools.length === 0
       ? undefined
@@ -434,6 +477,12 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
       validateModelIds: options.admin?.validateModelIds ?? true,
       // 专家绑定校验（E7）：发布时要求绑定工具真实存在于部署目录。
       toolCatalog,
+      // 管理台产物页读取 Store 实况与最近产物，清理动作同步回收对象（O4）。
+      artifactStore: {
+        stats: () => artifactStore.stats(),
+        purgeExpired: () => artifactStore.purgeExpired(),
+        list: (limit: number) => artifactStore.list(limit),
+      },
       // MCP 端口：治理域只依赖接口，真实连接由内核连接池执行。
       mcp: {
         probe: async (spec) => (await resolveMcpRuntime()).probe(spec),
@@ -463,6 +512,8 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
       logger: log,
     })
     adminRef.current = admin
+    // 保留期只有一个事实来源：治理策略在启动时下发到 Store，之后 Office 生成时再按策略覆盖。
+    artifactStore.setDefaultRetention?.(admin.artifactRetentionMs())
     // 内置演示技能写入内容存储；失败只记录日志，不阻塞启动。
     await admin.bootstrapSkills()
   }

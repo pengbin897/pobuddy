@@ -450,6 +450,14 @@ function buildCapabilities(now: string): Capability[] {
     item('report.generate', 'trusted'),
     // O1：产物链自检工具（写 Artifact Store，不落台账）；需部署侧同时登记才可见。
     item('platform.artifact.demo', 'trusted'),
+    // O2–O3a：Office 文档生成与改稿链（进程内编译器，不执行模型文本）。
+    item('office.begin', 'trusted'),
+    item('office.write', 'trusted'),
+    item('office.validate', 'trusted'),
+    item('office.render', 'trusted'),
+    item('office.inspect', 'trusted'),
+    item('office.list', 'trusted'),
+    item('office.revise', 'trusted'),
     // S2：技能加载工具（只读正文，不执行脚本）；未挂载技能的会话看不到它。
     item('skill', 'trusted'),
     item('code.run', 'code'),

@@ -15,7 +15,7 @@ import {
   type TaskRecord,
   type WriterLease,
 } from '@pobuddy/protocol'
-import { GovernanceService } from './service.ts'
+import { GovernanceService, type ArtifactStorePort } from './service.ts'
 import { MemorySkillContentStore, type SkillContentStore } from './skill-content.ts'
 import { GovernanceStore } from './store.ts'
 import type { RequestContext } from './types.ts'
@@ -144,6 +144,7 @@ async function harness(
     skillContent?: SkillContentStore
     onSessionsInvalidated?: (sessionIds: readonly string[]) => void
     toolCatalog?: { has(name: string): boolean; names?: () => readonly string[] }
+    artifactStore?: ArtifactStorePort
   } = {},
 ): Promise<Harness> {
   const clock = { now: T0 }
@@ -174,6 +175,7 @@ async function harness(
       ? {}
       : { onSessionsInvalidated: overrides.onSessionsInvalidated }),
     ...(overrides.toolCatalog === undefined ? {} : { toolCatalog: overrides.toolCatalog }),
+    ...(overrides.artifactStore === undefined ? {} : { artifactStore: overrides.artifactStore }),
   })
   // 演示台账初始没有密钥；给种子 Provider 配上密钥，使模型进入“就绪”状态。
   const boot = await service.login('dev-owner-token')
@@ -290,6 +292,90 @@ describe('治理域：能力路由 fail-closed', () => {
     const result = await h.service.simulateRoute(owner, 'kb.search', { mode: 'local', complianceTier: 'standard' })
     expect(result.allowed).toBe(false)
     expect(result.reason).toContain('local')
+  })
+
+  it('能力页暴露部署目录与漏登记能力', async () => {
+    const h = await harness({
+      toolCatalog: {
+        has: (name) => name === 'office.render' || name === 'platform.echo',
+        names: () => ['office.render', 'platform.echo'],
+      },
+    })
+    const view = h.service.listCapabilities() as { tools: string[]; unregisteredTools: string[] }
+    expect(view.tools).toEqual(['office.render', 'platform.echo'])
+    // office.render 已在种子里登记，platform.echo 只有部署登记 → 会话能声明、执行必拒。
+    expect(view.unregisteredTools).toEqual(['platform.echo'])
+
+    const withoutCatalog = await harness()
+    const bare = withoutCatalog.service.listCapabilities() as { tools: string[]; unregisteredTools: string[] }
+    expect(bare.tools).toEqual([])
+    expect(bare.unregisteredTools).toEqual([])
+  })
+})
+
+describe('治理域：管理台产物与 Store 对账（O4）', () => {
+  it('产物页返回 Store 实况；执行清理同步回收并留痕', async () => {
+    const calls = { purge: 0 }
+    const row = {
+      id: 'art-demo',
+      sessionId: 'sess-demo',
+      name: '周报.txt',
+      mime: 'text/plain',
+      size: 2048,
+      status: 'available',
+      createdAt: new Date(T0).toISOString(),
+      expiresAt: new Date(T0 + 86_400_000).toISOString(),
+    }
+    const h = await harness({
+      artifactStore: {
+        stats: async () => ({ count: 3, available: 1, expired: 1, deleted: 1, bytes: 2048 }),
+        purgeExpired: async () => {
+          calls.purge += 1
+          return { removed: 1, bytes: 2048 }
+        },
+        list: async () => [row],
+      },
+    })
+    const owner = await h.ctx('dev-owner-token')
+    const view = await h.service.listArtifacts()
+    expect(view['store']).toMatchObject({ count: 3, available: 1, expired: 1, deleted: 1, bytes: 2048 })
+    expect(view['storeArtifacts']).toEqual([row])
+    expect(view['storeError']).toBeNull()
+
+    const dry = await h.service.cleanup(owner, 'artifacts', true)
+    expect(calls.purge).toBe(0)
+    expect(dry.storeRemoved).toBeUndefined()
+
+    const applied = await h.service.cleanup(owner, 'artifacts', false)
+    expect(calls.purge).toBe(1)
+    expect(applied).toMatchObject({ storeRemoved: 1, storeFreedBytes: 2048 })
+    const audit = h.store.listAudit({ action: 'cleanup.run' })
+    expect(audit.total).toBe(2)
+    expect(audit.events[0]?.detail).toMatchObject({ storeRemoved: 1, storeFreedBytes: 2048 })
+  })
+
+  it('Store 读取或回收失败不阻断台账，错误写进页面与审计', async () => {
+    const h = await harness({
+      artifactStore: {
+        stats: async () => {
+          throw new Error('store offline')
+        },
+        purgeExpired: async () => {
+          throw new Error('store offline')
+        },
+      },
+    })
+    const owner = await h.ctx('dev-owner-token')
+    const view = await h.service.listArtifacts()
+    expect(view['store']).toBeNull()
+    expect(view['storeArtifacts']).toBeNull()
+    expect(view['storeError']).toContain('store offline')
+
+    const task = await h.service.cleanup(owner, 'artifacts', false)
+    expect(task.storeRemoved).toBeUndefined()
+    expect(h.store.listAudit({ action: 'cleanup.run' }).events[0]?.detail).toMatchObject({
+      storeError: 'store offline',
+    })
   })
 })
 

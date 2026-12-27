@@ -171,6 +171,23 @@ describe('O1 产物链（Artifact Store + 下载票据）', () => {
       expect(downloads.length).toBeGreaterThanOrEqual(2)
       expect(downloads[0].detail).toMatchObject({ bytes: Buffer.byteLength(TEXT, 'utf8'), sessionId })
 
+      // O4：管理台产物页读取 Store stats()，而不是只看治理台账。
+      const adminArtifacts = await adminFetch(test, '/admin/api/artifacts')
+      expect(adminArtifacts.status).toBe(200)
+      expect(adminArtifacts.json.store).toMatchObject({
+        count: 1,
+        available: 1,
+        expired: 0,
+        deleted: 0,
+        bytes: Buffer.byteLength(TEXT, 'utf8'),
+      })
+      expect(adminArtifacts.json.storeArtifacts[0]).toMatchObject({
+        id: ref.id,
+        sessionId,
+        name: '周报.txt',
+        status: 'available',
+      })
+
       // 删除后票据与下载同步失效。
       await store.remove(ref.id)
       expect(
@@ -220,6 +237,22 @@ describe('O1 产物链（Artifact Store + 下载票据）', () => {
       const missing = await appFetch(test, '/app/api/artifacts/art-missing', { member: 'u-chen' })
       expect(missing.status).toBe(404)
       expect(missing.json.error.code).toBe('ARTIFACT_NOT_FOUND')
+
+      // O4：Store 实况可见，执行清理时同步回收对象（台账与 Store 同一动作）。
+      const before = await adminFetch(test, '/admin/api/artifacts')
+      expect(before.json.store).toMatchObject({ count: 1, available: 0, expired: 1, deleted: 0 })
+      expect(before.json.storeArtifacts[0]).toMatchObject({ id: expired.id, status: 'expired' })
+
+      const cleaned = await adminFetch(test, '/admin/api/artifacts/cleanup', {
+        method: 'POST',
+        body: { kind: 'artifacts', dryRun: false },
+      })
+      expect(cleaned.status).toBe(200)
+      expect(cleaned.json).toMatchObject({ storeRemoved: 1, storeFreedBytes: 3 })
+
+      const after = await adminFetch(test, '/admin/api/artifacts')
+      expect(after.json.store).toMatchObject({ count: 1, available: 0, expired: 0, deleted: 1 })
+      expect(after.json.storeArtifacts[0]).toMatchObject({ id: expired.id, status: 'deleted' })
     } finally {
       await test.close()
     }

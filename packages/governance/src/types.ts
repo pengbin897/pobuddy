@@ -440,6 +440,9 @@ export interface CleanupTask {
   readonly freedBytes: number
   readonly createdAt: string
   readonly actor: string
+  /** Store 侧实际回收数（O4）；未接线或演练时缺省。 */
+  readonly storeRemoved?: number
+  readonly storeFreedBytes?: number
 }
 
 export type ResourceKind = 'skill' | 'knowledge' | 'prompt'

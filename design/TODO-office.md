@@ -18,33 +18,37 @@
 |---|---|---|---|
 | 产物下载 | 会话内产物卡 → 换取票据 → 下载 | 交付 | Artifact Store + HMAC 票据 + 会话 owner 校验 + `artifact.download` 审计 |
 | 工具产物引用 | `tool.result.artifactRefs` | 交付 | 内核暂存 → 投影 → 端侧产物卡 |
-| Office 生成 | 无 | ≈0% | 无 `office.*` 工具，无编译器 |
-| 跨轮改稿 | 无 | ≈0% | 无 Spec 持久化，无 `office.revise` |
+| Office 生成 | `office.begin/write/validate/render` → 产物卡 | 交付 | PPTX 8 版式、DOCX 6 块、XLSX 多表；确定性 digest、lint 自修复、公式拒绝 |
+| 跨轮改稿 | `office.inspect/list` + `office.revise` → v2 徽标 | 交付 | Spec 旁路存储、`parentId`/`version` 链、旧产物保留、跨会话 404 |
 
 **已就绪、不需要重复实现：**
 
-- `packages/artifact-store`：内容寻址 `objects/<sha256>`、append-only `index.ndjson`（fsync、尾部半行丢弃）、`put` 幂等（同 `sessionId + callId` 返回首次记录）、保留期与配额、读取完整性校验；`ArtifactRecord.parentId` 字段已预留（`packages/artifact-store/src/types.ts:24`），但**当前没有任何写入方**。
+- `packages/artifact-store`：内容寻址 `objects/<sha256>`、append-only `index.ndjson`（fsync、尾部半行丢弃）、`put` 幂等（同 `sessionId + callId` 返回首次记录）、保留期与配额、读取完整性校验；`ArtifactRecord.parentId` 已由 Office 改稿链写入。
+- `packages/office-compiler`：纯 TS OOXML 编译器（无第三方运行时）；确定性 zip（固定条目顺序与 `mtime`）、Spec 校验/lint、PPTX 8 版式 + `gov-blue` 主题、DOCX 6 块、XLSX 多表/列类型/冻结表头、chart 内嵌缓存、image 同会话引用。
 - 协议：`OFFICE_SPEC_INVALID` / `OFFICE_LIMIT_EXCEEDED` / `OFFICE_UNSUPPORTED_FORMAT` / `OFFICE_BUSY` / `OFFICE_TIMEOUT` / `OFFICE_COMPILE_FAILED` / `OFFICE_DISABLED` 七个错误码已声明（`packages/protocol/src/errors.ts:80`），HTTP 映射已就绪（422 / 429 / 502 / 504 / 503，`apps/control-plane/src/http.ts:220`）。
-- 端侧产物卡：格式徽标 + 大小 + 下载按钮 + `features.artifacts` 开关（`packages/client-app/src/assets/js/ui/artifact.js`）。
-- 自检工具：`POBUDDY_TOOLS=artifact-demo` 注入 `platform.artifact.demo`，可端到端验证「工具 → 产物 → 下载」。
+- 端侧产物卡：格式徽标 + 大小 + 下载按钮 + `features.artifacts` 开关（`packages/client-app/src/assets/js/ui/artifact.js`）；改稿产物显示 `v{version}` 徽标与「本地修改不包含在内」。
+- 控制面：`apps/control-plane/src/office/` 提供 Spec 存储、草稿区、七个工具、编译并发池、DLP 预检与审计端口；`POBUDDY_TOOLS=office` 注册整套工具。
+- 管理台：能力页展示部署工具与漏登记能力（含 `unknown tools` / `CAPABILITY_NOT_REGISTERED` 修复路径）；「审批与产物」页读取 Store `stats()` 实况，执行清理同步 `purgeExpired()` 并留痕。
 
-**未就绪的确认点（基线校验）：**
+**基线校验（2026-12-27，对照代码）：**
 
-- `POBUDDY_TOOLS` 只接受 `echo` / `artifact-demo`（`apps/control-plane/src/index.ts:61`），**没有任何 `office.*` 能力注册**；
-- 仓库中**没有 `packages/office-compiler`**；
-- `office.revise` 在代码中零命中，仅存在于契约 §5 与本文。
+- `POBUDDY_TOOLS` 接受 `echo` / `artifact-demo` / `office` / `office.*`（`apps/control-plane/src/index.ts:61`）；
+- `office.begin/write/validate/render/inspect/list/revise` 已注册为 `trusted`，默认种子含 7 项能力（`packages/governance/src/seed.ts`）；
+- 验收：`tests/e2e/office-pptx.test.ts`、`office-revise.test.ts`、`office-docs.test.ts` 与 `packages/office-compiler/src/office.test.ts`。
 
 ## 2. 工作项汇总
 
 | ID | 范围 | 依赖 | 估算 | 状态 |
 |---|---|---|---|---|
 | O1 | 产物旁路存储与下载链（Artifact Store、票据、产物卡、下载审计） | G1–G4 | 1.5 pw | done |
-| O2 | PPTX 编译器（6 版式 + 主题）、lint 引擎、`office.begin/write/validate/render` | O1 | 3–4 pw | todo |
-| O3a | Spec 持久化、`office.inspect` / `office.list`、`office.revise` 改稿链、版本徽标 | O2、O5 | 2–2.5 pw | todo |
-| O3b | DOCX/XLSX、chart/image 版式、DLP 预检 | O2 | 2–2.5 pw | todo |
-| O4 | 模板/主题白名单、预览降级、视觉反馈、S3/MinIO、并发池、保留期统一 | O3a/O3b | 3–5 pw | todo |
-| O5 | 契约补章：Spec 存储、inspect/list 工具面、revise 语义、保留期口径 | — | 0.5 pw | todo |
-| **合计** | | | **12–16 pw** | **1/6 done** |
+| O2 | PPTX 编译器（8 版式 + 主题）、lint 引擎、`office.begin/write/validate/render` | O1 | 3–4 pw | done |
+| O3a | Spec 持久化、`office.inspect` / `office.list`、`office.revise` 改稿链、版本徽标 | O2、O5 | 2–2.5 pw | done |
+| O3b | DOCX/XLSX、chart/image 版式、DLP 预检 | O2 | 2–2.5 pw | done |
+| O4 | 模板/主题白名单、预览降级、视觉反馈、S3/MinIO、并发池、保留期统一、管理台产物页 | O3a/O3b | 3–5 pw | blocked（4/7 done） |
+| O5 | 契约补章：Spec 存储、inspect/list 工具面、revise 语义、保留期口径 | — | 0.5 pw | done |
+| **合计** | | | **12–16 pw** | **5/6 done，O4 blocked（4/7）** |
+
+> **O4 交付范围（2026-12-27）**：主题白名单、编译并发池（`OFFICE_BUSY` 背压）、治理保留期下发（`artifactPolicy.retentionDays` → Store 默认 + 生成时 `ttlMs`）、管理台产物页（`/admin/api/artifacts` 直读 Store `stats()`，执行清理同步 `purgeExpired()`）与未注册能力引导已落地；LibreOffice 预览、S3/MinIO 后端、`supportsVision` 视觉反馈因缺外部依赖为 blocked，见 §8。
 
 > **与原登记口径的差异**：原 O3「DOCX + XLSX + chart/image + `office.revise`」3–4 pw 拆为 O3a / O3b（共 4–5 pw），总估算上调约 1 pw。原因是改稿链不是「加一个工具」，它需要先补三件契约里没有的东西：Spec 持久化（契约只有一句「服务端保存 7 天」）、模型可用的结构摘要（否则写不出正确的 JSON Pointer）、上下文被裁剪后的产物兜底列表。
 >
@@ -72,7 +76,11 @@
 2. 保留期两处各自生效：治理 `artifactPolicy.retentionDays` 与 Store `retentionMs` 未打通（契约 §15 风险 3）→ 归 O4。
 3. 无附件上传，用户本地改过的文件无法回传 → 归 T9，影响「改稿」的产品语义（见 §9）。
 
-## 4. O5 契约补章（前置，0.5 pw）
+## 4. O5 契约补章（前置）—— done
+
+**落地结果（2026-12-27）**：`office-suite.md` §5 已新增 `office.inspect` / `office.list` 与 `office.revise` 语义，
+§9.1 已写入 Spec 旁路存储与保留期口径，§12 增加 `office.revise` 审计，§15 风险 3 归属改为 O4。
+O3a 实现与契约逐条对应，无需再改契约。
 
 **为什么必须先做**：`office-suite.md` 是冻结契约，改稿链的三个必要件在其中缺失或只有一句口头承诺。不先补章，O3a 就是「实现先于契约」，且验收矩阵无法对应。
 
@@ -88,7 +96,11 @@
 
 **判据**：契约 §5/§9/§14 与本文工作项一一对应；O3a 开工时无需再改契约。
 
-## 5. O2 PPTX 生成（3–4 pw）
+## 5. O2 PPTX 生成（3–4 pw）—— done
+
+**交付记录**：`packages/office-compiler`（确定性 zip、Spec 校验/lint、PPTX 8 版式、DOCX/XLSX）、
+`apps/control-plane/src/office/`（草稿区、七个工具、并发池、DLP/审计端口）；
+验收 `tests/e2e/office-pptx.test.ts`（3）与 `packages/office-compiler/src/office.test.ts`（8）。
 
 **用户可见功能**
 
@@ -104,7 +116,7 @@
 - `packages/office-compiler`：纯 TS、无系统依赖。zip 写入器用 `node:zlib`；条目顺序固定、`mtime` 固定 `1980-01-01T00:00:00Z`、不写 OS 属性、不写 `docProps/app.xml` 时间戳 → digest 可复现。
 - pptx 6 版式槽位表（EMU 坐标）+ CJK/Latin 字宽度量表（驱动 `TEXT_OVERFLOW`）；只写字体名，不嵌入字体。
 - lint 引擎覆盖契约 §7 全表（chart 相关除外）。
-- 四个工具 + 能力注册（`trusted`）+ 管理台工具页可见（未注册能力的会话创建错误补引导文案，契约 §15 风险 5）。
+- 四个工具 + 能力注册（`trusted`）+ 管理台工具页可见；未注册能力的引导文案已补（能力页展示部署工具、漏登记工具与修复路径，契约 §15 风险 5）。
 
 **判据**
 
@@ -112,7 +124,11 @@
 - 非法 / 超限 Spec → 结构化 `issues` 且**不产文件**，落 `office.render.failed` 审计。
 - 未声明工具、未注册能力、高合规会话 → 按 G2/G4 拒绝，不静默降级。
 
-## 6. O3a 跨轮改稿链（2–2.5 pw）
+## 6. O3a 跨轮改稿链（2–2.5 pw）—— done
+
+**交付记录**：`apps/control-plane/src/office/spec-store.ts`（`specs/<sha256>.json`）、
+`service.ts` 的 `inspect/list/revise`、产物 `meta.specRef/version/revision`、端侧 `v{version}` 徽标；
+验收 `tests/e2e/office-revise.test.ts`（2，含未修改页字节一致与跨会话 404）。
 
 **用户可见功能**
 
@@ -147,7 +163,10 @@
 - 模拟上下文裁剪（只保留最后几条消息）后，`office.list → inspect → revise` 全链路仍可完成。
 - `path` 不存在、跨 `kind` 改稿 → `OFFICE_SPEC_INVALID` 带 `path`，不产文件。
 
-## 7. O3b DOCX/XLSX 与图表（2–2.5 pw）
+## 7. O3b DOCX/XLSX 与图表（2–2.5 pw）—— done
+
+**交付记录**：DOCX 6 块/numbering/styles、XLSX 多表/列类型/冻结表头/公式拒绝、
+PPTX chart（bar/line/pie）与同会话 image、DLP 预检；验收 `tests/e2e/office-docs.test.ts`（4）。
 
 **用户可见功能**
 
@@ -160,18 +179,19 @@
 
 **判据**：docx/xlsx 均可生成并下载；xlsx 公式被拒绝且不产文件；`heading` 跳级报错；image 引用他会话产物被拒。
 
-## 8. O4 模板、预览与规模化（3–5 pw）
+## 8. O4 模板、预览与规模化（3–5 pw）—— blocked（4/7 done）
 
-| 子项 | 内容 | 判据 |
-|---|---|---|
-| 模板/主题白名单 | 来自治理策略，禁止模型自定义主题 | 未在白名单的 theme 报错 |
-| 预览降级 | LibreOffice 侧车生成缩略图，失败不影响下载 | 预览失败时产物卡仍可下载 |
-| 视觉反馈 | 需模型目录增加 `supportsVision`（当前 `ModelRecord` 无此字段），用 VLM 判断真实溢出 | 无字段时跳过，不阻塞 |
-| Artifact Store 后端 | S3/MinIO 扩展、保留策略与治理 `artifactPolicy` 打通（消费契约 §15 风险 3） | 台账显示过期后内容同步回收 |
-| 并发池 | 编译 worker 池或进程隔离，`OFFICE_BUSY` 背压 | 超限返回 429 + `retry-after` |
-| 管理台产物页 | 产物清单、存储占用、过期清理 | 与 Store `stats()` 一致 |
+| 子项 | 内容 | 判据 | 状态 |
+|---|---|---|---|
+| 模板/主题白名单 | 来自治理策略，禁止模型自定义主题 | 未在白名单的 theme 报错 | done（`themeWhitelist`，缺省仅 `gov-blue`） |
+| 并发池 | 编译 worker 池或进程隔离，`OFFICE_BUSY` 背压 | 超限返回 429 + `retry-after` | done（进程内 2 并发 / 16 排队；HTTP 429 带 `retry-after`） |
+| 保留期统一 | 治理 `artifactPolicy.retentionDays` 下发到 Store | 台账显示过期后内容同步回收 | done（启动 `setDefaultRetention` + 生成时 `ttlMs`） |
+| 预览降级 | LibreOffice 侧车生成缩略图，失败不影响下载 | 预览失败时产物卡仍可下载 | blocked（需外部侧车） |
+| 视觉反馈 | 模型目录增加 `supportsVision`（当前 `ModelRecord` 无此字段），用 VLM 判断真实溢出 | 无字段时跳过，不阻塞 | blocked（依赖预览侧车渲染出图 + 目录字段） |
+| Artifact Store 后端 | S3/MinIO 扩展 | 多实例共享与对象存储回收 | blocked（需外部依赖） |
+| 管理台产物页 | 产物清单、存储占用、过期清理 | 与 Store `stats()` 一致 | done（`/admin/api/artifacts` 返回 `store` + 最近 20 条 `storeArtifacts`；执行清理同步 `purgeExpired`，失败原因可见） |
 
-**判据**：预览失败不影响下载；`OFFICE_BUSY` 有 `retry-after`；保留期只有一个事实来源。
+**判据**：预览失败不影响下载；`OFFICE_BUSY` 有 `retry-after`；保留期只有一个事实来源；管理台产物占用与 Store `stats()` 一致，清理同时回收台账与对象。
 
 ## 9. 产品语义边界（必须写进产品说明，避免误期）
 
@@ -185,13 +205,13 @@
 
 > 若产品确实需要「用户上传改过的 docx 继续改」，路径是 T9 附件 + 一个 OOXML 读入分支，属新能力，不在本文件范围内，需另行立项。
 
-## 10. 建议实施顺序
+## 10. 建议实施顺序（2026-12-27 已执行）
 
-1. **O5**（小时级）：先把 Spec 存储与两个新工具写进契约，避免实现倒挂。
-2. **O2**：打通「Spec → 编译器 → 产物卡 → 下载」，验证确定性。
-3. **O3a**：改稿链，用户感知最强，且是「继续修改」场景的唯一实现路径。
-4. **O3b**：DOCX/XLSX 与图表，补齐公文与报表场景。
-5. **O4**：规模化、预览与保留期统一。
+1. **O5**（done）：先把 Spec 存储与两个新工具写进契约。
+2. **O2**（done）：打通「Spec → 编译器 → 产物卡 → 下载」，验证确定性。
+3. **O3a**（done）：改稿链，用户感知最强，且是「继续修改」场景的唯一实现路径。
+4. **O3b**（done）：DOCX/XLSX 与图表，补齐公文与报表场景。
+5. **O4**（blocked，4/7 done）：主题白名单、并发池、保留期与管理台产物页已收敛；预览/S3/视觉反馈待外部依赖。
 
 ## 11. 维护规则
 
@@ -201,6 +221,23 @@
 4. 完成项保留 30 天后归档到文末「已收敛」小节，不直接删除。
 
 ## 12. 变更记录
+
+### 2026-12-27 · O4 管理台产物页与未注册能力引导
+
+- 管理台产物页对齐 Store：治理服务新增 `artifactStore` 端口，`GET /admin/api/artifacts` 返回 `store` 实况（`stats()`）与 `storeArtifacts`（最近 20 条元数据；读取失败降级为 `storeError`，不阻断台账）；`POST /admin/api/artifacts/cleanup` 非演练时同步 `purgeExpired()`，`CleanupTask` 与 `cleanup.run` 审计记录 `storeRemoved` / `storeFreedBytes`。
+- 管理台 UI：「审批与产物」页新增 Store 实况卡与清理回收列，产物占用改用 Store 字节；原「Artifact Store」表改标「台账」，避免把显式登记项当成全部产物。
+- 风险 5 引导：`listCapabilities()` 返回部署工具目录与 `unregisteredTools`，能力页展示对齐横幅，区分 `unknown tools`（缺部署登记）与 `CAPABILITY_NOT_REGISTERED`（缺治理登记）并给出修复步骤。
+- 契约：`office-suite.md` §9、§12、§13 M-C、§14、§15 同步口径。
+- 验收：`packages/artifact-store/src/store.test.ts`（11，+1 全局清单）、`packages/governance/src/service.test.ts`（41，+3）、`tests/e2e/artifacts.test.ts`（2，新增 Store 实况/清理断言）；`pnpm verify:m1` 28 项全通过；全量 `pnpm test` 278 passed / 3 skipped。
+
+### 2026-12-27 · O2/O3a/O3b/O5 交付，O4 部分收敛
+
+- O5 补齐契约：`office.inspect` / `office.list`、Spec 旁路存储 §9.1、`revise` 跨会话/kind 语义、审计事件。
+- 新增 `packages/office-compiler`：确定性 zip、Spec 校验/lint、PPTX 8 版式、DOCX 6 块、XLSX 多表、chart/image。
+- 新增 `apps/control-plane/src/office/`：草稿区、Spec 存储、七个工具、编译并发池、DLP 预检、审计端口；`POBUDDY_TOOLS=office` 可启用。
+- 改稿链落地：产物 `meta.specRef/version/revision`、`parentId` 链、端侧版本徽标；未修改页字节不变。
+- O4 收敛主题白名单、并发池与保留期下发；预览/S3/视觉反馈仍待外部依赖，管理台产物页见下一条。
+- 验收：`office-pptx`（3）、`office-revise`（2）、`office-docs`（4）、编译器单测（8），全量 `pnpm test` 272 passed / 3 skipped。
 
 ### 2026-12-27 · 自 `TODO-agent-capabilities.md` 迁出并拆分
 

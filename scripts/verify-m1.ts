@@ -50,6 +50,36 @@ const ITEMS: readonly AcceptanceItem[] = [
     file: 'tests/e2e/artifacts.test.ts',
   },
   {
+    id: 'O2',
+    title: 'PPTX：6 版式、确定性 digest、lint 反馈、非法 Spec 不产文件',
+    file: 'tests/e2e/office-pptx.test.ts',
+  },
+  {
+    id: 'O2a',
+    title: 'Office 编译器：确定性 zip、XML 转义、lint 规则',
+    file: 'packages/office-compiler/src/office.test.ts',
+  },
+  {
+    id: 'O3a',
+    title: '跨轮改稿：parentId 正确、旧产物可下载、inspect/list/revise、跨会话 404',
+    file: 'tests/e2e/office-revise.test.ts',
+  },
+  {
+    id: 'O3b',
+    title: 'DOCX/XLSX、chart/image、公式拒绝与 DLP 预检',
+    file: 'tests/e2e/office-docs.test.ts',
+  },
+  {
+    id: 'O4',
+    title: '主题白名单、并发背压与保留期下发',
+    file: 'apps/control-plane/src/office/service.test.ts',
+  },
+  {
+    id: 'O4a',
+    title: '管理台产物页：Store stats() 实况、清理同步回收、漏登记能力引导',
+    file: 'packages/governance/src/service.test.ts',
+  },
+  {
     id: 'X2',
     title: '四维配额出口强制：session > member > model > org、429 + retry-after、用量结算',
     file: 'tests/e2e/quota-gateway.test.ts',

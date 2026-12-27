@@ -72,10 +72,14 @@ export interface ArtifactStore {
   /** 读取内容；不存在 / 已删除 / 已过期 / 校验失败均抛 `ArtifactStoreError`。 */
   read(id: string): Promise<{ readonly record: ArtifactRecord; readonly bytes: Uint8Array }>
   listBySession(sessionId: string): Promise<readonly ArtifactRecord[]>
+  /** 全局清单（最新在前，含过期/已删除状态）；管理台总览用，只返回元数据。`limit` 缺省 50、上限 500。 */
+  list(limit?: number): Promise<readonly ArtifactRecord[]>
   /** 软删除并尽量回收无引用内容；返回是否命中。 */
   remove(id: string): Promise<boolean>
   /** 把到期的可用记录置为 deleted 并回收内容。 */
   purgeExpired(): Promise<PurgeResult>
   stats(): Promise<ArtifactStats>
+  /** 治理策略变更后同步默认保留期（新产物生效，历史记录不改写）。 */
+  setDefaultRetention?(retentionMs: number): void
   close(): Promise<void>
 }

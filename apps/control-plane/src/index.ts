@@ -8,6 +8,7 @@ export * from './server.ts'
 
 import { mysqlConfigFromEnv, type MysqlConfigInput } from '@pobuddy/mysql'
 import { createEchoTool } from './platform-tools.ts'
+import { OFFICE_TOOL_NAMES } from './office/index.ts'
 import { startPlatform, type AdminConsoleOptions, type ClientAppConfig, type Platform } from './server.ts'
 
 export type SessionStoreMode = 'memory' | 'file' | 'mysql'
@@ -30,6 +31,8 @@ export interface ControlPlaneEnvConfig {
   readonly artifactDemo?: boolean
   /** 产物库选项；票据密钥来自 POBUDDY_SECRET_KEY。 */
   readonly artifacts?: { readonly ticketKey?: string }
+  /** Office 文档套件（POBUDDY_TOOLS=office 或 office.*）。 */
+  readonly office?: { readonly enabled: true; readonly toolNames?: readonly string[] }
   /** 启用的内置工具名（POBUDDY_TOOLS，逗号分隔）；默认空。 */
   readonly toolNames: readonly string[]
 }
@@ -58,10 +61,27 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ControlPlan
     .map((name) => name.trim())
     .filter((name) => name.length > 0)
   for (const name of toolNames) {
-    if (name !== 'echo' && name !== 'artifact-demo') {
-      throw new Error(`POBUDDY_TOOLS contains unknown tool "${name}" (supported: echo, artifact-demo)`)
+    if (
+      name !== 'echo' &&
+      name !== 'artifact-demo' &&
+      name !== 'office' &&
+      !(OFFICE_TOOL_NAMES as readonly string[]).includes(name)
+    ) {
+      throw new Error(
+        `POBUDDY_TOOLS contains unknown tool "${name}" (supported: echo, artifact-demo, office, ${OFFICE_TOOL_NAMES.join(', ')})`,
+      )
     }
   }
+  const officeNames = toolNames.filter((name) => name === 'office' || name.startsWith('office.'))
+  const office =
+    officeNames.length === 0
+      ? undefined
+      : {
+          enabled: true as const,
+          ...(officeNames.includes('office') || officeNames.length === OFFICE_TOOL_NAMES.length
+            ? {}
+            : { toolNames: officeNames }),
+        }
   return {
     port: Number(env['PORT'] ?? 8787),
     host: env['POBUDDY_HOST'] ?? '0.0.0.0',
@@ -91,6 +111,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ControlPlan
     },
     ...(allowSkillScripts === undefined ? {} : { skills: { allowScripts: allowSkillScripts } }),
     ...(toolNames.includes('artifact-demo') ? { artifactDemo: true } : {}),
+    ...(office === undefined ? {} : { office }),
     ...(env['POBUDDY_SECRET_KEY'] === undefined ? {} : { artifacts: { ticketKey: env['POBUDDY_SECRET_KEY'] } }),
     toolNames,
   }
@@ -114,6 +135,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<Platfo
     ...(tools.length === 0 ? {} : { tools }),
     ...(config.artifacts === undefined ? {} : { artifacts: config.artifacts }),
     ...(config.artifactDemo === true ? { artifactDemo: true } : {}),
+    ...(config.office === undefined ? {} : { office: config.office }),
     admin: config.admin,
     clientApp: config.app,
     ...(config.skills === undefined ? {} : { skills: config.skills }),

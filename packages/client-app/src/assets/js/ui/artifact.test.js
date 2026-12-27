@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { artifactKind, formatBytes } from './artifact.js'
+import { artifactKind, artifactLineageText, artifactVersionLabel, formatBytes } from './artifact.js'
 
 describe('产物卡格式化', () => {
   it('按扩展名与 MIME 识别产物类型', () => {
@@ -24,5 +24,14 @@ describe('产物卡格式化', () => {
     expect(formatBytes(3 * 1024 * 1024)).toBe('3.0 MB')
     expect(formatBytes(Number.NaN)).toBe('0 B')
     expect(formatBytes(-1)).toBe('0 B')
+  })
+
+  it('改稿产物才显示版本徽标与本地修改说明', () => {
+    expect(artifactVersionLabel({ version: 1 })).toBe('')
+    expect(artifactVersionLabel({ version: 2, parentId: 'art-1' })).toBe('v2')
+    expect(artifactVersionLabel({ version: 'x' })).toBe('')
+    expect(artifactLineageText({ version: 1 })).toBe('')
+    expect(artifactLineageText({ version: 3, parentId: 'art-2' })).toContain('第 3 版')
+    expect(artifactLineageText({ version: 3, parentId: 'art-2' })).toContain('本地修改不包含在内')
   })
 })

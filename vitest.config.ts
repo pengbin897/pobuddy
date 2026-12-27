@@ -12,6 +12,7 @@ export default defineConfig({
       '@pobuddy/durable-task': r('./packages/durable-task/src/index.ts'),
       '@pobuddy/exec-host': r('./packages/exec-host/src/index.ts'),
       '@pobuddy/artifact-store': r('./packages/artifact-store/src/index.ts'),
+      '@pobuddy/office-compiler': r('./packages/office-compiler/src/index.ts'),
       '@pobuddy/dsh-kernel': r('./packages/dsh-kernel/src/index.ts'),
       '@pobuddy/governance/quota': r('./packages/governance/src/quota.ts'),
       '@pobuddy/governance': r('./packages/governance/src/index.ts'),
