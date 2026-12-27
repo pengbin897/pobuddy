@@ -47,6 +47,8 @@ export interface AdminConsoleOptions {
   readonly dataDir?: string
   /** 密钥存储主密钥（`POBUDDY_SECRET_KEY`）；缺失时退化为内存存储。 */
   readonly secretKey?: string
+  /** 保存模型时用上游 GET /models 校验 modelId；默认开启。 */
+  readonly validateModelIds?: boolean
 }
 
 export interface ClientAppConfig {
@@ -392,6 +394,7 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
       ...(options.upstreamProvider === undefined ? {} : { upstreamProvider: options.upstreamProvider }),
       devTokens,
       secrets,
+      validateModelIds: options.admin?.validateModelIds ?? true,
       // 专家绑定校验（E7）：发布时要求绑定工具真实存在于部署目录。
       toolCatalog,
       // MCP 端口：治理域只依赖接口，真实连接由内核连接池执行。

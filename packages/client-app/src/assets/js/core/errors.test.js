@@ -36,6 +36,18 @@ describe('端侧错误归一化', () => {
     expect(JSON.stringify(described)).not.toContain('10.0.0.1')
   })
 
+  it('上游模型 ID 无效单独提示，不与「服务不可用」混淆，也不泄露原始 message', () => {
+    const described = describeError({
+      code: 'PROVIDER_MODEL_NOT_FOUND',
+      message: 'upstream DeepSeek responded 400: The supported API model names are deepseek-flash, sk-secret',
+    })
+    expect(described.title).toBe('上游模型 ID 配置有误')
+    expect(described.title + described.message + described.action).not.toContain('暂不可用')
+    expect(described.action).toContain('API 模型 ID')
+    expect(JSON.stringify(described)).not.toContain('sk-secret')
+    expect(isModelError('PROVIDER_MODEL_NOT_FOUND')).toBe(true)
+  })
+
   it('无权限与不存在使用统一文案', () => {
     expect(describeError({ code: 'ATTACH_FORBIDDEN' }).title).toBe('会话不存在或无权访问')
     expect(describeError({ code: 'STORE_SESSION_NOT_FOUND' }).title).toBe('会话不存在或无权访问')

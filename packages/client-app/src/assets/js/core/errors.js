@@ -54,6 +54,11 @@ const COPY = {
     message: 'Provider 暂时不可达。',
     action: '稍后重试；不会切换模型或 Provider。',
   },
+  PROVIDER_MODEL_NOT_FOUND: {
+    title: '上游模型 ID 配置有误',
+    message: 'Provider 不识别当前模型配置中的 API 模型 ID。',
+    action: '请联系管理员核对模型配置中的 API 模型 ID；不会自动切换模型。',
+  },
   GATEWAY_UPSTREAM_FAILED: {
     title: '模型服务暂不可用',
     message: '上游模型服务返回失败。',
@@ -141,7 +146,7 @@ export function describeError(input) {
 }
 
 export function isModelError(code) {
-  return code === 'MODEL_NOT_VISIBLE' || code === 'MODEL_DISABLED' || code === 'MODEL_NOT_FOUND'
+  return code === 'MODEL_NOT_VISIBLE' || code === 'MODEL_DISABLED' || code === 'MODEL_NOT_FOUND' || code === 'PROVIDER_MODEL_NOT_FOUND'
 }
 
 export function isAuthError(code) {

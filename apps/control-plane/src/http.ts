@@ -210,7 +210,7 @@ export function statusFor(code: string): number {
   if (code === 'EXPERT_GENERATE_FAILED') return 502
   if (code === 'SKILL_SCRIPTS_DISABLED' || code === 'SKILL_EXECUTION_DISABLED') return 403
   if (code === 'ADMIN_READ_ONLY' || code === 'KERNEL_UNAVAILABLE' || code === 'GATEWAY_CONFIG_STALE') return 503
-  if (code === 'MODEL_DISABLED' || code === 'PROVIDER_UNAUTHORIZED') return 409
+  if (code === 'MODEL_DISABLED' || code === 'PROVIDER_UNAUTHORIZED' || code === 'PROVIDER_MODEL_NOT_FOUND') return 409
   if (code === 'QUOTA_EXCEEDED') return 429
   if (code === 'MODEL_CONTEXT_EXCEEDED') return 422
   if (code === 'SECRET_STORE_UNAVAILABLE') return 503

@@ -410,7 +410,7 @@ async function handleApi(
   if (method === 'POST' && subpath === '/models') {
     const data = await body()
     return json(res, 201, await service.createModel(ctx, {
-      id: str(data['id']),
+      ...(typeof data['id'] === 'string' ? { id: data['id'] } : {}),
       ...(typeof data['modelId'] === 'string' ? { modelId: data['modelId'] } : {}),
       providerId: str(data['providerId']),
       displayName: str(data['displayName']),

@@ -503,6 +503,7 @@ const NOTICE_COPY: Partial<Record<PobuddyErrorShape['code'], string>> = {
   GATEWAY_CONFIG_STALE: '服务端模型配置同步中，暂不可提交',
   GATEWAY_UPSTREAM_FAILED: '模型服务暂不可用',
   PROVIDER_UNREACHABLE: '模型服务暂不可用',
+  PROVIDER_MODEL_NOT_FOUND: '上游模型 ID 配置有误，请联系管理员核对',
   ADMIN_READ_ONLY: '服务端只读维护中',
   KERNEL_AGENT_FAILED: '本轮执行失败，请重试',
 }

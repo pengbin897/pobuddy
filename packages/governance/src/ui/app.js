@@ -1340,7 +1340,9 @@
         ? badge('就绪', 'ok')
         : '<span title="' + esc(model.readyNote) + '">' + badge(model.readyNote || '未就绪', 'warn') + '</span>'
       var healthCell = provider
-        ? (provider.health === 'ok' ? badge('ok', 'ok') : provider.health === 'degraded' ? badge('异常', 'danger') : badge('未检查', 'neutral')) +
+        ? '<span title="' + esc(provider.lastError || '') + '">' +
+          (provider.health === 'ok' ? badge('ok', 'ok') : provider.health === 'degraded' ? badge('异常', 'danger') : badge('未检查', 'neutral')) +
+          '</span>' +
           '<div class="cell-sub">' + (provider.lastCheckedAt ? esc(ago(provider.lastCheckedAt)) : '—') + '</div>'
         : '<span class="muted">—</span>'
       var modelButtons =
@@ -2036,7 +2038,9 @@
       }).join('') + '</div>' + help + '</div>'
     }
     var type = field.type === 'number' ? 'number' : field.type === 'password' ? 'password' : field.type === 'email' ? 'email' : 'text'
-    return '<div class="field ' + (field.span ? 'span-2' : '') + '"' + whenAttr(field) + '>' + label + '<input id="' + id + '" name="' + esc(field.name) + '" type="' + type + '" value="' + esc(value) + '" placeholder="' + esc(field.placeholder || '') + '"' + (field.min !== undefined ? ' min="' + field.min + '"' : '') + (field.max !== undefined ? ' max="' + field.max + '"' : '') + (field.step !== undefined ? ' step="' + field.step + '"' : '') + (field.disabled ? ' disabled' : '') + ' />' + help + '</div>'
+    var computedAttr = typeof field.compute === 'function' ? ' data-compute="' + esc(field.name) + '"' : ''
+    var defaultAttr = typeof field.defaultTo === 'function' ? ' data-default-to="' + esc(field.name) + '"' : ''
+    return '<div class="field ' + (field.span ? 'span-2' : '') + '"' + whenAttr(field) + '>' + label + '<input id="' + id + '" name="' + esc(field.name) + '" type="' + type + '" value="' + esc(value) + '" placeholder="' + esc(field.placeholder || '') + '"' + (field.min !== undefined ? ' min="' + field.min + '"' : '') + (field.max !== undefined ? ' max="' + field.max + '"' : '') + (field.step !== undefined ? ' step="' + field.step + '"' : '') + (field.disabled ? ' disabled' : '') + computedAttr + defaultAttr + ' />' + help + '</div>'
   }
 
   function openForm(spec) {
@@ -2068,6 +2072,39 @@
       if (conditionalNodes.length > 0) {
         form.addEventListener('change', syncConditional)
         syncConditional()
+      }
+      var computedFields = (spec.fields || []).filter(function (field) {
+        return typeof field.compute === 'function' || typeof field.defaultTo === 'function'
+      })
+      if (computedFields.length > 0) {
+        var readFormValues = function () {
+          var values = {}
+          Array.prototype.forEach.call(form.querySelectorAll('[name]'), function (input) {
+            values[input.name] = input.type === 'checkbox' ? input.checked : input.value
+          })
+          return values
+        }
+        var dirty = {}
+        computedFields.forEach(function (field) {
+          if (typeof field.defaultTo !== 'function') return
+          var node = form.querySelector('[data-default-to="' + field.name + '"]')
+          if (node) node.addEventListener('input', function () { dirty[field.name] = true })
+        })
+        var syncComputed = function () {
+          var values = readFormValues()
+          computedFields.forEach(function (field) {
+            var selector = typeof field.compute === 'function'
+              ? '[data-compute="' + field.name + '"]'
+              : '[data-default-to="' + field.name + '"]'
+            var node = form.querySelector(selector)
+            if (!node) return
+            if (typeof field.compute === 'function') node.value = field.compute(values)
+            else if (!dirty[field.name]) node.value = field.defaultTo(values)
+          })
+        }
+        form.addEventListener('input', syncComputed)
+        form.addEventListener('change', syncComputed)
+        syncComputed()
       }
       form.addEventListener('submit', function (event) {
         event.preventDefault()
@@ -3397,6 +3434,14 @@
     return renderRoute()
   }
 
+  /** 目录 ID 由 <providerId>/<model ID> 自动拼接；新建 Provider 时先留空，创建成功后回填。 */
+  function composedCatalogId(providerId, modelId) {
+    var provider = String(providerId || '').trim()
+    var model = String(modelId || '').trim()
+    if (!provider || provider === '__new__' || !model) return ''
+    return provider + '/' + model
+  }
+
   /**
    * 模型配置 = 模型目录条目 + 其 Provider 接入，一个表单维护。
    * 创建时可选已有 Provider 或就地新建；编辑时直接改所属 Provider 的名称、地址与密钥。
@@ -3413,9 +3458,27 @@
 
     var fields = [
       { type: 'section', label: '模型' },
-      { name: 'id', label: '目录 ID（会话与审计以此为准，创建后不可改）', required: !model, disabled: !!model, value: model ? model.id : '', help: '字母、数字与 ._:-，全局唯一' },
-      { name: 'modelId', label: '模型 ID（调用 LLM API 时作为 model 传参）', required: true, value: model ? model.modelId || model.id : '', help: '由 Provider 侧定义，例如 deepseek-chat' },
-      { name: 'displayName', label: '展示名', value: model ? model.displayName : '', placeholder: '例如 DeepSeek Chat' },
+      { name: 'modelId', label: '模型 ID（调用 LLM API 时作为 model 传参）', required: true, value: model ? model.modelId || model.id : '', help: '必须是上游 GET /models 返回的 id，而非展示名 name；例如 deepseek-chat' },
+      {
+        name: 'catalogId',
+        label: '目录 ID（自动生成）',
+        value: model ? model.id : '',
+        disabled: true,
+        compute: function (values) {
+          return model ? model.id : composedCatalogId(values.providerId, values.modelId)
+        },
+        help: '由 <providerId>/<model ID> 自动拼接；创建后不可改，会话与审计以此为准'
+      },
+      {
+        name: 'displayName',
+        label: '展示名',
+        value: model ? model.displayName : '',
+        placeholder: '留空则与目录 ID 相同',
+        defaultTo: model ? undefined : function (values) {
+          return composedCatalogId(values.providerId, values.modelId)
+        },
+        help: '默认与目录 ID 相同，可按需修改；端侧展示用'
+      },
       { name: 'contextWindow', label: '上下文窗口（tokens）', type: 'number', required: true, value: model ? model.contextWindow : 65536, min: 1024, max: 10000000 },
       { name: 'maxOutputTokens', label: '最大输出（tokens）', type: 'number', required: true, value: model ? model.maxOutputTokens : 8192, min: 1 },
       { name: 'defaultMaxTokens', label: '默认输出（tokens）', type: 'number', value: model ? model.defaultMaxTokens : 4096, min: 1 },
@@ -3456,6 +3519,7 @@
     })
     if (!values) return
     var providerId = values.providerId
+    var modelId = String(values.modelId || '').trim()
     var maxOutputTokens = Math.min(values.maxOutputTokens, values.contextWindow)
     var defaultMaxTokens = values.defaultMaxTokens
     if (defaultMaxTokens === undefined || defaultMaxTokens > maxOutputTokens) defaultMaxTokens = maxOutputTokens
@@ -3470,13 +3534,14 @@
       var created = await api('/providers', { method: 'POST', body: providerBody })
       providerId = created.id
     }
+    var catalogId = composedCatalogId(providerId, modelId)
     await api('/models', {
       method: 'POST',
       body: {
-        id: String(values.id || '').trim(),
-        modelId: String(values.modelId || '').trim(),
+        id: catalogId,
+        modelId: modelId,
         providerId: providerId,
-        displayName: String(values.displayName || '').trim(),
+        displayName: String(values.displayName || '').trim() || catalogId,
         contextWindow: values.contextWindow,
         maxOutputTokens: maxOutputTokens,
         defaultMaxTokens: defaultMaxTokens,
@@ -3571,12 +3636,23 @@
       toast('连接正常 · ' + detail.latencyMs + 'ms')
       return renderRoute()
     }
-    detailPanel('测试连接失败', '只做连通性与鉴权检查，不修改配置。', kv([
-      ['结果', detail.category === 'unauthorized' ? badge('密钥无效', 'danger') : detail.category === 'timeout' ? badge('超时', 'danger') : badge('不可达', 'danger')],
+    var resultBadge = detail.category === 'unauthorized'
+      ? badge('密钥无效', 'danger')
+      : detail.category === 'timeout'
+        ? badge('超时', 'danger')
+        : detail.category === 'model-id-invalid'
+          ? badge('模型 ID 不在上游列表', 'danger')
+          : badge('不可达', 'danger')
+    var rows = [
+      ['结果', resultBadge],
       ['说明', esc(detail.detail || '')],
       ['耗时', n(detail.latencyMs) + 'ms'],
       ['HTTP', detail.status === null ? '—' : String(detail.status)]
-    ]), 'md')
+    ]
+    if (detail.supportedModels && detail.supportedModels.length > 0) {
+      rows.push(['可用模型 ID', '<span class="mono small">' + esc(detail.supportedModels.slice(0, 30).join(', ')) + '</span>'])
+    }
+    detailPanel('测试连接失败', '只做连通性、鉴权与模型 ID 校验，不修改配置。', kv(rows), 'md')
     return renderRoute()
   }
 

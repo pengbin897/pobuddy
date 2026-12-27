@@ -153,6 +153,8 @@ export interface GovernanceServiceOptions {
   readonly breakGlassTokenHash?: string
   readonly now?: () => number
   readonly logger?: (line: string) => void
+  /** 保存模型时用上游 GET /models 校验 modelId；上游不提供列表时 fail-open。默认开启。 */
+  readonly validateModelIds?: boolean
   readonly fetchImpl?: typeof fetch
   readonly serviceVersion?: string
   /** MCP 运行时端口（控制面装配）；缺失时连接/探测接口显式失败。 */
@@ -225,6 +227,7 @@ export class GovernanceService {
   private readonly quota: QuotaGovernor
   private readonly clock: () => number
   private readonly log: (line: string) => void
+  private readonly validateModelIds: boolean
   private readonly fetchImpl: typeof fetch
   private readonly secrets: SecretStore
   private readonly skillContent: SkillContentStore
@@ -236,6 +239,7 @@ export class GovernanceService {
     this.store = options.store
     this.clock = options.now ?? (() => Date.now())
     this.log = options.logger ?? (() => undefined)
+    this.validateModelIds = options.validateModelIds ?? true
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.quota = new QuotaGovernor(this.clock)
     this.secrets = options.secrets ?? new MemorySecretStore()
@@ -1978,22 +1982,32 @@ export class GovernanceService {
   }
 
   /**
-   * 测试连接：只探测「地址可达 + 密钥可用」，不修改配置、不影响进行中的会话。
-   * 密钥无效与地址不可达分开返回，便于界面给出不同处置建议。
+   * 测试连接：探测「地址可达 + 密钥可用 + 已配置模型 ID 在上游列表内」，不修改配置、不影响进行中的会话。
+   * 密钥无效、地址不可达与模型 ID 不在上游列表分开返回，便于界面给出不同处置建议。
    */
   async checkProvider(
     ctx: RequestContext,
     providerId: string,
   ): Promise<{
     provider: ProviderView
-    result: { ok: boolean; category: 'ok' | 'unauthorized' | 'unreachable' | 'timeout' | 'no-key'; status: number | null; detail: string; latencyMs: number }
+    result: {
+      ok: boolean
+      category: 'ok' | 'unauthorized' | 'unreachable' | 'timeout' | 'no-key' | 'model-id-invalid'
+      status: number | null
+      detail: string
+      latencyMs: number
+      supportedModels: readonly string[]
+      invalidModels: readonly string[]
+    }
   }> {
     assertCan(ctx.principal.role, 'gateway:write')
     const provider = this.requireProvider(providerId)
     const started = Date.now()
-    let category: 'ok' | 'unauthorized' | 'unreachable' | 'timeout' | 'no-key' = 'no-key'
+    let category: 'ok' | 'unauthorized' | 'unreachable' | 'timeout' | 'no-key' | 'model-id-invalid' = 'no-key'
     let status: number | null = null
     let detail = '未配置密钥'
+    let supportedModels: readonly string[] = []
+    let invalidModels: readonly string[] = []
     if (provider.baseUrl.trim().length === 0) {
       category = 'unreachable'
       detail = '未录入接入地址'
@@ -2009,8 +2023,24 @@ export class GovernanceService {
           })
           status = response.status
           if (response.ok) {
-            category = 'ok'
-            detail = `上游 /models 返回 ${response.status}`
+            supportedModels = parseUpstreamModelIds(await response.json().catch(() => null)) ?? []
+            if (supportedModels.length > 0) {
+              const configured = [
+                ...new Set(
+                  this.store.state.models
+                    .filter((model) => model.providerId === provider.id)
+                    .map((model) => model.modelId),
+                ),
+              ]
+              invalidModels = configured.filter((modelId) => !supportedModels.includes(modelId))
+            }
+            if (invalidModels.length > 0) {
+              category = 'model-id-invalid'
+              detail = upstreamModelIdHint(invalidModels, supportedModels)
+            } else {
+              category = 'ok'
+              detail = `上游 /models 返回 ${response.status}`
+            }
           } else if (response.status === 401 || response.status === 403) {
             category = 'unauthorized'
             detail = 'Provider 密钥无效'
@@ -2061,7 +2091,7 @@ export class GovernanceService {
     })
     return {
       provider: this.providerView(updated),
-      result: { ok: category === 'ok', category, status, detail, latencyMs },
+      result: { ok: category === 'ok', category, status, detail, latencyMs, supportedModels, invalidModels },
     }
   }
 
@@ -2074,7 +2104,7 @@ export class GovernanceService {
   async createModel(
     ctx: RequestContext,
     input: {
-      id: string
+      id?: string
       modelId?: string
       providerId: string
       displayName: string
@@ -2086,19 +2116,24 @@ export class GovernanceService {
     },
   ): Promise<ModelView> {
     assertCan(ctx.principal.role, 'gateway:write')
-    const id = input.id.trim()
-    if (!/^[A-Za-z0-9._:-]{1,64}$/.test(id)) {
-      throw new PobuddyError('BAD_REQUEST', 'model id may only contain letters, digits and ._:- (max 64)')
-    }
-    if (this.store.state.models.some((model) => model.id === id)) {
-      throw new PobuddyError('ADMIN_CONFLICT', `model id ${id} already exists`)
-    }
-    const modelId = normalizeUpstreamModelId(input.modelId === undefined ? id : input.modelId)
+    const rawId = (input.id ?? '').trim()
     const provider = this.requireProvider(input.providerId)
     if (provider.status !== 'enabled') {
       throw new PobuddyError('ADMIN_CONFLICT', `provider ${provider.name} is disabled`)
     }
+    const modelId = normalizeUpstreamModelId(
+      input.modelId === undefined ? (rawId.length > 0 ? rawId : '') : input.modelId,
+    )
+    // 目录 ID 由 <providerId>/<modelId> 自动拼接；显式传入时仍兼容旧调用。
+    const id = rawId.length > 0 ? rawId : `${provider.id}/${modelId}`
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,190}$/.test(id)) {
+      throw new PobuddyError('BAD_REQUEST', 'model id may only contain letters, digits and ._:@/+- (max 191)')
+    }
+    if (this.store.state.models.some((model) => model.id === id)) {
+      throw new PobuddyError('ADMIN_CONFLICT', `model id ${id} already exists`)
+    }
     const displayName = input.displayName.trim().length === 0 ? id : input.displayName.trim()
+    const modelIdCheck = await this.assertUpstreamModelId(provider.id, modelId, displayName)
     const contextWindow = clampInteger(input.contextWindow, 1_024, 10_000_000, 'contextWindow')
     const maxOutputTokens = clampInteger(input.maxOutputTokens, 1, contextWindow, 'maxOutputTokens')
     const defaultMaxTokens =
@@ -2143,6 +2178,8 @@ export class GovernanceService {
         defaultMaxTokens,
         supportsTools: model.supportsTools,
         supportsReasoning: model.supportsReasoning,
+        modelIdVerified: modelIdCheck.verified,
+        ...(modelIdCheck.hint === undefined ? {} : { modelIdHint: modelIdCheck.hint }),
       },
     })
     return this.modelView(model)
@@ -2166,15 +2203,20 @@ export class GovernanceService {
     >,
   ): Promise<ModelView> {
     assertCan(ctx.principal.role, 'gateway:write')
+    const current = this.store.state.models.find((item) => item.id === modelId)
+    if (current === undefined) throw new PobuddyError('ADMIN_NOT_FOUND', `model ${modelId} not found`)
+    const targetModelId =
+      patch.modelId === undefined ? current.modelId : normalizeUpstreamModelId(patch.modelId)
+    const targetProviderId = patch.providerId ?? current.providerId
+    const modelIdCheck = await this.assertUpstreamModelId(targetProviderId, targetModelId, patch.displayName)
     const changed: string[] = []
     const updated = await this.store.mutate((state) => {
       const index = state.models.findIndex((item) => item.id === modelId)
       const model = state.models[index]
       if (model === undefined) throw new PobuddyError('ADMIN_NOT_FOUND', `model ${modelId} not found`)
-      const upstreamModelId =
-        patch.modelId === undefined ? model.modelId : normalizeUpstreamModelId(patch.modelId)
+      const upstreamModelId = targetModelId
       if (upstreamModelId !== model.modelId) changed.push('modelId')
-      const providerId = patch.providerId ?? model.providerId
+      const providerId = targetProviderId
       if (patch.providerId !== undefined && patch.providerId !== model.providerId) {
         const provider = state.providers.find((item) => item.id === patch.providerId)
         if (provider === undefined) throw new PobuddyError('ADMIN_NOT_FOUND', `provider ${patch.providerId} not found`)
@@ -2236,6 +2278,8 @@ export class GovernanceService {
         modelId: updated.modelId,
         contextWindow: updated.contextWindow,
         maxOutputTokens: updated.maxOutputTokens,
+        modelIdVerified: modelIdCheck.verified,
+        ...(modelIdCheck.hint === undefined ? {} : { modelIdHint: modelIdCheck.hint }),
       },
     })
     return this.modelView(updated)
@@ -7395,6 +7439,46 @@ export class GovernanceService {
     })
   }
 
+  /**
+   * 保存模型时尝试用 GET /models 校验 API 模型 ID；上游不提供列表或不可达时 fail-open，
+   * 但在审计里标记未校验并给出「填 id 而非展示名」的提示。
+   */
+  private async assertUpstreamModelId(
+    providerId: string,
+    modelId: string,
+    displayName?: string,
+  ): Promise<{ readonly verified: boolean; readonly hint?: string }> {
+    const hint =
+      displayName !== undefined && looksLikeDisplayName(modelId, displayName)
+        ? '模型 ID 与展示名过于接近，请确认它取自上游 GET /models 的 id 而非展示名 name'
+        : undefined
+    const withHint = (verified: boolean): { readonly verified: boolean; readonly hint?: string } =>
+      hint === undefined ? { verified } : { verified, hint }
+    if (!this.validateModelIds) return withHint(false)
+    const provider = this.store.state.providers.find((item) => item.id === providerId)
+    if (provider === undefined || provider.baseUrl.trim().length === 0 || !provider.hasApiKey) {
+      return withHint(false)
+    }
+    const apiKey = await this.secrets.get(secretRef(provider.id))
+    if (apiKey === undefined) return withHint(false)
+    const timeoutMs = Math.min(provider.timeoutMs, 3_000)
+    let supported: readonly string[] | null = null
+    try {
+      const response = await this.fetchImpl(`${provider.baseUrl.replace(/\/+$/, '')}/models`, {
+        headers: { authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (response.ok) supported = parseUpstreamModelIds(await response.json().catch(() => null))
+    } catch {
+      // 上游不提供 /models、超时或不可达时不阻断配置。
+    }
+    if (supported === null) return withHint(false)
+    if (supported.includes(modelId)) return withHint(true)
+    throw new PobuddyError('BAD_REQUEST', upstreamModelIdHint([modelId], supported), {
+      detail: { modelId, providerId, supportedModels: [...supported] },
+    })
+  }
+
   /** Provider 就绪判断：停用、未录地址、未配密钥都算未就绪。 */
   private providerReadiness(
     state: GovernanceSnapshot,
@@ -7707,6 +7791,39 @@ function normalizeUpstreamModelId(raw: string): string {
     throw new PobuddyError('BAD_REQUEST', 'modelId may only contain letters, digits and ._:@/+- (max 128)')
   }
   return value
+}
+
+/** 解析 OpenAI 兼容 GET /models 响应中的模型 ID；空列表或不可解析返回 null（不阻断配置）。 */
+function parseUpstreamModelIds(payload: unknown): readonly string[] | null {
+  if (payload === null || typeof payload !== 'object') return null
+  const record = payload as Record<string, unknown>
+  const list = Array.isArray(payload) ? payload : (record['data'] ?? record['models'])
+  if (!Array.isArray(list)) return null
+  const ids = list
+    .map((item): string => {
+      if (typeof item === 'string') return item.trim()
+      if (item !== null && typeof item === 'object') {
+        const id = (item as Record<string, unknown>)['id']
+        return typeof id === 'string' ? id.trim() : ''
+      }
+      return ''
+    })
+    .filter((id) => id.length > 0)
+  return ids.length > 0 ? [...new Set(ids)] : null
+}
+
+/** 上游模型 ID 不匹配时的可操作提示（列出 /models 支持的 ID，区分 id 与展示名 name）。 */
+function upstreamModelIdHint(invalid: readonly string[], supported: readonly string[]): string {
+  const preview = supported.slice(0, 20).join(', ')
+  const more = supported.length > 20 ? ' …' : ''
+  return `上游不支持已配置的模型 ID：${invalid.slice(0, 10).join(', ')}；可用 ID（GET /models 的 id，而非展示名 name）：${preview}${more}`
+}
+
+/** 粗粒度识别「把展示名当成 API 模型 ID」的写法，仅做审计提示，不阻断保存。 */
+function looksLikeDisplayName(modelId: string, displayName: string): boolean {
+  const normalize = (value: string): string => value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '')
+  const name = normalize(displayName)
+  return name.length > 0 && normalize(modelId) === name
 }
 
 function assertRegex(pattern: string): void {

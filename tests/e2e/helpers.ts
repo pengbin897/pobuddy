@@ -73,7 +73,7 @@ export async function startTestPlatform(options: {
   backlogWindow?: number
   maxActiveSessions?: number
   leaseTtlMs?: number
-  admin?: { enabled?: boolean; token?: string; devTokens?: boolean; dshVersion?: string; secretKey?: string }
+  admin?: { enabled?: boolean; token?: string; devTokens?: boolean; dshVersion?: string; secretKey?: string; validateModelIds?: boolean }
   clientApp?: { enabled?: boolean; envLabel?: string; workspace?: string; version?: string }
   tools?: readonly PlatformTool[]
   mcp?: { allowedCommands?: readonly string[]; defaultToolCallTimeoutMs?: number }
@@ -94,7 +94,9 @@ export async function startTestPlatform(options: {
     ...(options.backlogWindow === undefined ? {} : { backlogWindow: options.backlogWindow }),
     ...(options.maxActiveSessions === undefined ? {} : { maxActiveSessions: options.maxActiveSessions }),
     ...(options.leaseTtlMs === undefined ? {} : { leaseTtlMs: options.leaseTtlMs }),
-    ...(options.admin === undefined ? {} : { admin: options.admin }),
+    ...(options.admin === undefined
+      ? {}
+      : { admin: { validateModelIds: false, ...options.admin } }),
     ...(options.clientApp === undefined ? {} : { clientApp: options.clientApp }),
     ...(options.tools === undefined ? {} : { tools: options.tools }),
     ...(options.mcp === undefined ? {} : { mcp: options.mcp }),

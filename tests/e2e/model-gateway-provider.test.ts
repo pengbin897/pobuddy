@@ -3,9 +3,12 @@ import { describe, expect, it } from 'vitest'
 import type { Platform } from '@pobuddy/control-plane'
 import {
   HttpCatalogSource,
+  OpenAiCompatibleUpstream,
+  StaticCatalogSource,
   TokenBucketRateLimiter,
   startModelGateway,
   type GatewayChunk,
+  type GatewayModelRoute,
   type RunningGateway,
   type UpstreamRequest,
 } from '@pobuddy/model-gateway'
@@ -399,6 +402,245 @@ describe('模型网关按目录路由（管理端 §6.5 / §6.11）', () => {
       }
     } finally {
       await gateway?.close()
+      await test.close()
+    }
+  })
+
+  it('上游 400 模型 ID 错误透出结构化错误帧并写入可排障日志', async () => {
+    const logs: string[] = []
+    const fake = createServer((req, res) => {
+      if (req.url === '/chat/completions') {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            error: {
+              type: 'invalid_request_error',
+              message:
+                'The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed deepseek-v4.1-flash. key sk-live-secret123',
+            },
+          }),
+        )
+        return
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+    await new Promise<void>((resolve) => fake.listen(0, '127.0.0.1', resolve))
+    const address = fake.address()
+    const port = typeof address === 'object' && address !== null ? address.port : 0
+    const route: GatewayModelRoute = {
+      modelId: 'deepseek-reasoner',
+      upstreamModel: 'deepseek-v4.1-flash',
+      displayName: 'DeepSeek V4.1 Flash',
+      providerId: 'prov-deepseek',
+      providerName: 'DeepSeek',
+      baseUrl: `http://127.0.0.1:${port}`,
+      apiKey: 'sk-e2e-secret9999',
+      timeoutMs: 30_000,
+      maxRetries: 0,
+      contextWindow: 8_192,
+      maxOutputTokens: 4_096,
+      defaultMaxTokens: 4_096,
+      supportsTools: true,
+      status: 'enabled',
+      providerStatus: 'enabled',
+    }
+    const gateway = await startModelGateway({
+      catalog: new StaticCatalogSource([route]),
+      limiter: new TokenBucketRateLimiter({ capacity: 10, refillPerSecond: 10 }),
+      upstream: new OpenAiCompatibleUpstream({}),
+      logger: (line) => logs.push(line),
+    })
+    try {
+      const response = await fetch(`${gateway.url}/v1/stream`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'deepseek-reasoner', messages: [{ role: 'user', content: 'hi' }] }),
+      })
+      expect(response.status).toBe(200)
+      const frame = firstFrame(await response.text())
+      expect(frame).toMatchObject({
+        type: 'error',
+        code: 'PROVIDER_MODEL_NOT_FOUND',
+        retryable: false,
+        upstreamStatus: 400,
+      })
+      const message = frame !== undefined && frame.type === 'error' ? frame.message : ''
+      expect(message).toContain('upstream DeepSeek responded 400')
+      expect(message).toContain('deepseek-flash')
+      expect(message).not.toContain('sk-live-secret123')
+      const line = logs.find((item) => item.startsWith('gateway.request '))
+      expect(line).toBeDefined()
+      expect(line).toContain('error.code=PROVIDER_MODEL_NOT_FOUND')
+      expect(line).toContain('error.upstreamStatus=400')
+      expect(line).toContain('error.message=upstream DeepSeek responded 400')
+      expect(line).toContain('deepseek-flash')
+      expect(line).not.toContain('sk-e2e-secret9999')
+    } finally {
+      await gateway.close()
+      await new Promise<void>((resolve) => fake.close(() => resolve()))
+    }
+  })
+
+  it('配置保存与测试连接都能识别上游不支持的 API 模型 ID 并给出可用列表', async () => {
+    let modelsPayload: unknown = { data: [] }
+    const fake = createServer((req, res) => {
+      if (req.url === '/models') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(modelsPayload))
+        return
+      }
+      res.writeHead(404, { 'content-type': 'application/json' })
+      res.end('{}')
+    })
+    await new Promise<void>((resolve) => fake.listen(0, '127.0.0.1', resolve))
+    const address = fake.address()
+    const port = typeof address === 'object' && address !== null ? address.port : 0
+    const test = await startTestPlatform({ turns: [{ text: 'ok' }], admin: { validateModelIds: true } })
+    try {
+      const created = await adminFetch(test.platform, '/admin/api/providers', {
+        method: 'POST',
+        body: { name: 'DeepSeek 上游', baseUrl: `http://127.0.0.1:${port}`, timeoutMs: 30_000, maxRetries: 0 },
+      })
+      expect(created.status).toBe(201)
+      const providerId = created.json.id as string
+      await adminFetch(test.platform, `/admin/api/providers/${providerId}/secret`, {
+        method: 'PUT',
+        body: { apiKey: 'sk-correct-1234' },
+      })
+
+      // 上游不提供 /models 列表时 fail-open，允许先落一个待核对的模型并在审计里标记未校验。
+      const saved = await adminFetch(test.platform, '/admin/api/models', {
+        method: 'POST',
+        body: {
+          id: 'deepseek-v41',
+          modelId: 'deepseek-v4.1-flash',
+          providerId,
+          displayName: 'DeepSeek V4.1 Flash',
+          contextWindow: 8_192,
+          maxOutputTokens: 4_096,
+        },
+      })
+      expect(saved.status).toBe(201)
+
+      modelsPayload = {
+        data: [
+          { id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash' },
+          { id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' },
+        ],
+      }
+      const rejected = await adminFetch(test.platform, '/admin/api/models', {
+        method: 'POST',
+        body: {
+          id: 'bad-v41',
+          modelId: 'deepseek-v4.1-flash',
+          providerId,
+          displayName: 'DeepSeek V4.1 Flash',
+          contextWindow: 8_192,
+          maxOutputTokens: 4_096,
+        },
+      })
+      expect(rejected.status).toBe(400)
+      expect(rejected.json.error.message).toContain('deepseek-flash')
+      expect(rejected.json.error.message).toContain('而非展示名 name')
+      expect(rejected.json.error.detail.supportedModels).toEqual(['deepseek-flash', 'deepseek-v4-pro'])
+
+      const patchedBad = await adminFetch(test.platform, '/admin/api/models/deepseek-v41', {
+        method: 'PATCH',
+        body: { modelId: 'deepseek-v4.1-flash' },
+      })
+      expect(patchedBad.status).toBe(400)
+
+      const checked = await adminFetch(test.platform, `/admin/api/providers/${providerId}/check`, { method: 'POST' })
+      expect(checked.status).toBe(200)
+      expect(checked.json.result.ok).toBe(false)
+      expect(checked.json.result.category).toBe('model-id-invalid')
+      expect(checked.json.result.invalidModels).toEqual(['deepseek-v4.1-flash'])
+      expect(checked.json.result.supportedModels).toEqual(['deepseek-flash', 'deepseek-v4-pro'])
+      expect(checked.json.result.detail).toContain('deepseek-flash')
+      expect(checked.json.provider.health).toBe('degraded')
+      expect(checked.json.provider.lastError).toContain('deepseek-flash')
+
+      const fixed = await adminFetch(test.platform, '/admin/api/models/deepseek-v41', {
+        method: 'PATCH',
+        body: { modelId: 'deepseek-flash' },
+      })
+      expect(fixed.status).toBe(200)
+      expect(fixed.json.modelId).toBe('deepseek-flash')
+
+      const rechecked = await adminFetch(test.platform, `/admin/api/providers/${providerId}/check`, { method: 'POST' })
+      expect(rechecked.json.result.ok).toBe(true)
+      expect(rechecked.json.result.category).toBe('ok')
+      expect(rechecked.json.provider.health).toBe('ok')
+      expect(rechecked.json.provider.lastError).toBeNull()
+
+      const audit = await adminFetch(test.platform, '/admin/api/audit?limit=50')
+      const events: any[] = audit.json.events
+      expect(events.some((event) => event.action === 'provider.check' && event.detail.category === 'model-id-invalid')).toBe(true)
+      const updateEvent = events.find((event) => event.action === 'model.update' && event.detail.modelId === 'deepseek-flash')
+      expect(updateEvent.detail.modelIdVerified).toBe(true)
+    } finally {
+      await test.close()
+      await new Promise<void>((resolve) => fake.close(() => resolve()))
+    }
+  })
+
+  it('目录 ID 由 <providerId>/<model ID> 自动生成，展示名默认相同，路径操作支持编码后的斜杠', async () => {
+    const test = await startTestPlatform({ turns: [{ text: 'ok' }] })
+    try {
+      const created = await adminFetch(test.platform, '/admin/api/models', {
+        method: 'POST',
+        body: {
+          modelId: 'deepseek-flash',
+          providerId: 'prov-deepseek',
+          displayName: '',
+          contextWindow: 8_192,
+          maxOutputTokens: 4_096,
+        },
+      })
+      expect(created.status).toBe(201)
+      expect(created.json.id).toBe('prov-deepseek/deepseek-flash')
+      expect(created.json.modelId).toBe('deepseek-flash')
+      expect(created.json.displayName).toBe('prov-deepseek/deepseek-flash')
+
+      const encoded = encodeURIComponent(created.json.id as string)
+      const visible = await adminFetch(test.platform, `/admin/api/models/${encoded}/visibility`, {
+        method: 'PUT',
+        body: { allMembers: true },
+      })
+      expect(visible.status).toBe(200)
+      expect(visible.json.visibility.allMembers).toBe(true)
+
+      const patched = await adminFetch(test.platform, `/admin/api/models/${encoded}`, {
+        method: 'PATCH',
+        body: { displayName: 'DeepSeek Flash' },
+      })
+      expect(patched.status).toBe(200)
+      expect(patched.json.displayName).toBe('DeepSeek Flash')
+
+      const disabled = await adminFetch(test.platform, `/admin/api/models/${encoded}/status`, {
+        method: 'PUT',
+        body: { status: 'disabled' },
+      })
+      expect(disabled.status).toBe(200)
+      expect(disabled.json.status).toBe('disabled')
+
+      // 显式传入目录 ID 与 API 模型 ID 时仍兼容。
+      const explicit = await adminFetch(test.platform, '/admin/api/models', {
+        method: 'POST',
+        body: {
+          id: 'prov-deepseek/deepseek-v4-pro',
+          modelId: 'deepseek-v4-pro',
+          providerId: 'prov-deepseek',
+          displayName: 'DeepSeek V4 Pro',
+          contextWindow: 8_192,
+          maxOutputTokens: 4_096,
+        },
+      })
+      expect(explicit.status).toBe(201)
+      expect(explicit.json.id).toBe('prov-deepseek/deepseek-v4-pro')
+      expect(explicit.json.modelId).toBe('deepseek-v4-pro')
+    } finally {
       await test.close()
     }
   })

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { GatewayChunk, GatewayRequest } from '@pobuddy/protocol'
 import type { GatewayModelRoute } from './catalog.ts'
-import { OpenAiCompatibleUpstream, type UpstreamRequest } from './upstream.ts'
+import { OpenAiCompatibleUpstream, sanitizeLogText, type UpstreamRequest } from './upstream.ts'
 
 const route: GatewayModelRoute = {
   modelId: 'qwen2.5-32b-instruct',
@@ -103,6 +103,64 @@ describe('OpenAiCompatibleUpstream', () => {
     const chunks = await collect(upstream.stream(upstreamRequest()))
 
     expect(chunks).toHaveLength(1)
-    expect(chunks[0]).toMatchObject({ type: 'error', code: 'GATEWAY_UPSTREAM_FAILED', retryable: true })
+    expect(chunks[0]).toMatchObject({
+      type: 'error',
+      code: 'GATEWAY_UPSTREAM_FAILED',
+      retryable: true,
+      upstreamStatus: 502,
+    })
+  })
+
+  it('上游 400 模型 ID 非法单独归类为 PROVIDER_MODEL_NOT_FOUND 且不可重试', async () => {
+    const upstream = new OpenAiCompatibleUpstream({
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              type: 'invalid_request_error',
+              message: 'The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed deepseek-v4.1-flash.',
+            },
+          }),
+          { status: 400 },
+        ),
+    })
+
+    const chunks = await collect(upstream.stream(upstreamRequest()))
+
+    expect(chunks).toHaveLength(1)
+    expect(chunks[0]).toMatchObject({
+      type: 'error',
+      code: 'PROVIDER_MODEL_NOT_FOUND',
+      retryable: false,
+      upstreamStatus: 400,
+    })
+    const frame = chunks[0]
+    expect(frame !== undefined && frame.type === 'error' ? frame.message : '').toContain('upstream opendesign responded 400')
+    expect(frame !== undefined && frame.type === 'error' ? frame.message : '').toContain('deepseek-flash')
+    expect(frame !== undefined && frame.type === 'error' ? frame.message : '').not.toContain('invalid_request_error')
+  })
+
+  it('上游 400 非模型参数错误仍归为 GATEWAY_UPSTREAM_FAILED', async () => {
+    const upstream = new OpenAiCompatibleUpstream({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ error: { type: 'invalid_request_error', message: 'max_tokens too large' } }), {
+          status: 400,
+        }),
+    })
+
+    const chunks = await collect(upstream.stream(upstreamRequest()))
+
+    expect(chunks[0]).toMatchObject({ type: 'error', code: 'GATEWAY_UPSTREAM_FAILED', retryable: false, upstreamStatus: 400 })
+  })
+
+  it('上游错误正文脱敏：去除密钥、URL 凭证与换行', () => {
+    const sanitized = sanitizeLogText(
+      'Bearer sk-abcdef123456 url https://user:sk-secret123@api.example.com/v1\ninvalid key sk-live-abcdefgh',
+    )
+    expect(sanitized).not.toContain('sk-abcdef123456')
+    expect(sanitized).not.toContain('sk-secret123')
+    expect(sanitized).not.toContain('sk-live-abcdefgh')
+    expect(sanitized).not.toContain('\n')
+    expect(sanitized).toContain('Bearer ***')
   })
 })

@@ -4,7 +4,7 @@ import type { CatalogSource, GatewayModelRoute, LoadedCatalog } from './catalog.
 import type { CredentialStore } from './credentials.ts'
 import type { TokenBucketRateLimiter } from './rate-limit.ts'
 import { clampMaxOutputTokens, estimateInputTokens } from './tokens.ts'
-import type { Upstream } from './upstream.ts'
+import { sanitizeLogText, type Upstream } from './upstream.ts'
 
 export interface GatewayServerOptions {
   /** 模型目录来源：生产为控制面拉取，测试为静态目录。 */
@@ -210,6 +210,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: Gatewa
   const signal = AbortSignal.any([controller.signal, timeout])
 
   const started = Date.now()
+  let errorFrame: Extract<GatewayChunk, { type: 'error' }> | undefined
   try {
     for await (const chunk of options.upstream.stream({
       request,
@@ -221,23 +222,29 @@ async function handle(req: IncomingMessage, res: ServerResponse, options: Gatewa
       maxTokens,
     })) {
       res.write(encodeGatewayChunk(chunk))
-      if (chunk.type === 'finish' || chunk.type === 'error') break
+      if (chunk.type === 'error') {
+        errorFrame = chunk
+        break
+      }
+      if (chunk.type === 'finish') break
     }
   } catch (error) {
-    res.write(
-      encodeGatewayChunk({
-        type: 'error',
-        code: 'GATEWAY_UPSTREAM_FAILED',
-        message: error instanceof Error ? error.message : String(error),
-        retryable: true,
-      }),
-    )
+    errorFrame = {
+      type: 'error',
+      code: 'GATEWAY_UPSTREAM_FAILED',
+      message: sanitizeLogText(error instanceof Error ? error.message : String(error)),
+      retryable: true,
+    }
+    res.write(encodeGatewayChunk(errorFrame))
   } finally {
     req.off('close', onClose)
     res.end()
     log(
       `gateway.request model=${request.model} upstream=${route.upstreamModel} provider=${route.providerId} maxTokens=${maxTokens} ` +
-        `stale=${loaded.stale} ms=${Date.now() - started}`,
+        `stale=${loaded.stale} ms=${Date.now() - started}` +
+        (errorFrame === undefined
+          ? ''
+          : ` error.code=${errorFrame.code} error.upstreamStatus=${errorFrame.upstreamStatus ?? '-'} error.message=${sanitizeLogText(errorFrame.message, 240)}`),
     )
   }
 }

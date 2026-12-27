@@ -91,17 +91,7 @@ export class OpenAiCompatibleUpstream implements Upstream {
 
     if (!response.ok || response.body === null) {
       const text = await response.text().catch(() => '')
-      yield {
-        type: 'error',
-        code:
-          response.status === 401 || response.status === 403
-            ? 'PROVIDER_UNAUTHORIZED'
-            : response.status === 429
-              ? 'GATEWAY_RATE_LIMITED'
-              : 'GATEWAY_UPSTREAM_FAILED',
-        message: `upstream ${providerName} responded ${response.status}: ${text.slice(0, 500)}`,
-        retryable: response.status >= 500 || response.status === 429,
-      }
+      yield classifyUpstreamError(response.status, text, providerName)
       return
     }
 
@@ -228,6 +218,79 @@ async function* parseSse(body: ReadableStream<Uint8Array>): AsyncIterable<Record
     }
   } finally {
     reader.releaseLock()
+  }
+}
+
+/** 脱敏并压缩上游错误正文：去除密钥、URL 凭证与换行，供日志与错误帧复用。 */
+export function sanitizeLogText(text: string, maxLength = 300): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***')
+    .replace(/\b(?:sk|pk|api)[-_][A-Za-z0-9._-]{6,}/gi, '***')
+    .replace(/\bhttps?:\/\/[^/\s]+/gi, (url) => url.replace(/:\/\/[^@\s]*@/, '://***@'))
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLength)
+}
+
+/** 从上游错误正文提取精简 message（兼容 OpenAI `error.message` 与纯文本）。 */
+function upstreamErrorDetail(text: string): string {
+  const trimmed = text.trim()
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (parsed !== null && typeof parsed === 'object') {
+      const record = parsed as Record<string, unknown>
+      const error = record['error']
+      if (error !== null && typeof error === 'object') {
+        const message = (error as Record<string, unknown>)['message']
+        if (typeof message === 'string' && message.trim().length > 0) return sanitizeLogText(message)
+      } else if (typeof error === 'string' && error.trim().length > 0) {
+        return sanitizeLogText(error)
+      }
+      const message = record['message']
+      if (typeof message === 'string' && message.trim().length > 0) return sanitizeLogText(message)
+    }
+  } catch {
+    // 非 JSON 正文按纯文本处理。
+  }
+  return sanitizeLogText(trimmed)
+}
+
+/**
+ * 上游 HTTP 错误 → 网关错误帧。
+ * 400 中与模型 ID 关联的 invalid_request_error 单独归类，避免与「服务不可用」混淆。
+ */
+export function classifyUpstreamError(
+  status: number,
+  text: string,
+  providerName: string,
+): Extract<GatewayChunk, { type: 'error' }> {
+  const detail = upstreamErrorDetail(text)
+  const raw = text.toLowerCase()
+  const lower = detail.toLowerCase()
+  const invalidModel =
+    status === 400 &&
+    (lower.includes('model') || raw.includes('"param":"model"')) &&
+    (raw.includes('invalid_request_error') ||
+      lower.includes('supported') ||
+      lower.includes('not found') ||
+      lower.includes('does not exist') ||
+      lower.includes('unknown') ||
+      lower.includes('unsupported'))
+  const code =
+    status === 401 || status === 403
+      ? 'PROVIDER_UNAUTHORIZED'
+      : status === 429
+        ? 'GATEWAY_RATE_LIMITED'
+        : invalidModel
+          ? 'PROVIDER_MODEL_NOT_FOUND'
+          : 'GATEWAY_UPSTREAM_FAILED'
+  return {
+    type: 'error',
+    code,
+    message: `upstream ${providerName} responded ${status}: ${detail}`,
+    retryable: status >= 500 || status === 429,
+    upstreamStatus: status,
   }
 }
 

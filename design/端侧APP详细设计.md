@@ -682,6 +682,7 @@ GET /models
 | 网关限流 | `429 GATEWAY_RATE_LIMITED` | “请求过于频繁，请稍后重试” | 按 `retry-after` 退避；不自动连续重试 |
 | 配置同步中 | `503 GATEWAY_CONFIG_STALE` | “服务端模型配置同步中，暂不可提交” | 只读横幅 + 重试；不排队 |
 | Provider 不可达 | `503 PROVIDER_UNREACHABLE` / `GATEWAY_UPSTREAM_FAILED` | “模型服务暂不可用” | 指数退避重试；不换模型/Provider |
+| 上游模型 ID 配置有误 | `409 PROVIDER_MODEL_NOT_FOUND`（上游 400 `invalid_request_error`） | “上游模型 ID 配置有误”，提示联系管理员核对 API 模型 ID | 不重试、不换模型/Provider；管理员在管理台按 `GET /models` 修正 |
 | 调用票据/网关凭据无效 | `401 GATEWAY_UNAUTHORIZED` | 内部错误，不向用户展示细节 | 自动重试一次；仍失败显示“请重试或联系管理员”与追踪号 |
 | 请求非法 | `400 BAD_REQUEST` | 展示校验信息 | 修正后重试；不自动重试 |
 | 会话无权访问 | `403 ATTACH_FORBIDDEN` / `404` | “会话不存在或无权访问” | 返回列表；不提示是否存在 |

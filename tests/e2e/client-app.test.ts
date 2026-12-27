@@ -588,4 +588,44 @@ describe('2.1 端侧工作台（WebUI 测试形态）', () => {
       await test.close()
     }
   })
+
+  it('上游模型 ID 无效：保留独立错误码与可操作提示，不落为「服务暂不可用」', async () => {
+    const test = await startTestPlatform({
+      turns: [
+        {
+          error: {
+            code: 'PROVIDER_MODEL_NOT_FOUND',
+            message: 'upstream DeepSeek responded 400: The supported API model names are deepseek-flash, deepseek-v4-pro',
+            retryable: false,
+          },
+        },
+      ],
+      clientApp: { enabled: true },
+    })
+    try {
+      const created = await createSession(test)
+      const client = await connect(test, { type: 'hello', sessionId: asSessionId(created.id), memberId: 'u-chen' })
+      client.send({ type: 'submit', submissionId: 'f2' as never, input: { text: '触发模型 ID 错误' } })
+      await client.waitFor((frames) =>
+        frames.some(
+          (item) =>
+            item.type === 'event' &&
+            item.event.kind === 'entries' &&
+            item.event.entries.some((entry) => entry.type === 'system.notice'),
+        ),
+      )
+
+      const entries = await waitForEntriesInApp(test, created.id, 2)
+      const notice = entries.find((entry) => entry.type === 'system.notice')
+      expect(notice).toBeDefined()
+      expect(notice.data.code).toBe('PROVIDER_MODEL_NOT_FOUND')
+      expect(notice.data.retryable).toBe(false)
+      expect(notice.data.text).toBe('上游模型 ID 配置有误，请联系管理员核对')
+      expect(notice.data.text).not.toContain('暂不可用')
+      expect(notice.data.text).not.toContain('deepseek-flash')
+      client.close()
+    } finally {
+      await test.close()
+    }
+  })
 })

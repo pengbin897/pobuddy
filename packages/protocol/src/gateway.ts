@@ -46,6 +46,8 @@ export type GatewayChunk =
       readonly code: string
       readonly message: string
       readonly retryable: boolean
+      /** 上游 HTTP 状态码（仅上游响应错误帧携带），便于日志与排障。 */
+      readonly upstreamStatus?: number
     }
 
 export function encodeGatewayChunk(chunk: GatewayChunk): string {
