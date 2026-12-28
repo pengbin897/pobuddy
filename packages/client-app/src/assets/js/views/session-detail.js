@@ -5,8 +5,9 @@ import { formatTime, formatTokens, relativeTime } from '../core/format.js'
 import { applyCommitEvent, applyStreamDelta, buildItems, endsTurn, streamFromSnapshot, thinkingLabel, toolStatus } from '../core/projection.js'
 import { createArtifactCard } from '../ui/artifact.js'
 import { createComposer } from '../ui/composer.js'
-import { badge, button, el, spinner, statusDot } from '../ui/dom.js'
+import { badge, button, copyToClipboard, el, spinner, statusDot } from '../ui/dom.js'
 import { brandMark, icon } from '../ui/icons.js'
+import { createMarkdownView } from '../ui/markdown.js'
 import { confirmAction } from '../ui/menu.js'
 
 const CONNECTION_META = {
@@ -67,6 +68,8 @@ export function createSessionDetailView(ctx, sessionId) {
   let liveTimer = null
   let liveCancel = null
   let liveEls = null
+  /** 已提交正文的 Markdown 视图缓存：key 为条目 id，值为 { text, element }。 */
+  const markdownCache = new Map()
 
   const bannersEl = el('div', { class: 'detail-banners' })
   const earlierWrap = el('div', { class: 'thread-earlier' })
@@ -598,12 +601,13 @@ export function createSessionDetailView(ctx, sessionId) {
     if (live === null) return
     const els = liveEls
     // 思考内容后到时需要补节点；节点已被重建则走整表渲染。
-    if (els === null || els.text.isConnected !== true || (live.reasoning.length > 0 && els.reasoning === null)) {
+    if (els === null || els.markdown.element.isConnected !== true || (live.reasoning.length > 0 && els.reasoning === null)) {
       renderEntries()
       return
     }
     const stick = isAtBottom()
-    if (els.text.textContent !== live.text) els.text.textContent = live.text
+    // Markdown 视图按块复用节点，只重建变化中的尾块，不重建整条消息流。
+    els.markdown.update(live.text, { caret: live.text.length === 0 })
     if (els.reasoning !== null && els.reasoning.textContent !== live.reasoning) els.reasoning.textContent = live.reasoning
     if (els.reasoningCount !== null) els.reasoningCount.textContent = charCount(live.reasoning)
     if (els.tag !== null) els.tag.textContent = live.status === 'streaming' ? '正在输出…' : ''
@@ -848,6 +852,7 @@ export function createSessionDetailView(ctx, sessionId) {
     if (state.live !== null) nodes.push(renderLive())
     else if (state.turnRunning) nodes.push(renderThinking(items))
     entryList.append(...nodes)
+    pruneMarkdownCache()
 
     if (atBottom) entriesScroll.scrollTop = entriesScroll.scrollHeight
     else entriesScroll.scrollTop = previousTop
@@ -876,7 +881,7 @@ export function createSessionDetailView(ctx, sessionId) {
     if (live === null) return null
     const tag = el('span', { class: 'msg-live-tag' }, live.status === 'streaming' ? '正在输出…' : '')
     const body = [el('div', { class: 'msg-name' }, [el('span', {}, 'pobuddy'), tag])]
-    const els = { reasoning: null, reasoningCount: null, text: null, tag }
+    const els = { reasoning: null, reasoningCount: null, markdown: null, tag }
     if (live.reasoning.length > 0) {
       const block = reasoningBlock({
         key: `live:${live.attemptId}`,
@@ -887,9 +892,10 @@ export function createSessionDetailView(ctx, sessionId) {
       els.reasoningCount = block.count
       body.push(block.node)
     }
-    els.text = el('div', { class: 'msg-text' }, live.text)
-    if (live.text.length === 0) els.text.append(el('span', { class: 'stream-caret', attrs: { 'aria-hidden': 'true' } }))
-    body.push(els.text)
+    const text = createMarkdownView({ className: 'msg-text markdown' })
+    text.update(live.text, { caret: live.text.length === 0 })
+    els.markdown = text
+    body.push(text.element)
     liveEls = els
     return el('article', { class: 'msg msg-assist msg-live' }, [
       el('div', { class: 'msg-avatar' }, brandMark(26)),
@@ -941,7 +947,8 @@ export function createSessionDetailView(ctx, sessionId) {
     if (tools.length > 0) body.push(renderSteps(tools))
     if (item !== null) {
       if (item.text.length > 0) {
-        body.push(el('div', { class: 'msg-text' }, item.text))
+        // 正文按 Markdown 预览渲染；复制仍给原文，避免复制到排版符号。
+        body.push(committedMarkdown(item.entry, item.text))
         body.push(el('div', { class: 'msg-actions' }, [copyButton(item.text)]))
       }
     }
@@ -949,6 +956,26 @@ export function createSessionDetailView(ctx, sessionId) {
       el('div', { class: 'msg-avatar' }, brandMark(26)),
       el('div', { class: 'msg-body' }, body),
     ])
+  }
+
+  /** 已提交正文的 Markdown 节点缓存：整条流重渲染时按条目复用，不重复解析。 */
+  function committedMarkdown(entry, text) {
+    const key = String(entry.id)
+    const cached = markdownCache.get(key)
+    if (cached !== undefined && cached.text === text) return cached.element
+    const view = createMarkdownView({ className: 'msg-text markdown' })
+    view.update(text)
+    markdownCache.set(key, { text, element: view.element })
+    return view.element
+  }
+
+  /** 分页与重同步会替换条目集合，缓存只保留仍在窗口里的条目。 */
+  function pruneMarkdownCache() {
+    if (markdownCache.size === 0) return
+    const live = new Set(state.entries.map((entry) => String(entry.id)))
+    for (const key of markdownCache.keys()) {
+      if (!live.has(key)) markdownCache.delete(key)
+    }
   }
 
   /** 思考过程：默认展开、可折叠；折叠状态按条目标识记忆，重渲染不回弹。 */
@@ -1037,29 +1064,15 @@ export function createSessionDetailView(ctx, sessionId) {
         title: '复制内容',
         attrs: { 'aria-label': '复制内容' },
         onClick: () => {
-          const done = () => {
+          void copyToClipboard(text).then((ok) => {
+            if (!ok) return
             node.replaceChildren(icon('check', 14))
             if (copiedTimer !== null) clearTimeout(copiedTimer)
             copiedTimer = setTimeout(() => {
               copiedTimer = null
               node.replaceChildren(icon('copy', 14))
             }, 1400)
-          }
-          const clipboard = globalThis.navigator?.clipboard
-          if (clipboard?.writeText !== undefined) {
-            clipboard.writeText(text).then(done).catch(() => undefined)
-            return
-          }
-          const area = el('textarea', { class: 'sr-only' })
-          area.value = text
-          document.body.append(area)
-          area.select()
-          try {
-            document.execCommand('copy')
-            done()
-          } finally {
-            area.remove()
-          }
+          })
         },
       },
       icon('copy', 14),

@@ -118,3 +118,21 @@ export function infoBanner(text, tone = 'info', actions = []) {
 export function spinner(text = '加载中…') {
   return el('div', { class: 'loading' }, [el('span', { class: 'spinner', attrs: { 'aria-hidden': 'true' } }), text])
 }
+
+/** 复制文本：优先异步剪贴板，非安全上下文退回隐藏 textarea。返回是否成功。 */
+export function copyToClipboard(text) {
+  const value = String(text ?? '')
+  const clipboard = globalThis.navigator?.clipboard
+  if (clipboard?.writeText !== undefined) return clipboard.writeText(value).then(() => true, () => false)
+  const area = el('textarea', { class: 'sr-only' })
+  area.value = value
+  document.body.append(area)
+  area.select()
+  try {
+    return Promise.resolve(document.execCommand('copy'))
+  } catch {
+    return Promise.resolve(false)
+  } finally {
+    area.remove()
+  }
+}
