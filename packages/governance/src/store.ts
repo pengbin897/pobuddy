@@ -170,6 +170,29 @@ export class GovernanceStore {
         logger('governance.migration_conflict')
       })
     }
+    // 能力注册表随版本增长（如 office.*），而持久化快照只在首次启动时播种，
+    // 老部署升级后缺失项会让内核解析工具路由时以 CAPABILITY_NOT_REGISTERED 拒绝。
+    // 只补缺失名称，不覆盖管理员对既有能力的启停与信任级别调整。
+    const seededCapabilities = seedFactory(nowIso(clock)).capabilities
+    const hasMissing = seededCapabilities.some(
+      (capability) => !store.state.capabilities.some((item) => item.name === capability.name),
+    )
+    if (hasMissing) {
+      const added: string[] = []
+      await store.mutate((state) => {
+        added.length = 0
+        const known = new Set(state.capabilities.map((item) => item.name))
+        for (const capability of seededCapabilities) {
+          if (known.has(capability.name)) continue
+          state.capabilities.push(capability)
+          added.push(capability.name)
+        }
+      })
+      if (added.length > 0) {
+        logger(`governance.capabilities_synced ${added.join(',')}`)
+        await store.audit(capabilitySyncAudit(nowIso(clock), added))
+      }
+    }
     return store
   }
 
@@ -1063,6 +1086,24 @@ function migrationAudit(at: string): AuditEvent {
     evidence: 'strong',
     summary: '治理台账升级到 schema v2：Provider 与模型目录拆分，旧白名单转换为模型可见性',
     detail: { from: 1, to: 2, note: '旧 Provider 无接入地址，已标记停用待管理员补录' },
+    requestId: null,
+  }
+}
+
+function capabilitySyncAudit(at: string, added: readonly string[]): AuditEvent {
+  return {
+    id: newId('aud'),
+    at,
+    actor: { id: 'system', name: 'system', role: 'system' },
+    source: 'system',
+    action: 'system.capability_sync',
+    targetType: 'governance',
+    targetId: null,
+    sessionId: null,
+    result: 'success',
+    evidence: 'strong',
+    summary: `能力注册表补齐新版本内置能力：${added.join(', ')}`,
+    detail: { added: [...added] },
     requestId: null,
   }
 }

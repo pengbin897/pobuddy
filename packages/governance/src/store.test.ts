@@ -75,6 +75,35 @@ describe('治理台账迁移（schema v1 → v2）', () => {
     expect(onDisk['schemaVersion']).toBe(2)
   })
 
+  it('持久化快照缺少新版本内置能力时启动自动补齐，不覆盖已有配置', async () => {
+    const dir = await tempDir()
+    const store = await GovernanceStore.open({ dir, now: () => Date.parse(T0) })
+    expect(store.state.capabilities.some((item) => item.name === 'office.render')).toBe(true)
+    await store.mutate((state) => {
+      // 模拟旧版本快照：office 能力尚未进入种子。
+      const index = state.capabilities.findIndex((item) => item.name === 'office.render')
+      state.capabilities.splice(index, 1)
+      // 管理员对既有能力做的启停调整必须保留。
+      const skillIndex = state.capabilities.findIndex((item) => item.name === 'skill')
+      const skill = state.capabilities[skillIndex]
+      if (skill !== undefined) {
+        state.capabilities[skillIndex] = { ...skill, enabled: false, denyReason: '按需关闭' }
+      }
+    })
+
+    const reopened = await GovernanceStore.open({ dir, now: () => Date.parse(T0) })
+    expect(reopened.state.capabilities.some((item) => item.name === 'office.render')).toBe(true)
+    expect(reopened.state.capabilities.find((item) => item.name === 'skill')).toMatchObject({
+      enabled: false,
+      denyReason: '按需关闭',
+    })
+    expect(reopened.listAudit({ action: 'system.capability_sync' }).total).toBe(1)
+
+    // 补齐结果已落盘，再次启动不再重复同步。
+    const again = await GovernanceStore.open({ dir, now: () => Date.parse(T0) })
+    expect(again.listAudit({ action: 'system.capability_sync' }).total).toBe(1)
+  })
+
   it('快照损坏时重新播种并保留损坏文件副本', async () => {
     const dir = await tempDir()
     await writeFile(join(dir, 'governance.json'), '{ not json', 'utf8')
