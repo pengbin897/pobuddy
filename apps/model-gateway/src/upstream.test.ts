@@ -96,10 +96,10 @@ describe('OpenAiCompatibleUpstream', () => {
   })
 
   it('工具 schema 发上游前包装成 OpenAI 的 {type:"function", function:{...}}', async () => {
-    const bodies: { tools?: unknown }[] = []
+    const bodies: { tools?: unknown; messages?: unknown }[] = []
     const upstream = new OpenAiCompatibleUpstream({
       fetchImpl: async (_input, init) => {
-        bodies.push(JSON.parse(String(init?.body)) as { tools?: unknown })
+        bodies.push(JSON.parse(String(init?.body)) as { tools?: unknown; messages?: unknown })
         return sseResponse([{ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: null }])
       },
     })
@@ -107,17 +107,57 @@ describe('OpenAiCompatibleUpstream', () => {
     await collect(
       upstream.stream({
         ...upstreamRequest(),
+        messages: [
+          {
+            role: 'assistant',
+            content: '',
+            toolCalls: [{ id: 'call-1', name: 'office.render', arguments: '{}' }],
+          },
+          { role: 'tool', content: 'ok', toolCallId: 'call-1' },
+          { role: 'user', content: '继续' },
+        ],
         tools: [{ name: 'office.render', description: '渲染文档', parameters: { type: 'object', properties: {} } }],
       }),
     )
 
     // 内部 schema 没有 type/function 层级；严格的上游会以 422 missing field `type` 拒绝。
+    // 函数名同样按上游规则消毒：点号替换为下划线。
     expect(bodies[0]?.tools).toEqual([
       {
         type: 'function',
-        function: { name: 'office.render', description: '渲染文档', parameters: { type: 'object', properties: {} } },
+        function: { name: 'office_render', description: '渲染文档', parameters: { type: 'object', properties: {} } },
       },
     ])
+    // 历史 tool_calls 里的函数名与工具定义保持一致。
+    const history = bodies[0]?.messages as { tool_calls?: { function: { name: string } }[] }[]
+    expect(history[0]?.tool_calls?.[0]?.function.name).toBe('office_render')
+  })
+
+  it('模型返回线上函数名时还原成内部工具名', async () => {
+    const upstream = new OpenAiCompatibleUpstream({
+      fetchImpl: async () =>
+        sseResponse([
+          {
+            choices: [
+              {
+                index: 0,
+                delta: { tool_calls: [{ index: 0, id: 'call-1', function: { name: 'office_render', arguments: '{}' } }] },
+                finish_reason: 'tool_calls',
+              },
+            ],
+            usage: null,
+          },
+        ]),
+    })
+
+    const chunks = await collect(
+      upstream.stream({
+        ...upstreamRequest(),
+        tools: [{ name: 'office.render', description: '渲染文档', parameters: { type: 'object', properties: {} } }],
+      }),
+    )
+
+    expect(chunks).toContainEqual({ type: 'tool-call', id: 'call-1', name: 'office.render', arguments: '{}' })
   })
 
   it('上游非 2xx 映射为可重试的错误帧', async () => {

@@ -57,6 +57,9 @@ export class OpenAiCompatibleUpstream implements Upstream {
     const providerName = request.route?.providerName ?? this.provider
     // 目录模型 ID 只是网关对外的别名；上游只认 Provider 侧登记的模型 ID。
     const upstreamModel = request.route?.upstreamModel ?? request.route?.modelId ?? request.request.model
+    // 内部工具名允许点号（office.render）；上游函数名只接受 [a-zA-Z0-9_-]，需双向映射。
+    const toolNames = buildToolNameMap(request.tools, request.messages)
+    const wireName = (name: string): string => toolNames.toWire.get(name) ?? name
     const body: Record<string, unknown> = {
       model: upstreamModel,
       messages: request.messages.map((message) => ({
@@ -69,7 +72,7 @@ export class OpenAiCompatibleUpstream implements Upstream {
               tool_calls: message.toolCalls.map((call) => ({
                 id: call.id,
                 type: 'function',
-                function: { name: call.name, arguments: call.arguments },
+                function: { name: wireName(call.name), arguments: call.arguments },
               })),
             }),
       })),
@@ -81,7 +84,7 @@ export class OpenAiCompatibleUpstream implements Upstream {
       // `{type: "function", function: {...}}`，严格实现会以 422 拒绝缺 type 的请求。
       body['tools'] = request.tools.map((tool) => ({
         type: 'function',
-        function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+        function: { name: wireName(tool.name), description: tool.description, parameters: tool.parameters },
       }))
     }
     const maxTokens = request.maxTokens ?? request.request.maxTokens
@@ -156,7 +159,8 @@ export class OpenAiCompatibleUpstream implements Upstream {
       yield {
         type: 'tool-call',
         id: call.id.length > 0 ? call.id : `call_${index}`,
-        name: call.name,
+        // 模型返回的是线上名（office_render），交回内核前还原成内部名（office.render）。
+        name: toolNames.toOriginal.get(call.name) ?? call.name,
         arguments: call.arguments.length > 0 ? call.arguments : '{}',
       }
     }
@@ -194,6 +198,42 @@ export class OpenAiCompatibleUpstream implements Upstream {
     }
     throw lastError instanceof Error ? lastError : new Error(String(lastError))
   }
+}
+
+interface ToolNameMap {
+  /** 内部名 → 线上函数名。 */
+  readonly toWire: Map<string, string>
+  /** 线上函数名 → 内部名。 */
+  readonly toOriginal: Map<string, string>
+}
+
+/**
+ * 内部工具名可能带命名空间点号（office.render）；上游 OpenAI 函数名只接受
+ * `[a-zA-Z0-9_-]` 且 ≤64 字符。此处生成确定性的双向映射，非法字符替换为 `_`，
+ * 冲突时追加序号，保证同一请求内工具定义、历史 tool_calls 与回传帧名称一致。
+ */
+function buildToolNameMap(
+  tools: readonly GatewayToolSchema[] | undefined,
+  messages: readonly GatewayMessage[],
+): ToolNameMap {
+  const toWire = new Map<string, string>()
+  const toOriginal = new Map<string, string>()
+  const names = new Set<string>()
+  for (const tool of tools ?? []) names.add(tool.name)
+  for (const message of messages) for (const call of message.toolCalls ?? []) names.add(call.name)
+  for (const name of names) {
+    const base = name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'tool'
+    let wire = base
+    let suffix = 1
+    while (toOriginal.has(wire)) {
+      suffix += 1
+      const tail = `_${suffix}`
+      wire = `${base.slice(0, 64 - tail.length)}${tail}`
+    }
+    toWire.set(name, wire)
+    toOriginal.set(wire, name)
+  }
+  return { toWire, toOriginal }
 }
 
 async function* parseSse(body: ReadableStream<Uint8Array>): AsyncIterable<Record<string, any>> {
