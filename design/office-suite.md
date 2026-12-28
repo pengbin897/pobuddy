@@ -2,7 +2,7 @@
 
 > 状态：契约冻结于 2026-12-27；O1（产物链）已交付，O5 补充 Spec 存储、`inspect`/`list` 与改稿语义后，
 > O2（PPTX）、O3a（改稿链）、O3b（DOCX/XLSX + chart/image + DLP）已交付；O4 已收敛主题白名单、
-> 并发池、保留期与管理台产物页，预览/S3/视觉反馈仍待外部依赖。
+> 并发池、保留期、管理台产物页与 Spec 降级预览，LibreOffice 高保真预览/S3/视觉反馈仍待外部依赖。
 > 关联：[`端侧APP详细设计.md`](端侧APP详细设计.md) 第 4 章（产物）、[`TODO.md`](TODO.md) T6/T9、
 > [`enterprise-agent-platform-on-dsh.md`](enterprise-agent-platform-on-dsh.md) §5（Capability / Artifact）、
 > [`TODO-office.md`](TODO-office.md)（O 组工作项、O5 契约补章清单）。
@@ -29,7 +29,7 @@
 **非目标（v1 不做）**：
 
 - 不做 Office 文件的「读入 → 编辑 → 回写」既有文档（只做新建与基于 Spec 的改稿）。
-- 不做 LibreOffice/OnlyOffice 在线预览与协同编辑（预览在 M-C 评估）。
+- 不做 LibreOffice/OnlyOffice 协同编辑；高保真预览在 M-C 评估，v1 提供基于 Spec 的降级预览（§10.1）。
 - 不做任意版式（自由画布、任意坐标）。版式由模板 + 槽位决定，模型只填内容。
 - 不做公式、宏、外部链接、远程图片（见 §10）。
 - 不做高合规会话内的 Office 生成（v1 明确不可用，不静默降级）。
@@ -268,7 +268,7 @@
 - `office.inspect` / `office.revise` 只按 `artifactId` 回读：先校验会话归属，再按 `meta.specRef.digest`
   取 Spec；缺 `specRef` 或 Spec 已回收时返回 `OFFICE_SPEC_INVALID`。
 
-## 10. 下载与鉴权（已交付，O1）
+## 10. 下载、预览与鉴权（O1 / O4b）
 
 端侧 `<a download>` 不能加 `x-pobuddy-user`，所以下载走**短期票据**：
 
@@ -289,6 +289,26 @@ GET  /app/api/artifacts/:id/content?ticket=…   # 票据即凭证，不需要�
   MIME 不在白名单（docx/xlsx/pptx/pdf/png/jpeg/webp/text/markdown/csv）时降级 `application/octet-stream`。
 - v1 不支持 `Range`；大文件断点续传不在产物场景内。
 
+### 10.1 Spec 降级预览（O4b）
+
+```
+GET /app/api/artifacts/:id/preview     # 需要 x-pobuddy-user，且是会话 owner
+→ 200 text/html; charset=utf-8        # 自包含 HTML，无脚本
+```
+
+- 只读产物 `meta.specRef` 指向的规范化 Spec，由 `@pobuddy/office-compiler` 的 `previewHtml()` 渲成
+  PPTX 幻灯片 / DOCX 正文 / XLSX 表格；**不解析 OOXML、不调用 LibreOffice**，因此侧车缺失不影响预览与下载。
+- 同会话 `image/png|jpeg|webp` 产物以 `data:` URL 内联，总预算 16 MiB；缺图或超额时显示占位说明，不阻断其余内容。
+- 响应固定 `cache-control: no-store`、`x-content-type-options: nosniff`、`referrer-policy: no-referrer` 与
+  `content-security-policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'`；
+  HTML 内另带同名 CSP meta。端侧放进 `sandbox=""` iframe，脚本与同源访问均被禁止。
+- 权限与会话 owner 一致：非 owner 一律 `ARTIFACT_NOT_FOUND` 404；已过期 `ARTIFACT_EXPIRED` 410。
+- 端侧建会话（`/app/api/sessions`）在 Office 启用、工具执行开关开启且模型 `supportsTools` 时自动声明 7 个 `office.*`，
+  并追加一条精简工作流提示（`begin → write → render`，禁止用 python-docx / python-pptx 代码替代）；
+  专家会话仍以专家版本的工具集与系统提示为准，不隐式追加。
+- **语义边界**：这里的「预览」是内容与结构预览，不等于 OOXML 渲染；CJK 字体、分页、图表细节以下载文件为准。
+  高保真预览（LibreOffice → PDF/缩略图）仍按 M-C 侧车推进。
+
 ## 11. 安全清单
 
 | 面 | 措施 |
@@ -303,6 +323,7 @@ GET  /app/api/artifacts/:id/content?ticket=…   # 票据即凭证，不需要�
 | 内容泄露 | 审计只记 id/大小/耗时/错误码，不记正文；`meta` 只放格式与页数 |
 | 高合规会话 | Office 工具随 `toolRoute` 的容器放置要求一并拒绝（v1 明确「不可用」） |
 | DLP | 生成前对 Spec 文本跑 DLP（M-B 接线）；命中高敏规则直接拒绝并审计 |
+| 预览 XSS | Spec 文本全部 HTML 转义；预览响应带 `default-src 'none'` CSP，端侧 `sandbox=""` iframe，不加载外部资源 |
 
 ## 12. 审计事件
 
@@ -336,13 +357,14 @@ GET  /app/api/artifacts/:id/content?ticket=…   # 票据即凭证，不需要�
 ### M-C（模板 / 预览 / 规模化，3–5 pw）—— 部分交付
 
 - 模板与主题来自治理策略（部署侧白名单，禁止模型自定义主题）；
-- 预览：LibreOffice 侧车（可选，失败不影响下载）生成缩略图；
+- 预览：v1 已提供 Spec 降级预览（§10.1）；LibreOffice 侧车（可选，失败不影响下载）生成 PDF/缩略图仍待外部依赖；
 - 视觉反馈：需模型目录增加 `supportsVision`（当前 `ModelRecord` 无此字段），用 VLM 判断「是否溢出」；
 - Artifact Store 后端扩展（S3/MinIO）；保留策略对齐与管理台产物页已交付，见下方注记；
 - 并发 worker 池（编译进程隔离），`OFFICE_BUSY` 背压。
 
 > 2026-12-27：M-C 的主题白名单、并发池、保留期对齐与管理台产物页已随 O4 落地；
-> LibreOffice 预览、S3/MinIO 与 `supportsVision` 视觉反馈仍未启用，见 [`TODO-office.md`](TODO-office.md) §8。
+> 2026-12-28：Spec 降级预览随 O4b 落地（`/app/api/artifacts/:id/preview`、产物卡「预览」与端侧自动声明 `office.*`）；
+> LibreOffice 高保真预览、S3/MinIO 与 `supportsVision` 视觉反馈仍未启用，见 [`TODO-office.md`](TODO-office.md) §8。
 
 合计 **9–13 pw**（未含产物链 O1 的 1.5 pw，也未含改稿前置的 Spec 持久化与 `office.inspect`/`list`，后者见 [`TODO-office.md`](TODO-office.md) O3a/O5）；若只做「PPTX 演示版」约 2 pw。
 
@@ -355,7 +377,8 @@ GET  /app/api/artifacts/:id/content?ticket=…   # 票据即凭证，不需要�
 | O3a | 跨轮改稿：`parentId` 正确、旧产物仍可下载、跨会话 404、`inspect`/`list` 可用 | `tests/e2e/office-revise.test.ts`（已交付） |
 | O5 | 契约补充：Spec 存储、`inspect`/`list` 工具面、`revise` 语义 | 本文 §5 / §9.1 / §12 |
 | O3b | DOCX/XLSX 生成、公式拒绝、chart/image 限额 | `tests/e2e/office-docs.test.ts`（已交付） |
-| O4 | 模板白名单、预览失败降级、配额与背压、管理台产物页 | 白名单/并发池/保留期/产物页已交付；预览与 S3 待外部依赖 |
+| O4 | 模板白名单、预览失败降级、配额与背压、管理台产物页 | 白名单/并发池/保留期/产物页已交付；LibreOffice 高保真预览与 S3 待外部依赖 |
+| O4b | 对话页自动声明 `office.*`、Spec 降级预览、跨成员 404 | `tests/e2e/office-preview.test.ts`（已交付） |
 
 ## 15. 风险与未决
 
@@ -369,3 +392,5 @@ GET  /app/api/artifacts/:id/content?ticket=…   # 票据即凭证，不需要�
    管理台「能力与路由」页已展示部署工具、漏登记工具与两条失败路径（创建会话 `unknown tools`、
    执行 `CAPABILITY_NOT_REGISTERED`）的修复步骤（2026-12-27）。
 6. **图片/图表的资产来源**：v1 无附件上传，image 版式只能引用同会话已有产物；M-B 视附件能力（T9）进度决定是否开放。
+7. **Spec 预览保真度**：HTML 预览按 Spec 重建，不等同于 OOXML 渲染（字体、分页、图表细节可能有差异）；
+   已通过预览页说明与「以下载文件为准」文案显式告知。高保真需 M-C 的 LibreOffice 侧车。

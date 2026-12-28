@@ -2222,6 +2222,14 @@ select {
   color: var(--slate-400);
 }
 
+.artifact-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.artifact-preview,
 .artifact-download {
   display: inline-flex;
   align-items: center;
@@ -2237,11 +2245,13 @@ select {
   cursor: pointer;
 }
 
+.artifact-preview:hover:not(:disabled),
 .artifact-download:hover:not(:disabled) {
   border-color: var(--slate-300);
   color: var(--slate-900);
 }
 
+.artifact-preview:disabled,
 .artifact-download:disabled {
   cursor: progress;
   opacity: 0.6;
@@ -2676,6 +2686,82 @@ select {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 20px;
+}
+
+/* 产物预览：iframe 无脚本、无同源；服务端另下发 CSP。 */
+.preview-mask {
+  align-items: stretch;
+  padding: 28px;
+}
+
+.preview-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(1100px, 100%);
+  height: min(820px, 100%);
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: #fff;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.5);
+}
+
+.preview-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--slate-150);
+  background: #fff;
+}
+
+.preview-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.preview-modal-title strong {
+  overflow: hidden;
+  font-size: var(--text-sm);
+  color: var(--slate-800);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preview-modal-badge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #e0e7ff;
+  color: #3730a3;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.preview-modal-body {
+  flex: 1;
+  min-height: 0;
+  background: #eef2f7;
+}
+
+.preview-frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #eef2f7;
+}
+
+@media (max-width: 720px) {
+  .preview-mask {
+    padding: 10px;
+  }
+
+  .preview-modal {
+    height: 100%;
+  }
 }
 
 .settings-side {

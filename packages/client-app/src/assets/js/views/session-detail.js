@@ -1018,7 +1018,7 @@ export function createSessionDetailView(ctx, sessionId) {
             el('div', { class: 'step-main' }, [
               el('div', { class: 'step-title' }, tool.tool),
               el('div', { class: 'step-detail' }, [el('span', {}, status.label), detail.length === 0 ? null : el('span', { class: 'mono' }, ` · ${detail}`)]),
-              refs.length === 0 ? null : el('div', { class: 'step-artifacts' }, refs.map((ref) => createArtifactCard(ref, { api: ctx.api }))),
+              refs.length === 0 ? null : el('div', { class: 'step-artifacts' }, refs.map((ref) => createArtifactCard(ref, { api: ctx.api, preview: ctx.meta?.features?.officePreview === true }))),
             ]),
           ]),
         )

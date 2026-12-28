@@ -1,13 +1,15 @@
 import { describeError } from '../core/errors.js'
 import { el } from './dom.js'
 import { icon } from './icons.js'
+import { openHtmlPreview } from './preview.js'
 
 /**
- * 产物卡：工具步骤下的可下载文件。
+ * 产物卡：工具步骤下的可预览、可下载文件。
  *
  * 端侧只拿得到引用（id / name / mime / size），不接触存储路径；点击后先向
  * 控制面换取短期下载票据，再用 `<a download>` 触发浏览器下载。票据 + 会话
- * owner 双重校验由服务端完成，端侧不缓存字节。
+ * owner 双重校验由服务端完成，端侧不缓存字节。Office 产物额外提供预览：
+ * 服务端按 Spec 渲成无脚本 HTML，端侧放进 sandbox iframe。
  */
 
 const KIND_BY_EXT = {
@@ -77,7 +79,7 @@ export function artifactLineageText(meta) {
 
 /**
  * @param {{ id?: unknown, name?: unknown, mime?: unknown, size?: unknown, version?: unknown, parentId?: unknown }} ref
- * @param {{ api: { artifactTicket: (id: string) => Promise<unknown>, artifact?: (id: string) => Promise<unknown> } }} options
+ * @param {{ preview?: boolean, api: { artifactTicket: (id: string) => Promise<unknown>, artifact?: (id: string) => Promise<unknown>, artifactPreview?: (id: string) => Promise<string> } }} options
  */
 export function createArtifactCard(ref, options) {
   const artifactId = String(ref?.id ?? '')
@@ -152,6 +154,45 @@ export function createArtifactCard(ref, options) {
     [icon('download', 13), el('span', {}, '下载')],
   )
 
+  const previewable =
+    options.preview === true &&
+    (kind.badge === 'DOCX' || kind.badge === 'PPTX' || kind.badge === 'XLSX') &&
+    typeof options.api?.artifactPreview === 'function'
+  const preview = previewable
+    ? el(
+        'button',
+        {
+          type: 'button',
+          class: 'artifact-preview',
+          attrs: { 'aria-label': `预览 ${displayName}` },
+          onClick: async () => {
+            if (busy) return
+            busy = true
+            preview.disabled = true
+            download.disabled = true
+            hint.textContent = ''
+            hint.className = 'artifact-hint'
+            try {
+              const html = await options.api.artifactPreview(artifactId)
+              if (typeof html !== 'string' || html.length === 0) {
+                throw Object.assign(new Error('预览内容为空'), { code: 'ARTIFACT_PREVIEW_EMPTY' })
+              }
+              openHtmlPreview({ title: displayName, badge: kind.badge, html })
+            } catch (error) {
+              const described = describeError(error)
+              hint.textContent = described.message ?? '预览失败，请稍后重试'
+              hint.className = 'artifact-hint is-error'
+            } finally {
+              busy = false
+              preview.disabled = false
+              download.disabled = false
+            }
+          },
+        },
+        [icon('eye', 13), el('span', {}, '预览')],
+      )
+    : null
+
   return el('div', { class: 'artifact' }, [
     el('div', { class: 'artifact-card' }, [
       el('span', { class: `artifact-badge is-${kind.tone}`, attrs: { 'aria-hidden': 'true' } }, kind.badge),
@@ -162,7 +203,7 @@ export function createArtifactCard(ref, options) {
         ]),
         el('div', { class: 'artifact-meta' }, `${kind.label} · ${formatBytes(ref?.size)}`),
       ]),
-      download,
+      el('div', { class: 'artifact-actions' }, [preview, download].filter((node) => node !== null)),
     ]),
     lineage,
     hint,

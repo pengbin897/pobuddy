@@ -80,6 +80,11 @@ const ITEMS: readonly AcceptanceItem[] = [
     file: 'packages/governance/src/service.test.ts',
   },
   {
+    id: 'O4b',
+    title: '对话页 Office 闭环：自动声明 office.*、Spec 预览、跨成员 404',
+    file: 'tests/e2e/office-preview.test.ts',
+  },
+  {
     id: 'X2',
     title: '四维配额出口强制：session > member > model > org、429 + retry-after、用量结算',
     file: 'tests/e2e/quota-gateway.test.ts',

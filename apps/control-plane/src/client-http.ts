@@ -190,6 +190,8 @@ export interface ClientGovernance {
     readonly via: 'ticket' | 'session'
   }): Promise<void>
   isReadOnly(): boolean
+  /** 工具执行功能开关；关闭时端侧不能为会话自动声明工具。 */
+  toolExecutionEnabled(): boolean
 }
 
 export interface ClientHttpOptions {
@@ -203,6 +205,17 @@ export interface ClientHttpOptions {
   readonly artifacts?: {
     readonly store: ArtifactStore
     readonly tickets: ArtifactTicketSigner
+  }
+  /**
+   * Office 工具与 Spec 预览：启用时端侧建会话自动声明这些工具，
+   * 并允许 owner 读取产物预览（只返回 HTML，不暴露存储路径）。
+   */
+  readonly office?: {
+    readonly toolNames: readonly string[]
+    readonly preview: (input: {
+      readonly sessionId: string
+      readonly artifactId: string
+    }) => Promise<{ readonly html: string; readonly title: string; readonly kind: string; readonly version: number }>
   }
   readonly logger?: (line: string) => void
 }
@@ -238,6 +251,16 @@ const MAX_PAGE = 100
 const MAX_ENTRY_PAGE = 100
 const TITLE_SCAN = 200
 
+/**
+ * Office 会话提示（dsh `skill-office` 的精简替代）：工具声明之外再给模型一条
+ * 明确的工作流，避免它把「生成文档」理解成输出 python-docx / python-pptx 代码。
+ */
+const OFFICE_AGENT_GUIDE = [
+  '当用户要求生成 PowerPoint、Word 或 Excel 文档（如汇报材料、通知、统计表）时，优先使用 office.* 工具直接产出可下载文件：',
+  'office.begin 建草稿 → office.write 用 JSON Pointer 填内容 → office.render 生成产物，按 lint 反馈修正。',
+  '不要输出 python-docx / python-pptx / openpyxl 代码；没有 artifactId 时不要声称文件已经生成。',
+].join('')
+
 /** 标题派生缓存：同一 store 上按会话缓存，避免列表反复扫条目。 */
 const titleCache = new WeakMap<SessionStore, Map<string, string>>()
 
@@ -272,6 +295,8 @@ export async function handleClientApi(
         features: {
           attachments: false,
           artifacts: options.artifacts !== undefined,
+          office: options.office !== undefined,
+          officePreview: options.office !== undefined,
           execHost: false,
           approvals: false,
           multiUser: false,
@@ -284,7 +309,7 @@ export async function handleClientApi(
       })
     }
 
-    const artifactMatch = /^\/app\/api\/artifacts\/([^/]+)(?:\/(ticket|content))?$/.exec(path)
+    const artifactMatch = /^\/app\/api\/artifacts\/([^/]+)(?:\/(ticket|content|preview))?$/.exec(path)
     if (artifactMatch !== null) return await handleArtifactRoute(req, res, url, options, artifactMatch)
 
     const member = requireMember(req, options)
@@ -506,8 +531,26 @@ export async function handleClientApi(
           if (!skills.some((item) => item.id === skill.id)) skills.push(skill)
         }
         const tools: string[] = expert === null ? [] : [...expert.version.config.tools]
-        if (skills.length > 0 && !tools.includes('skill')) tools.push('skill')
         const model = expert === null ? requestModel : expert.version.config.modelId
+        let systemPrompt = expert === null ? undefined : expert.version.config.systemPrompt
+        // 对话页不提供工具选择：Office 已启用时，为支持工具调用的模型自动声明，
+        // 让模型直接生成文档而不是输出 python-docx 代码。功能开关关闭时不加，
+        // 避免把「工具执行被禁用」变成建会话失败。
+        if (expert === null && options.office !== undefined && options.governance.toolExecutionEnabled()) {
+          const supportsTools = options.governance
+            .listMemberModels(member.id)
+            .models.some((item) => item.id === model && item.supportsTools)
+          if (supportsTools) {
+            for (const tool of options.office.toolNames) {
+              if (!tools.includes(tool)) tools.push(tool)
+            }
+            // 只登记部分 office.* 时不要给完整工作流提示，避免引用未声明的工具。
+            if (['office.begin', 'office.write', 'office.render'].every((tool) => options.office?.toolNames.includes(tool))) {
+              systemPrompt = OFFICE_AGENT_GUIDE
+            }
+          }
+        }
+        if (skills.length > 0 && !tools.includes('skill')) tools.push('skill')
         const title = rawTitle.length > 0 ? rawTitle.slice(0, 60) : expert?.profile.displayName
         const summary = await options.plane.createSession({
           owner: member.id,
@@ -515,7 +558,7 @@ export async function handleClientApi(
             model,
             cwd: options.workspace,
             tools,
-            ...(expert === null ? {} : { systemPrompt: expert.version.config.systemPrompt }),
+            ...(systemPrompt === undefined ? {} : { systemPrompt }),
           },
           ...(title === undefined ? {} : { title }),
           ...(expert === null ? {} : { expert: { id: expert.profile.id, version: expert.version.version } }),
@@ -640,6 +683,30 @@ async function handleArtifactRoute(
         token: issued.token,
         url: issued.url,
       })
+    }
+
+    if (action === 'preview') {
+      if (req.method !== 'GET') throw new PobuddyError('ARTIFACT_BAD_REQUEST', 'use GET for artifact preview')
+      const office = options.office
+      if (office === undefined) throw new PobuddyError('ARTIFACT_NOT_FOUND', 'office preview is not configured')
+      const member = requireMember(req, options)
+      const record = await loadOwnedArtifact(artifactId, member, options)
+      if (record.status === 'deleted') throw new PobuddyError('ARTIFACT_NOT_FOUND', 'artifact not found')
+      if (record.status !== 'available') throw new PobuddyError('ARTIFACT_EXPIRED', 'artifact is no longer available')
+      const preview = await office.preview({ sessionId: record.sessionId, artifactId })
+      const html = Buffer.from(preview.html, 'utf8')
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': String(html.byteLength),
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+        'content-security-policy':
+          "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'",
+      })
+      res.end(html)
+      log(`app.artifact.preview ${artifactId} member=${member.id} kind=${preview.kind} version=${preview.version}`)
+      return true
     }
 
     if (req.method !== 'GET') throw new PobuddyError('ARTIFACT_BAD_REQUEST', 'use GET to download artifact content')

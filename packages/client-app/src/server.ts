@@ -33,6 +33,7 @@ const ASSET_FILES: readonly string[] = [
   'js/ui/dom.js',
   'js/ui/icons.js',
   'js/ui/artifact.js',
+  'js/ui/preview.js',
   'js/ui/menu.js',
   'js/ui/market.js',
   'js/ui/composer.js',

@@ -8,14 +8,14 @@
 
 在此之上已落地**管理控制台 v1 与治理域台账**（阶段 3 主线）：RBAC、策略版本化、DLP/egress 检查、配额令牌桶、审批 fail-closed、只读投影、审计查询与 SIEM 导出，以及 14 个板块的 Web 管理台（含连接器 / MCP 与专家 / Agent）。
 端侧以 **WebUI 测试形态**同源托管在 `/app`（默认关闭；Electron 壳只提供窗口与安全基线，加载同一地址），覆盖 [`design/端侧APP详细设计.md`](design/端侧APP详细设计.md) 第 2 章会话工作台与第 7 章全局状态；设备准入、OIDC、附件与产物、本机执行端、会话内审批未启用，见 T9；端侧入口与浏览器入口未分离的暴露面问题见 T10。
-尚未落地的部分：阶段 2 执行面（容器/Managed Worker 路由调度，含技能脚本沙箱）、模型短期票据（T8 剩余项）、provider 凭证入 Vault、产物对象存储的 S3/MinIO 后端与 Office 预览侧车；连接器 / 专家 / 技能包已按组交付，四维配额已在网关出口强制（X2），产物旁路存储、下载链路与 PPTX/DOCX/XLSX 生成、跨轮改稿已交付（见「产物链与 Office 文档」），残余项见 [`design/TODO-agent-capabilities.md`](design/TODO-agent-capabilities.md) 与 [`design/TODO-office.md`](design/TODO-office.md)。
+尚未落地的部分：阶段 2 执行面（容器/Managed Worker 路由调度，含技能脚本沙箱）、模型短期票据（T8 剩余项）、provider 凭证入 Vault、产物对象存储的 S3/MinIO 后端与 Office 高保真预览侧车（Spec 降级预览已交付）；连接器 / 专家 / 技能包已按组交付，四维配额已在网关出口强制（X2），产物旁路存储、下载链路与 PPTX/DOCX/XLSX 生成、跨轮改稿已交付（见「产物链与 Office 文档」），残余项见 [`design/TODO-agent-capabilities.md`](design/TODO-agent-capabilities.md) 与 [`design/TODO-office.md`](design/TODO-office.md)。
 
 ## 一条命令验收
 
 ```bash
 pnpm install
 pnpm verify:m1      # 逐条跑 M1 验收矩阵并打印 PASS/FAIL
-pnpm test           # 全量测试（250 项通过 / 3 项跳过；配置 POBUDDY_TEST_MYSQL_URL 后 253 项通过）
+pnpm test           # 全量测试（281 项通过 / 3 项跳过；配置 POBUDDY_TEST_MYSQL_URL 后 284 项通过）
 pnpm typecheck      # 全量类型检查
 pnpm check:dsh      # DSH 依赖面校验（升级前必跑）
 ```
@@ -83,11 +83,14 @@ docker compose down           # 数据保留在 mysql-data / pobuddy-data 卷
 
 更新已部署服务器时，不需要手动 `git pull` + `docker compose build`。仓库内的 `scripts/deploy-server.sh` 从本机通过 SSH 完成：快进拉取 `origin/master` → 重建 control-plane / model-gateway 镜像 → 用 `--no-deps` 只重建两个应用容器 → 只读健康检查 → 失败自动回滚。脚本不执行任何数据库命令，不重启 MySQL，也不删除或重建数据卷。
 
-前提：改动已 push 到 `origin/master`；服务器上的部署目录工作区干净；本机可用 SSH 登录服务器（密钥，或 `expect`/`sshpass` + 密码）。默认目标为 `root@172.29.255.143:/opt/pobuddy`，可用环境变量覆盖。
+前提：改动已 push 到 `origin/master`；服务器上的部署目录工作区干净；本机可用 SSH 登录服务器（默认密钥 `~/tencloud.pem`，或 `expect`/`sshpass` + 密码）。默认目标为 `ubuntu@122.51.41.66:/home/ubuntu/pobuddy`，可用环境变量覆盖。
 
 ```bash
-# 默认部署 root@172.29.255.143:/opt/pobuddy 的 origin/master
+# 默认部署 ubuntu@122.51.41.66:/home/ubuntu/pobuddy 的 origin/master（密钥 ~/tencloud.pem）
 bash scripts/deploy-server.sh
+
+# 使用其它密钥
+DEPLOY_KEY=/path/to/key bash scripts/deploy-server.sh
 
 # 密码方式（需要 expect 或 sshpass；长期建议配 SSH 密钥）
 DEPLOY_PASSWORD='***' bash scripts/deploy-server.sh
@@ -99,12 +102,13 @@ DEPLOY_FORCE=1 bash scripts/deploy-server.sh
 DEPLOY_LOCAL=1 bash scripts/deploy-server.sh
 ```
 
-可用环境变量：`DEPLOY_HOST` / `DEPLOY_USER` / `DEPLOY_DIR` / `DEPLOY_BRANCH` / `DEPLOY_PASSWORD` / `DEPLOY_FORCE` / `DEPLOY_LOCAL`。
+可用环境变量：`DEPLOY_HOST` / `DEPLOY_USER` / `DEPLOY_DIR` / `DEPLOY_BRANCH` / `DEPLOY_KEY` / `DEPLOY_PASSWORD` / `DEPLOY_SUDO` / `DEPLOY_FORCE` / `DEPLOY_LOCAL`。
 
+- 测试机 `ubuntu` 账号不在 docker 组，脚本默认 `DEPLOY_SUDO=1`，在服务器侧通过免密 `sudo -n docker` 调用 Docker；账号已在 docker 组时设 `DEPLOY_SUDO=0`。
 - 部署前校验 MySQL 容器存在且 healthy；`--no-deps` 保证更新过程不启动、停止或重建 MySQL。
 - 构建阶段包含 `pnpm typecheck` 与镜像构建，失败时运行中的容器不受影响。
 - 健康检查全部只读（控制面 `/healthz`、`/app/api/meta`，网关 `/healthz`），不做登录、不写审计；任一检查失败会用部署前镜像自动回滚。
-- 成功后把 commit 与镜像 ID 记录到 `/var/lib/pobuddy-deploy/last-deploy`，同版本重复执行会直接跳过；每次部署保留 `pobuddy-control-plane:rollback-<时间戳>` / `pobuddy-model-gateway:rollback-<时间戳>` 标签，磁盘紧张时手动清理旧标签即可。
+- 成功后把 commit 与镜像 ID 记录到 `~/.local/state/pobuddy-deploy/last-deploy`，同版本重复执行会直接跳过；每次部署保留 `pobuddy-control-plane:rollback-<时间戳>` / `pobuddy-model-gateway:rollback-<时间戳>` 标签，磁盘紧张时手动清理旧标签即可。
 
 MySQL 集成测试（无 MySQL 时自动跳过）：
 
@@ -282,10 +286,10 @@ curl -sX POST localhost:8787/app/api/experts/draft \
 - **界面**：管理台「执行面 → 专家 / Agent」支持创建/编辑/发布/下架/授权/排序/删除与版本历史；端侧「专家」页支持广场/我的、领域筛选与分页、详情、使用专家创建会话、描述生成草稿。
 - **验收**：`tests/e2e/experts.test.ts`（4）、`packages/governance/src/service.test.ts` 专家段（6），纳入 `pnpm verify:m1` 的 `E1–E8` 行。
 
-## 产物链与 Office 文档（O1–O3 已交付 / O4 部分）
+## 产物链与 Office 文档（O1–O3 已交付 / O4 部分，含 Spec 预览）
 
 工具生成的文件不再塞进 `tool.result` 摘要，而是写入 **Artifact Store**（内容寻址），
-结果里只留引用 `artifactRefs`；端侧渲染产物卡，点「下载」先换短期票据再取字节。
+结果里只留引用 `artifactRefs`；端侧渲染产物卡，点「预览」看 Spec 降级视图，点「下载」先换短期票据再取字节。
 完整契约（Spec v1、编译器、lint、限额、安全清单）见 [`design/office-suite.md`](design/office-suite.md)。
 
 ```bash
@@ -307,6 +311,12 @@ curl -sX POST localhost:8787/sessions -H 'content-type: application/json' \
 
 - **模型只写 Spec**：`office.begin` 建草稿 → `office.write` 用 JSON Pointer 补丁填 `slides` / `blocks` /
   `sheets` → `office.validate` 自检 → `office.render` 编译成 OOXML 并落产物卡。模型不接触 XML、坐标与文件名。
+- **对话页直连**：同时设置 `POBUDDY_TOOLS=office` 与 `POBUDDY_APP_UI_ENABLED=1` 时，端侧建会话会为支持工具调用的模型
+  自动声明 7 个 `office.*`，并追加一条精简工作流提示（`begin → write → render`，禁止用 python-docx / python-pptx 代码替代）；
+  用户不需要再手工传 `tools`，模型也不会退化成只输出生成代码。
+- **预览降级**：产物卡的「预览」调用 `GET /app/api/artifacts/:id/preview`，服务端按 Spec 渲成自包含 HTML
+  （无脚本、无外部资源、同会话图片以 data URL 内联），端侧放进 `sandbox=""` iframe。版式与字体以下载文件为准；
+  LibreOffice 高保真预览仍按 O4 侧车跟踪。
 - **确定性**：固定 zip 条目顺序、固定 `mtime`、不写时间戳；同一 Spec + 同一编译器版本 → 同一 `sha256`。
   重复 `render` 在同一去重键下直接返回首次产物。
 - **改稿链**：`office.inspect` 读大纲、`office.list` 找回最近产物、`office.revise` 按补丁重编译；
@@ -317,14 +327,16 @@ curl -sX POST localhost:8787/sessions -H 'content-type: application/json' \
 - **安全**：能力/工具/审批/审计四道闸门同样生效；高合规会话随 `toolRoute` 拒绝；生成前跑 DLP 预检，
   审计只记元数据（`artifact.create` / `office.render.failed` / `office.revise`），不记正文。
 - **O4 现状**：主题白名单、编译并发池（`OFFICE_BUSY` 结构化背压，HTTP 429 + `retry-after`）、治理保留期下发、
-  管理台产物页（`/admin/api/artifacts` 展示 Store 实况与最近产物，执行清理同步 `purgeExpired()`）与未注册能力引导已落地；
-  LibreOffice 预览、S3/MinIO 后端与 VLM 视觉反馈仍待外部依赖，见
+  管理台产物页（`/admin/api/artifacts` 展示 Store 实况与最近产物，执行清理同步 `purgeExpired()`）、未注册能力引导与
+  Spec 降级预览已落地；LibreOffice 高保真预览、S3/MinIO 后端与 VLM 视觉反馈仍待外部依赖，见
   [`design/TODO-office.md`](design/TODO-office.md) §8。
 - **验收**：`tests/e2e/office-pptx.test.ts`（3）、`tests/e2e/office-revise.test.ts`（2）、
-  `tests/e2e/office-docs.test.ts`（4）、`packages/office-compiler/src/office.test.ts`（8），
-  纳入 `pnpm verify:m1` 的 `O2` / `O2a` / `O3a` / `O3b` / `O4` / `O4a` 行。
-- **产物下载**：`GET /app/api/artifacts/:id` 元数据、`POST /ticket` 换短期票据、`GET /content?ticket=` 下载；
-  权限只随会话 owner，非 owner 一律 404。`tests/e2e/artifacts.test.ts`（2）对应 `O1` 行。
+  `tests/e2e/office-docs.test.ts`（4）、`tests/e2e/office-preview.test.ts`（2）、
+  `packages/office-compiler/src/office.test.ts`（9），
+  纳入 `pnpm verify:m1` 的 `O2` / `O2a` / `O3a` / `O3b` / `O4` / `O4a` / `O4b` 行。
+- **产物下载与预览**：`GET /app/api/artifacts/:id` 元数据、`POST /ticket` 换短期票据、`GET /content?ticket=` 下载；
+  `GET /app/api/artifacts/:id/preview` 返回 Office 产物的无脚本 HTML 预览；
+  权限只随会话 owner，非 owner 一律 404。`tests/e2e/artifacts.test.ts`（2）与 `tests/e2e/office-preview.test.ts`（2）分别对应 `O1` / `O4b` 行。
 
 
 ## 端侧形态（WebUI 测试形态 + Electron 壳）
@@ -342,7 +354,7 @@ POBUDDY_APP_UI_ENABLED=1 pnpm dev
 
 控制面默认监听 `0.0.0.0`（`pnpm dev*` 与 Compose 都是），Compose 又把 `8787` 发布到宿主机全部网卡，所以开启 `/app` 后同一局域网即可打开 `http://<本机IP>:8787/app`。不需要外部访问时用 `POBUDDY_HOST=127.0.0.1` 收回回环，或把 Compose 端口映射改成 `127.0.0.1:8787:8787`；`/app` 不构成认证，不要暴露到公网。
 
-- **已覆盖**：会话列表（我的/归档、状态筛选、游标分页）、新建会话（按 Provider 分组，只展示已授权且就绪的模型）、会话详情（attach 续传与断线重连、提交/取消、归档/恢复、运行状态与用量徽标、已挂载资源侧栏、turn 失败以 `system.notice` 呈现）、技能页（全部/已挂载筛选、详情、挂载到已有/新会话、卸载、升级提示）、连接器页（全部/已连接筛选、工具清单与本人断开）、只读降级与全局只读横幅、设置页。
+- **已覆盖**：会话列表（我的/归档、状态筛选、游标分页）、新建会话（按 Provider 分组，只展示已授权且就绪的模型）、会话详情（attach 续传与断线重连、提交/取消、归档/恢复、运行状态与用量徽标、已挂载资源侧栏、turn 失败以 `system.notice` 呈现）、Office 产物卡预览与下载（需 `POBUDDY_TOOLS=office`）、技能页（全部/已挂载筛选、详情、挂载到已有/新会话、卸载、升级提示）、连接器页（全部/已连接筛选、工具清单与本人断开）、只读降级与全局只读横幅、设置页。
 - **未启用**：设备准入与证书、OIDC、附件上传、本机执行端、会话内审批、多人协作。界面与设置页显式标注「未启用」，欠账见 [`design/TODO.md`](design/TODO.md) T9。
 - **Electron 壳**（窗口基线、单实例、同源导航与外链拦截、渲染进程隔离；加载服务端 `/app`，不内置本地页面，**需服务端同时开启 `POBUDDY_APP_UI_ENABLED`**）：
 
@@ -406,7 +418,7 @@ POBUDDY_APP_URL=http://<控制面地址>:8787/app pnpm desktop:dev # 远程控�
 | `packages/durable-task` | 任务状态机、检查点、启动扫描续跑、重试策略 | §3.1 第 4 条、§3.5 |
 | `packages/exec-host` | ExecHost 抽象 + 进程内实现 + WS 远程实现 + Worker 帧协议 | §3.3、§3.4 |
 | `packages/artifact-store` | 产物旁路存储：内容寻址、append-only 索引、保留期/配额/清理；内存与文件后端 | §3.6、[`office-suite.md`](design/office-suite.md) §9 |
-| `packages/office-compiler` | 纯 TS OOXML 编译器：确定性 zip、Spec 校验/lint、PPTX 8 版式、DOCX 6 块、XLSX 多表；无第三方运行时 | [`office-suite.md`](design/office-suite.md) §6 |
+| `packages/office-compiler` | 纯 TS OOXML 编译器：确定性 zip、Spec 校验/lint、PPTX 8 版式、DOCX 6 块、XLSX 多表、Spec→HTML 降级预览；无第三方运行时 | [`office-suite.md`](design/office-suite.md) §6 / §10.1 |
 | `packages/dsh-kernel` | **唯一** import `@deepseek-ai/dsh-*` 之处：内核组合、网关适配器、agent 作用域、LRU 逐出 | §3.2、§6 |
 | `apps/model-gateway` | 唯一出模型口：凭证存储、NDJSON 流、限流、取消传播 | §3.2、§3.4 |
 | `apps/control-plane` | HTTP API、Attach WS（续传/只读/inbox）、运行时装配、冷启动恢复 | §3.7、§4 |

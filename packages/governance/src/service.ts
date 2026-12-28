@@ -2447,6 +2447,11 @@ export class GovernanceService {
     return this.store.state.system.degraded === 'read-only'
   }
 
+  /** 工具执行开关：端侧自动声明工具前先看它，避免功能关闭时建会话失败。 */
+  toolExecutionEnabled(): boolean {
+    return this.store.state.system.featureFlags['tools.execute'] !== false
+  }
+
   /** WebUI 测试形态的测试账号；仅开发令牌开启时可用。 */
   clientAccounts(): { id: string; name: string; role: AdminRole }[] {
     if (!this.options.devTokens) return []

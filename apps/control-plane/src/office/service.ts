@@ -5,6 +5,7 @@ import {
   compileSpec,
   DEFAULT_THEME,
   lintSpec,
+  previewHtml,
   sha256Hex as specSha256,
   validateSpec,
   type CompileResult,
@@ -92,6 +93,14 @@ export interface RenderOptions {
   readonly version?: number
   readonly revision?: number
   readonly tool?: string
+}
+
+/** Spec 预览：不解析 OOXML，只把已落库的规范化 Spec 渲成自包含 HTML。 */
+export interface PreviewResult {
+  readonly html: string
+  readonly title: string
+  readonly kind: OfficeKind
+  readonly version: number
 }
 
 interface Draft {
@@ -584,6 +593,34 @@ export class OfficeService {
     }
   }
 
+  /**
+   * 产物预览：只读 `meta.specRef` 指向的 Spec，渲成无脚本 HTML。
+   *
+   * 预览是「降级视图」：不解析 OOXML、不调用 LibreOffice，因此不会因为外部
+   * 转换器缺失而影响下载；同会话图片以 data URL 内联，缺图时保留占位说明。
+   */
+  async preview(input: { sessionId: string; artifactId: string }): Promise<PreviewResult> {
+    const record = await this.loadOwnedArtifact(input.sessionId, input.artifactId)
+    if (record.status !== 'available') {
+      throw new PobuddyError(
+        record.status === 'expired' ? 'ARTIFACT_EXPIRED' : 'ARTIFACT_NOT_FOUND',
+        record.status === 'expired' ? 'artifact expired; generate it again' : 'artifact not found',
+      )
+    }
+    const kind = kindOf(record)
+    const ref = specRefOf(record)
+    if (kind === undefined || ref === undefined) {
+      throw new PobuddyError('OFFICE_SPEC_INVALID', 'artifact does not carry an Office spec')
+    }
+    const spec = await this.loadSpec(ref.digest)
+    return {
+      html: previewHtml(spec, { images: await this.resolvePreviewImages(spec, input.sessionId) }),
+      title: spec.title,
+      kind,
+      version: versionOf(record),
+    }
+  }
+
   async list(input: { sessionId: string; limit?: number }): Promise<Record<string, unknown>> {
     const limit = Number.isInteger(input.limit) && (input.limit ?? 0) > 0 ? Math.min(50, input.limit ?? 10) : 10
     const records = await this.store.listBySession(input.sessionId)
@@ -844,6 +881,31 @@ export class OfficeService {
       }
     }
     return { assets, issues }
+  }
+
+  /** 预览用图片：仅同会话、已就绪且 MIME 白名单内的产物，总预算 16 MiB。 */
+  private async resolvePreviewImages(spec: OfficeSpec, sessionId: string): Promise<Record<string, string>> {
+    if (spec.kind !== 'pptx') return {}
+    const images: Record<string, string> = {}
+    let budget = 16 * 1024 * 1024
+    for (const slide of spec.slides) {
+      if (slide.layout !== 'image') continue
+      const blobId = slide.image.blobId
+      if (images[blobId] !== undefined) continue
+      const record = await this.store.get(blobId)
+      if (record === undefined || record.sessionId !== sessionId || record.status !== 'available') continue
+      const mime = record.mime.split(';')[0]?.trim().toLowerCase() ?? ''
+      if (!IMAGE_MIMES.has(mime) || record.size > budget) continue
+      try {
+        const loaded = await this.store.read(blobId)
+        if (loaded.bytes.byteLength > budget) continue
+        budget -= loaded.bytes.byteLength
+        images[blobId] = `data:${mime};base64,${Buffer.from(loaded.bytes).toString('base64')}`
+      } catch {
+        // 预览缺图不阻断：渲染器会显示占位说明。
+      }
+    }
+    return images
   }
 
   private async loadOwnedArtifact(sessionId: string, artifactId: string): Promise<ArtifactRecord> {

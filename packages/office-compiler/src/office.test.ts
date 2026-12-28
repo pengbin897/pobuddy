@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { inflateRawSync } from 'node:zlib'
-import { canonicalJson, compileSpec, sha256Hex, validateSpec, writeZip } from './index.ts'
+import { canonicalJson, compileSpec, previewHtml, sha256Hex, validateSpec, writeZip } from './index.ts'
 
 function unzipEntry(bytes: Uint8Array, path: string): Buffer {
   const buffer = Buffer.from(bytes)
@@ -184,5 +184,72 @@ describe('office-compiler', () => {
     const text = unzipEntry(bytes, 'ppt/charts/chart1.xml').toString('utf8')
     expect(text).toContain('<c:barChart>')
     expect(text).not.toContain('externalData')
+  })
+
+  it('Spec 预览覆盖三种格式、转义文本且不引入脚本', () => {
+    const pptx = previewHtml(
+      {
+        specVersion: 1,
+        kind: 'pptx',
+        title: '预览 <PPT>',
+        slides: [
+          { layout: 'cover', title: '封面 & 标题', subtitle: '副标题' },
+          { layout: 'bullets', title: '要点', bullets: [{ text: 'A < B', emphasis: true }, { text: '缩进', level: 1 }] },
+          { layout: 'table', title: '表格', columns: ['列'], rows: [['<script>alert(1)</script>']] },
+          {
+            layout: 'chart',
+            title: '趋势',
+            chart: { type: 'line', categories: ['7月', '8月'], series: [{ name: '案件量', values: [120, 98] }] },
+          },
+          { layout: 'image', title: '图片', image: { blobId: 'art-image', alt: '现场图' } },
+        ],
+      },
+      { images: { 'art-image': 'data:image/png;base64,AAAA' } },
+    )
+    expect(pptx).toContain('<!doctype html>')
+    expect(pptx).toContain('Content-Security-Policy')
+    expect(pptx).not.toContain('<script>')
+    expect(pptx).toContain('封面 &amp; 标题')
+    expect(pptx).toContain('A &lt; B')
+    expect(pptx).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
+    expect(pptx).toContain('data:image/png;base64,AAAA')
+    expect(pptx).toContain('alt="现场图"')
+    expect(previewHtml({ specVersion: 1, kind: 'pptx', title: '缺图', slides: [{ layout: 'image', title: '图', image: { blobId: 'art-missing' } }] })).toContain(
+      'art-missing',
+    )
+
+    const docx = previewHtml({
+      specVersion: 1,
+      kind: 'docx',
+      title: '通知',
+      blocks: [
+        { type: 'heading', level: 1, text: '一、总体态势' },
+        { type: 'paragraph', text: '第一段\n第二段' },
+        { type: 'quote', text: '引用' },
+      ],
+    })
+    expect(docx).toContain('一、总体态势')
+    expect(docx).toContain('第一段\n第二段')
+    expect(docx).toContain('blockquote')
+
+    const xlsx = previewHtml({
+      specVersion: 1,
+      kind: 'xlsx',
+      title: '统计',
+      sheets: [
+        {
+          name: '月度',
+          freezeHeader: true,
+          columns: [
+            { header: '月份', type: 'text' },
+            { header: '案件量', type: 'number' },
+          ],
+          rows: [['7月', 120]],
+        },
+      ],
+    })
+    expect(xlsx).toContain('冻结表头')
+    expect(xlsx).toContain('7月')
+    expect(xlsx).toContain('class="num"')
   })
 })

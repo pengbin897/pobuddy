@@ -1,5 +1,6 @@
 export * from './types.ts'
 export * from './canonical.ts'
 export * from './compile.ts'
+export * from './preview.ts'
 export * from './validate.ts'
 export * from './zip.ts'

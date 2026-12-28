@@ -17,6 +17,7 @@
 | 能力 | 用户可见形态 | 完成度 | 说明 |
 |---|---|---|---|
 | 产物下载 | 会话内产物卡 → 换取票据 → 下载 | 交付 | Artifact Store + HMAC 票据 + 会话 owner 校验 + `artifact.download` 审计 |
+| Office 预览 | 产物卡「预览」→ 无脚本 HTML | 交付（降级） | 按 Spec 渲染；同会话图片内联；LibreOffice 高保真预览仍 blocked |
 | 工具产物引用 | `tool.result.artifactRefs` | 交付 | 内核暂存 → 投影 → 端侧产物卡 |
 | Office 生成 | `office.begin/write/validate/render` → 产物卡 | 交付 | PPTX 8 版式、DOCX 6 块、XLSX 多表；确定性 digest、lint 自修复、公式拒绝 |
 | 跨轮改稿 | `office.inspect/list` + `office.revise` → v2 徽标 | 交付 | Spec 旁路存储、`parentId`/`version` 链、旧产物保留、跨会话 404 |
@@ -44,11 +45,16 @@
 | O2 | PPTX 编译器（8 版式 + 主题）、lint 引擎、`office.begin/write/validate/render` | O1 | 3–4 pw | done |
 | O3a | Spec 持久化、`office.inspect` / `office.list`、`office.revise` 改稿链、版本徽标 | O2、O5 | 2–2.5 pw | done |
 | O3b | DOCX/XLSX、chart/image 版式、DLP 预检 | O2 | 2–2.5 pw | done |
-| O4 | 模板/主题白名单、预览降级、视觉反馈、S3/MinIO、并发池、保留期统一、管理台产物页 | O3a/O3b | 3–5 pw | blocked（4/7 done） |
+| O4 | 模板/主题白名单、预览降级、视觉反馈、S3/MinIO、并发池、保留期统一、管理台产物页 | O3a/O3b | 3–5 pw | blocked（5/7 done） |
+| O4b | 对话页直连与 Spec 降级预览：自动声明 `office.*`、`/preview`、产物卡预览 | O2/O4 | 1 pw | done |
 | O5 | 契约补章：Spec 存储、inspect/list 工具面、revise 语义、保留期口径 | — | 0.5 pw | done |
-| **合计** | | | **12–16 pw** | **5/6 done，O4 blocked（4/7）** |
+| **合计** | | | **13–17 pw** | **7/8 done，O4 blocked（5/7）** |
 
-> **O4 交付范围（2026-12-27）**：主题白名单、编译并发池（`OFFICE_BUSY` 背压）、治理保留期下发（`artifactPolicy.retentionDays` → Store 默认 + 生成时 `ttlMs`）、管理台产物页（`/admin/api/artifacts` 直读 Store `stats()`，执行清理同步 `purgeExpired()`）与未注册能力引导已落地；LibreOffice 预览、S3/MinIO 后端、`supportsVision` 视觉反馈因缺外部依赖为 blocked，见 §8。
+> **O4 交付范围（2026-12-27）**：主题白名单、编译并发池（`OFFICE_BUSY` 背压）、治理保留期下发（`artifactPolicy.retentionDays` → Store 默认 + 生成时 `ttlMs`）、管理台产物页（`/admin/api/artifacts` 直读 Store `stats()`，执行清理同步 `purgeExpired()`）与未注册能力引导已落地；LibreOffice 高保真预览、S3/MinIO 后端、`supportsVision` 视觉反馈因缺外部依赖为 blocked，见 §8。
+>
+> **O4b 交付范围（2026-12-28）**：端侧建会话自动声明 `office.*`（仅在 Office 启用、工具执行开关开启且模型 `supportsTools` 时）；
+> `GET /app/api/artifacts/:id/preview` 按 Spec 渲成无脚本 HTML（CSP + `sandbox=""`），产物卡增加「预览」。
+> 这是降级预览，不改变 §9「修改是在 Spec 上重编译」的产品语义。
 
 > **与原登记口径的差异**：原 O3「DOCX + XLSX + chart/image + `office.revise`」3–4 pw 拆为 O3a / O3b（共 4–5 pw），总估算上调约 1 pw。原因是改稿链不是「加一个工具」，它需要先补三件契约里没有的东西：Spec 持久化（契约只有一句「服务端保存 7 天」）、模型可用的结构摘要（否则写不出正确的 JSON Pointer）、上下文被裁剪后的产物兜底列表。
 >
@@ -179,19 +185,20 @@ PPTX chart（bar/line/pie）与同会话 image、DLP 预检；验收 `tests/e2e/
 
 **判据**：docx/xlsx 均可生成并下载；xlsx 公式被拒绝且不产文件；`heading` 跳级报错；image 引用他会话产物被拒。
 
-## 8. O4 模板、预览与规模化（3–5 pw）—— blocked（4/7 done）
+## 8. O4 模板、预览与规模化（3–5 pw）—— blocked（5/7 done）
 
 | 子项 | 内容 | 判据 | 状态 |
 |---|---|---|---|
 | 模板/主题白名单 | 来自治理策略，禁止模型自定义主题 | 未在白名单的 theme 报错 | done（`themeWhitelist`，缺省仅 `gov-blue`） |
 | 并发池 | 编译 worker 池或进程隔离，`OFFICE_BUSY` 背压 | 超限返回 429 + `retry-after` | done（进程内 2 并发 / 16 排队；HTTP 429 带 `retry-after`） |
 | 保留期统一 | 治理 `artifactPolicy.retentionDays` 下发到 Store | 台账显示过期后内容同步回收 | done（启动 `setDefaultRetention` + 生成时 `ttlMs`） |
-| 预览降级 | LibreOffice 侧车生成缩略图，失败不影响下载 | 预览失败时产物卡仍可下载 | blocked（需外部侧车） |
+| Spec 降级预览 | 产物卡「预览」按 Spec 渲成无脚本 HTML，失败不影响下载 | 预览含标题/版式；跨成员 404；CSP + sandbox | done（O4b，`tests/e2e/office-preview.test.ts`） |
+| 预览降级（高保真） | LibreOffice 侧车生成 PDF/缩略图，失败不影响下载 | 预览失败时产物卡仍可下载 | blocked（需外部侧车；Spec 预览已可先用） |
 | 视觉反馈 | 模型目录增加 `supportsVision`（当前 `ModelRecord` 无此字段），用 VLM 判断真实溢出 | 无字段时跳过，不阻塞 | blocked（依赖预览侧车渲染出图 + 目录字段） |
 | Artifact Store 后端 | S3/MinIO 扩展 | 多实例共享与对象存储回收 | blocked（需外部依赖） |
 | 管理台产物页 | 产物清单、存储占用、过期清理 | 与 Store `stats()` 一致 | done（`/admin/api/artifacts` 返回 `store` + 最近 20 条 `storeArtifacts`；执行清理同步 `purgeExpired`，失败原因可见） |
 
-**判据**：预览失败不影响下载；`OFFICE_BUSY` 有 `retry-after`；保留期只有一个事实来源；管理台产物占用与 Store `stats()` 一致，清理同时回收台账与对象。
+**判据**：预览失败不影响下载；`OFFICE_BUSY` 有 `retry-after`；保留期只有一个事实来源；管理台产物占用与 Store `stats()` 一致，清理同时回收台账与对象；Spec 预览跨成员一律 404，响应不含脚本与外部资源。
 
 ## 9. 产品语义边界（必须写进产品说明，避免误期）
 
@@ -201,6 +208,7 @@ PPTX chart（bar/line/pie）与同会话 image、DLP 预检；验收 `tests/e2e/
 | 用户本地手改 | 下载后在 Word/WPS 里的修改**不回流**改稿链 | v1 无附件上传（T9 open，`TODO.md:174`） |
 | 格式 | `kind` 不可变，docx 不能改成 pptx | 改稿是「同格式新版本」 |
 | 高合规会话 | Office 生成不可用，随 `toolRoute` 拒绝，不静默降级 | 契约 §1 / §11 |
+| 预览 | v1 是 **Spec 降级预览**（HTML），不等于 OOXML 渲染；字体/分页/图表以下载文件为准 | 契约 §10.1 / §15 风险 7 |
 | 公式 | xlsx 以 `=` 开头直接拒绝 | 契约 §4.4 / §11 公式注入 |
 
 > 若产品确实需要「用户上传改过的 docx 继续改」，路径是 T9 附件 + 一个 OOXML 读入分支，属新能力，不在本文件范围内，需另行立项。
@@ -211,7 +219,8 @@ PPTX chart（bar/line/pie）与同会话 image、DLP 预检；验收 `tests/e2e/
 2. **O2**（done）：打通「Spec → 编译器 → 产物卡 → 下载」，验证确定性。
 3. **O3a**（done）：改稿链，用户感知最强，且是「继续修改」场景的唯一实现路径。
 4. **O3b**（done）：DOCX/XLSX 与图表，补齐公文与报表场景。
-5. **O4**（blocked，4/7 done）：主题白名单、并发池、保留期与管理台产物页已收敛；预览/S3/视觉反馈待外部依赖。
+5. **O4**（blocked，5/7 done）：主题白名单、并发池、保留期与管理台产物页已收敛；LibreOffice 高保真预览/S3/视觉反馈待外部依赖。
+6. **O4b**（done）：端侧自动声明 `office.*` + Spec 降级预览，打通「对话页生成 → 预览 → 下载」。
 
 ## 11. 维护规则
 
@@ -221,6 +230,18 @@ PPTX chart（bar/line/pie）与同会话 image、DLP 预检；验收 `tests/e2e/
 4. 完成项保留 30 天后归档到文末「已收敛」小节，不直接删除。
 
 ## 12. 变更记录
+
+### 2026-12-28 · O4b 对话页直连与 Spec 降级预览
+
+- 端侧建会话（`/app/api/sessions`）在 Office 启用、工具执行开关开启且模型 `supportsTools` 时自动声明 7 个 `office.*`；
+  追加一条精简工作流提示（`begin → write → render`，禁止用 python-docx / python-pptx 代码替代）；
+  专家会话仍以专家版本的工具集与系统提示为准，不隐式追加。
+- 新增 `GET /app/api/artifacts/:id/preview`：只读 `meta.specRef` 的 Spec，`previewHtml()` 渲成自包含 HTML；
+  同会话图片以 data URL 内联（总预算 16 MiB）；owner 校验、`no-store`、`nosniff` 与 `default-src 'none'` CSP。
+- 端侧产物卡新增「预览」按钮，HTML 放入 `sandbox=""` iframe；`/app/api/meta` 暴露 `features.office` / `features.officePreview`。
+- 契约：`office-suite.md` §1 非目标、§10.1、§11、§13 M-C、§14、§15 同步。
+- 验收：`tests/e2e/office-preview.test.ts`（2）、`packages/office-compiler/src/office.test.ts`（9，+1 预览）；
+  `pnpm verify:m1` 新增 `O4b` 行。
 
 ### 2026-12-27 · O4 管理台产物页与未注册能力引导
 

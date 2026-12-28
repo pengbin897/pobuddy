@@ -956,6 +956,8 @@ interface ResourceRef {
 
 - 只展示 `artifact_ref`、摘要、大小、MIME、生成时间与来源工具；不展示存储地址。
 - 预览经鉴权代理回源；预览失败展示“无法预览”，提供下载或在新窗口打开。
+- 当前 v1 的 Office 产物预览走 `/app/api/artifacts/:id/preview`（按 Spec 渲成无脚本 HTML，放进 `sandbox=""` iframe）；
+  LibreOffice 高保真预览仍按 M-C 侧车推进。
 - 无权限展示“无权访问该产物”，不区分“不存在”与“无权”。
 - 下载使用短期鉴权链接，端侧不持久化；关闭会话后不保留已下载缓存索引。
 - 产物在事件流中与工具卡片关联，点击可定位到生成它的工具调用。

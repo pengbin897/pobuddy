@@ -195,6 +195,7 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
   // 前向引用：内核在治理服务构造前就要装配，模型上下文 / MCP 工具 / 执行端通过闭包在启动后解析。
   const adminRef: { current: GovernanceService | null } = { current: null }
   const platformTools: PlatformTool[] = [...(options.tools ?? [])]
+  let officeApi: ClientHttpOptions['office'] | undefined
   if (options.artifactDemo === true) platformTools.push(createArtifactDemoTool({ store: artifactStore }))
   if (options.office?.enabled === true) {
     const officeSpecDir =
@@ -218,8 +219,11 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
       dlp: (text) => adminRef.current?.testDlp(text, 'tool-output') ?? { blocked: false, matches: [] },
       retentionMs: () => adminRef.current?.artifactRetentionMs(),
     })
-    for (const tool of suite.tools) {
-      if (allowed === undefined || allowed.has(tool.name)) platformTools.push(tool)
+    const allowedTools = suite.tools.filter((tool) => allowed === undefined || allowed.has(tool.name))
+    for (const tool of allowedTools) platformTools.push(tool)
+    officeApi = {
+      toolNames: allowedTools.map((tool) => tool.name),
+      preview: (input) => suite.service.preview(input),
     }
   }
   const execHost =
@@ -534,6 +538,7 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
       envLabel: options.clientApp?.envLabel ?? '测试环境',
       version: options.clientApp?.version ?? options.admin?.dshVersion ?? '0.1.0',
       artifacts: { store: artifactStore, tickets: artifactTickets },
+      ...(officeApi === undefined ? {} : { office: officeApi }),
       logger: log,
     }
   }

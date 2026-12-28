@@ -13,7 +13,7 @@ export function createApi(options = {}) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const memberId = options.memberId ?? null
 
-  async function request(path, requestOptions = {}) {
+  async function send(path, requestOptions = {}) {
     const method = requestOptions.method ?? 'GET'
     const headers = {
       accept: 'application/json',
@@ -61,7 +61,16 @@ export function createApi(options = {}) {
         },
       )
     }
-    return payload
+    return { response, raw, payload }
+  }
+
+  async function request(path, requestOptions = {}) {
+    return (await send(path, requestOptions)).payload
+  }
+
+  /** 预览返回 HTML 而不是 JSON：错误仍按统一 `{error}` 结构归一。 */
+  async function requestText(path, requestOptions = {}) {
+    return (await send(path, requestOptions)).raw
   }
 
   function query(params) {
@@ -97,6 +106,7 @@ export function createApi(options = {}) {
     archive: (id) => request(`/sessions/${encodeURIComponent(id)}/archive`, { method: 'POST' }),
     resume: (id) => request(`/sessions/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
     artifact: (id) => request(`/artifacts/${encodeURIComponent(id)}`),
+    artifactPreview: (id) => requestText(`/artifacts/${encodeURIComponent(id)}/preview`),
     artifactTicket: (id) => request(`/artifacts/${encodeURIComponent(id)}/ticket`, { method: 'POST' }),
   }
 }

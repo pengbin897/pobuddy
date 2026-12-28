@@ -999,7 +999,7 @@ function buildConnectors(now: string): McpConnector[] {
       transport: 'stdio',
       command: 'node',
       args: ['mcp-docs-server.mjs'],
-      cwd: '/opt/pobuddy/mcp/docs',
+      cwd: '/home/ubuntu/pobuddy/mcp/docs',
       url: null,
       headerNames: [],
       toolCallTimeoutMs: 15_000,
