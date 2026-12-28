@@ -95,6 +95,31 @@ describe('OpenAiCompatibleUpstream', () => {
     ])
   })
 
+  it('工具 schema 发上游前包装成 OpenAI 的 {type:"function", function:{...}}', async () => {
+    const bodies: { tools?: unknown }[] = []
+    const upstream = new OpenAiCompatibleUpstream({
+      fetchImpl: async (_input, init) => {
+        bodies.push(JSON.parse(String(init?.body)) as { tools?: unknown })
+        return sseResponse([{ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: null }])
+      },
+    })
+
+    await collect(
+      upstream.stream({
+        ...upstreamRequest(),
+        tools: [{ name: 'office.render', description: '渲染文档', parameters: { type: 'object', properties: {} } }],
+      }),
+    )
+
+    // 内部 schema 没有 type/function 层级；严格的上游会以 422 missing field `type` 拒绝。
+    expect(bodies[0]?.tools).toEqual([
+      {
+        type: 'function',
+        function: { name: 'office.render', description: '渲染文档', parameters: { type: 'object', properties: {} } },
+      },
+    ])
+  })
+
   it('上游非 2xx 映射为可重试的错误帧', async () => {
     const upstream = new OpenAiCompatibleUpstream({
       fetchImpl: async () => new Response('{"error":"upstream boom"}', { status: 502 }),

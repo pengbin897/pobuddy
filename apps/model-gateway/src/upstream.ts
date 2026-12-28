@@ -76,7 +76,14 @@ export class OpenAiCompatibleUpstream implements Upstream {
       stream: true,
       stream_options: { include_usage: true },
     }
-    if (request.tools !== undefined && request.tools.length > 0) body['tools'] = request.tools
+    if (request.tools !== undefined && request.tools.length > 0) {
+      // 内部工具 schema 只有 name/description/parameters；上游 OpenAI 协议还要外层
+      // `{type: "function", function: {...}}`，严格实现会以 422 拒绝缺 type 的请求。
+      body['tools'] = request.tools.map((tool) => ({
+        type: 'function',
+        function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+      }))
+    }
     const maxTokens = request.maxTokens ?? request.request.maxTokens
     if (maxTokens !== undefined) body['max_tokens'] = maxTokens
     if (request.request.reasoningEffort !== undefined) body['reasoning_effort'] = request.request.reasoningEffort
