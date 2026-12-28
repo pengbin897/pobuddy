@@ -250,10 +250,11 @@ async function handle(
   if (!quotaDecision.allowed) {
     // 被拒绝的请求不消耗 token 额度，但计入请求数（防止超限后无限重试）。
     quota.governor.check(quotas, { ...quotaInput, concurrency: currentConcurrency }, true)
+    const scopeLabel = quotaPolicy === undefined ? '' : QUOTA_SCOPE_LABEL[quotaPolicy.scope]
     return fail(res, {
       status: 429,
       code: 'QUOTA_EXCEEDED',
-      message: `配额已用尽：${quotaDecision.reason}，约 ${quotaDecision.retryAfterSeconds} 秒后可重试`,
+      message: `${scopeLabel}配额已用尽：${quotaDecision.reason}，约 ${formatRetryAfter(quotaDecision.retryAfterSeconds)}后可重试`,
       retryable: true,
       retryAfterSeconds: quotaDecision.retryAfterSeconds,
     })
@@ -338,6 +339,25 @@ async function handle(
           : ` error.code=${errorFrame.code} error.upstreamStatus=${errorFrame.upstreamStatus ?? '-'} error.message=${sanitizeLogText(errorFrame.message, 240)}`),
     )
   }
+}
+
+const QUOTA_SCOPE_LABEL: Record<'org' | 'member' | 'session' | 'model', string> = {
+  org: '组织',
+  member: '成员',
+  session: '会话',
+  model: '模型',
+}
+
+/** 用户可读的重试等待：秒级保留秒，超过一分钟按分/小时展示。 */
+function formatRetryAfter(seconds: number): string {
+  const total = Math.max(1, Math.ceil(seconds))
+  if (total < 60) return `${total} 秒`
+  const minutes = Math.floor(total / 60)
+  const rest = total % 60
+  if (minutes < 60) return rest === 0 ? `${minutes} 分` : `${minutes} 分 ${rest} 秒`
+  const hours = Math.floor(minutes / 60)
+  const remain = minutes % 60
+  return remain === 0 ? `${hours} 小时` : `${hours} 小时 ${remain} 分`
 }
 
 /** 统一错误出口：NDJSON 单帧 + 对应 HTTP 状态码，便于适配器直接抛出。 */

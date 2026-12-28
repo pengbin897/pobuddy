@@ -80,14 +80,23 @@ export class QuotaGovernor {
       )
     }
     if (bucket.requests >= policy.requestsPerSecond * 60) {
-      return this.exceeded(policy, bucket, 'requests', '每分钟请求数超过配额', commit, key, input.tokens, now)
+      return this.exceeded(
+        policy,
+        bucket,
+        'requests',
+        `每分钟请求数超过配额（上限 ${formatLimit(policy.requestsPerSecond * 60)} 次/分）`,
+        commit,
+        key,
+        input.tokens,
+        now,
+      )
     }
     if (bucket.tokensInWindow + input.tokens > policy.tokensPerMinute) {
       return this.exceeded(
         policy,
         bucket,
         'tokens-per-minute',
-        `每分钟 token 配额 ${policy.tokensPerMinute} 不足`,
+        `每分钟 token 配额不足（上限 ${formatLimit(policy.tokensPerMinute)} tokens/分）`,
         commit,
         key,
         input.tokens,
@@ -99,7 +108,7 @@ export class QuotaGovernor {
         policy,
         bucket,
         'tokens-per-day',
-        `每日 token 配额 ${policy.tokensPerDay} 不足`,
+        `每日 token 配额不足（上限 ${formatLimit(policy.tokensPerDay)} tokens/日）`,
         commit,
         key,
         input.tokens,
@@ -177,7 +186,11 @@ export class QuotaGovernor {
     tokens: number,
     now: number,
   ): QuotaDecision {
-    const retryAfterSeconds = Math.max(1, Math.ceil((bucket.windowStartedAt + MINUTE - now) / 1000))
+    // 重试时间跟随命中维度：每日配额要等日窗口重置，其余维度等分钟窗口。
+    const retryAfterSeconds =
+      dimension === 'tokens-per-day'
+        ? Math.max(1, Math.ceil((bucket.dayStartedAt + DAY - now) / 1000))
+        : Math.max(1, Math.ceil((bucket.windowStartedAt + MINUTE - now) / 1000))
     if (commit) {
       bucket.requests += 1
       this.buckets.set(key, bucket)
@@ -229,4 +242,9 @@ export function selectQuotaPolicy(policies: readonly QuotaPolicy[], input: Quota
     matches('org', '*') ??
     policies.find((policy) => policy.scope === 'org')
   )
+}
+
+/** 限额写进用户可见提示，千分位便于核对数量级。 */
+function formatLimit(value: number): string {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
 }

@@ -589,6 +589,38 @@ describe('2.1 端侧工作台（WebUI 测试形态）', () => {
     }
   })
 
+  it('配额超限：提示带命中维度、限额与可重试时间，而不是笼统文案', async () => {
+    const detail = '模型配额已用尽：每分钟 token 配额不足（上限 60,000 tokens/分），约 29 秒后可重试'
+    const test = await startTestPlatform({
+      turns: [{ error: { code: 'QUOTA_EXCEEDED', message: detail, retryable: true } }],
+      clientApp: { enabled: true },
+    })
+    try {
+      const created = await createSession(test)
+      const client = await connect(test, { type: 'hello', sessionId: asSessionId(created.id), memberId: 'u-chen' })
+      client.send({ type: 'submit', submissionId: 'fq' as never, input: { text: '触发配额超限' } })
+      await client.waitFor((frames) =>
+        frames.some(
+          (item) =>
+            item.type === 'event' &&
+            item.event.kind === 'entries' &&
+            item.event.entries.some((entry) => entry.type === 'system.notice'),
+        ),
+      )
+
+      const entries = await waitForEntriesInApp(test, created.id, 2)
+      const notice = entries.find((entry) => entry.type === 'system.notice')
+      expect(notice).toBeDefined()
+      expect(notice.data.code).toBe('QUOTA_EXCEEDED')
+      expect(notice.data.retryable).toBe(true)
+      expect(notice.data.text).toBe(detail)
+      expect(notice.data.text).not.toBe('配额已用尽，请稍后重试')
+      client.close()
+    } finally {
+      await test.close()
+    }
+  })
+
   it('上游模型 ID 无效：保留独立错误码与可操作提示，不落为「服务暂不可用」', async () => {
     const test = await startTestPlatform({
       turns: [

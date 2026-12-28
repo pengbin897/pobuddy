@@ -745,6 +745,42 @@ describe('治理域：配额与审计导出', () => {
     ).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' })
   })
 
+  it('删除配额后回落次优先策略，并写审计', async () => {
+    const h = await harness()
+    const owner = await h.ctx('dev-owner-token')
+    const quota = await h.service.upsertQuota(owner, {
+      scope: 'member',
+      subject: 'u-chen',
+      tokensPerMinute: 100,
+      tokensPerDay: 1000,
+      concurrency: 2,
+      requestsPerSecond: 2,
+      onExceed: 'reject-429',
+    })
+    await expect(
+      h.service.checkQuota(owner, {
+        memberId: 'u-chen',
+        sessionId: 's',
+        model: 'prov-deepseek/deepseek-flash',
+        tokens: 500,
+      }),
+    ).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED' })
+
+    expect(await h.service.deleteQuota(owner, quota.id)).toEqual({ deleted: true })
+    // 成员配额删除后回到 org 默认配额（120k/分），500 tokens 放行。
+    const after = await h.service.checkQuota(owner, {
+      memberId: 'u-chen',
+      sessionId: 's',
+      model: 'prov-deepseek/deepseek-flash',
+      tokens: 500,
+    })
+    expect(after.decision.allowed).toBe(true)
+    expect(after.decision.policyId).toBe('q-org-default')
+    expect(h.store.listAudit({ action: 'quota.delete' }).total).toBe(1)
+
+    await expect(h.service.deleteQuota(owner, quota.id)).rejects.toMatchObject({ code: 'ADMIN_NOT_FOUND' })
+  })
+
   it('导出 NDJSON 并审计下载', async () => {
     const h = await harness()
     const owner = await h.ctx('dev-owner-token')

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { PobuddyError, toErrorShape } from '@pobuddy/protocol'
+import { PobuddyError, toErrorShape, type PobuddyErrorShape } from '@pobuddy/protocol'
 import { ADMIN_BOUNDARIES, permissionsFor } from './rbac.ts'
 import type { GovernanceService, ExpertConfigInput } from './service.ts'
 import type {
@@ -75,7 +75,7 @@ export async function handleAdminRequest(
   } catch (error) {
     const shape = toErrorShape(error)
     const status = statusFor(shape.code)
-    if (status === 429) res.setHeader('retry-after', '60')
+    if (status === 429) res.setHeader('retry-after', String(retryAfterFromShape(shape) ?? 60))
     if (status === 429 || status === 503) res.setHeader('cache-control', 'no-store')
     log(`admin.http.error ${req.method ?? 'GET'} ${path} ${shape.code}: ${shape.message}`)
     json(res, status, { error: shape })
@@ -469,6 +469,10 @@ async function handleApi(
       ...(typeof data['concurrency'] === 'number' ? { concurrency: data['concurrency'] } : {}),
       ...(data['commit'] === true ? { commit: true } : {}),
     }))
+  }
+  const quotaMatch = /^\/quotas\/([^/]+)$/.exec(subpath)
+  if (quotaMatch !== null && method === 'DELETE') {
+    return json(res, 200, await service.deleteQuota(ctx, decodeURIComponent(quotaMatch[1] as string)))
   }
   if (method === 'GET' && subpath === '/reconciliation') return json(res, 200, await service.reconciliation())
   if (method === 'POST' && subpath === '/reconciliation/report') {
@@ -1222,6 +1226,19 @@ function expertConfig(value: unknown): ExpertConfigInput {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** 429 的 retry-after 优先用判定结果里的真实等待时间，缺失时退回 60 秒。 */
+function retryAfterFromShape(shape: PobuddyErrorShape): number | undefined {
+  if (!isRecord(shape.detail)) return undefined
+  const direct = shape.detail['retryAfterSeconds']
+  if (typeof direct === 'number' && Number.isFinite(direct) && direct > 0) return Math.ceil(direct)
+  const decision = shape.detail['decision']
+  if (!isRecord(decision)) return undefined
+  const fromDecision = decision['retryAfterSeconds']
+  return typeof fromDecision === 'number' && Number.isFinite(fromDecision) && fromDecision > 0
+    ? Math.ceil(fromDecision)
+    : undefined
 }
 
 function clientIp(req: IncomingMessage): string {

@@ -45,9 +45,19 @@ describe('QuotaGovernor（四维配额，X2/T8）', () => {
       dimension: 'tokens-per-minute',
     })
     expect(tokens.retryAfterSeconds).toBe(60)
+    expect(tokens.reason).toContain('上限 10 tokens/分')
 
     const concurrency = governor.check(policies, { ...INPUT, tokens: 1, concurrency: 1 }, false)
     expect(concurrency).toMatchObject({ allowed: false, decision: 'queue', dimension: 'concurrency' })
+  })
+
+  it('每日配额超限按日窗口给出重试时间', () => {
+    const governor = new QuotaGovernor(() => 0)
+    const policies = [policy({ scope: 'org', subject: '*', tokensPerDay: 10 })]
+    const decision = governor.check(policies, { ...INPUT, tokens: 11 }, false)
+    expect(decision).toMatchObject({ allowed: false, dimension: 'tokens-per-day' })
+    expect(decision.reason).toContain('上限 10 tokens/日')
+    expect(decision.retryAfterSeconds).toBe(86_400)
   })
 
   it('预检占用 + 结算差额：按实际用量修正，且不下穿 0', () => {

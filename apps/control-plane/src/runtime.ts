@@ -544,5 +544,8 @@ const NOTICE_COPY: Partial<Record<PobuddyErrorShape['code'], string>> = {
 }
 
 function noticeText(shape: PobuddyErrorShape): string {
+  // 配额超限的 message 由网关生成，含命中维度、限额与可重试时间，比固定文案更有用；
+  // 其余错误码仍用归一化文案，避免把上游原文或内部细节带进会话。
+  if (shape.code === 'QUOTA_EXCEEDED' && shape.message.trim().length > 0) return shape.message
   return NOTICE_COPY[shape.code] ?? '本轮执行失败，请重试或联系管理员'
 }

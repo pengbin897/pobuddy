@@ -164,8 +164,71 @@ describe('四维配额在网关出口强制（X2 / T8）', () => {
       expect(frame?.type).toBe('error')
       expect(frame !== undefined && frame.type === 'error' ? frame.code : '').toBe('QUOTA_EXCEEDED')
       expect(frame !== undefined && frame.type === 'error' ? frame.retryable : false).toBe(true)
+      const message = frame !== undefined && frame.type === 'error' ? frame.message : ''
+      expect(message).toContain('成员配额已用尽')
+      expect(message).toContain('每分钟 token 配额不足（上限 100 tokens/分）')
+      expect(message).toContain('可重试')
       // 被拒绝的请求不调用上游。
       expect(calls).toHaveLength(1)
+    } finally {
+      await gateway?.close()
+      await test.close()
+    }
+  })
+
+  it('删除配额后网关按次优先策略放行', async () => {
+    const test = await startTestPlatform({ turns: [{ text: 'ok' }] })
+    const calls: CapturedCall[] = []
+    let gateway: RunningGateway | undefined
+    try {
+      const quota = await adminFetch(test.platform, '/admin/api/quotas', {
+        method: 'POST',
+        body: {
+          scope: 'member',
+          subject: 'u-chen',
+          tokensPerMinute: 100,
+          tokensPerDay: 100_000,
+          concurrency: 8,
+          requestsPerSecond: 10,
+          onExceed: 'reject-429',
+        },
+      })
+      expect(quota.status).toBe(200)
+      expect(quota.json.id).toBe('q-member-chen')
+
+      gateway = await startModelGateway({
+        catalog: new HttpCatalogSource({ baseUrl: test.platform.url, refreshSeconds: 0, maxStaleSeconds: 60 }),
+        limiter: new TokenBucketRateLimiter({ capacity: 1_000, refillPerSecond: 1_000 }),
+        upstream: usageUpstream(calls) as never,
+      })
+      const post = async (): Promise<Response> =>
+        fetch(`${gateway?.url}/v1/stream`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            model: 'prov-deepseek/deepseek-flash',
+            messages: [{ role: 'user', content: 'hi' }],
+            userId: 'u-chen',
+            sessionId: 'sess-quota-delete',
+            maxTokens: 16,
+          }),
+        })
+
+      const first = await post()
+      expect(first.status).toBe(200)
+      await first.text()
+      const second = await post()
+      expect(second.status).toBe(429)
+      await second.text()
+
+      const removed = await adminFetch(test.platform, `/admin/api/quotas/${quota.json.id}`, { method: 'DELETE' })
+      expect(removed.status).toBe(200)
+
+      // 成员配额删除后回落 org 默认配额，下一请求放行。
+      const third = await post()
+      expect(third.status).toBe(200)
+      await third.text()
+      expect(calls).toHaveLength(2)
     } finally {
       await gateway?.close()
       await test.close()

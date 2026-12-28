@@ -167,6 +167,33 @@ describe('管理台 HTTP', () => {
     expect(check.status).toBe(429)
     expect(check.json.error.code).toBe('QUOTA_EXCEEDED')
     expect(check.headers.get('retry-after')).toBe('60')
+
+    const forbidden = await adminFetch(platform, `/admin/api/quotas/${quota.json.id}`, {
+      method: 'DELETE',
+      token: MEMBER,
+    })
+    expect(forbidden.status).toBe(403)
+
+    const removed = await adminFetch(platform, `/admin/api/quotas/${quota.json.id}`, {
+      method: 'DELETE',
+      token: OWNER,
+    })
+    expect(removed.status).toBe(200)
+    expect(removed.json.deleted).toBe(true)
+
+    const afterDelete = await adminFetch(platform, '/admin/api/quotas/check', {
+      method: 'POST',
+      token: OWNER,
+      body: { memberId: 'u-chen', sessionId: 'sess-q', model: 'prov-deepseek/deepseek-flash', tokens: 500 },
+    })
+    expect(afterDelete.status).toBe(200)
+    expect(afterDelete.json.decision.allowed).toBe(true)
+
+    const missing = await adminFetch(platform, `/admin/api/quotas/${quota.json.id}`, {
+      method: 'DELETE',
+      token: OWNER,
+    })
+    expect(missing.status).toBe(404)
   })
 
   it('DLP 与 egress 检查在 HTTP 层可用', async () => {

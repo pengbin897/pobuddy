@@ -1403,7 +1403,10 @@
           '<span class="num">' + n(quota.tokensPerDay) + '</span>',
           '<span class="num">' + n(quota.concurrency) + ' / ' + n(quota.requestsPerSecond) + ' rps</span>',
           quota.onExceed === 'reject-429' ? badge('429 拒绝', 'danger') : badge('排队', 'warn'),
-          '<button class="btn sm" data-action="edit-quota" data-id="' + esc(quota.id) + '">编辑</button>'
+          '<div class="btn-group">' +
+            '<button class="btn sm" data-action="edit-quota" data-id="' + esc(quota.id) + '">编辑</button>' +
+            '<button class="btn sm danger" data-action="delete-quota" data-id="' + esc(quota.id) + '">删除</button>' +
+          '</div>'
         ]
       }
     })
@@ -3800,6 +3803,25 @@
     if (!values) return
     await api('/quotas', { method: 'POST', body: values })
     toast('配额已保存')
+    return renderRoute()
+  }
+
+  ACTIONS['delete-quota'] = async function (element) {
+    var data = state.cache[state.route] || {}
+    var quotas = (data.gateway && data.gateway.quotas) || []
+    var quota = element && element.dataset && element.dataset.id ? findById(quotas, element.dataset.id) : null
+    if (!quota) return
+    var ok = await confirmDialog({
+      title: '删除配额',
+      description: quota.scope + ':' + quota.subject,
+      message: '删除后该范围不再受限；同一请求会按 session > member > model > org 的次优先策略执行，未配置则默认放行。',
+      warning: '网关在下次目录刷新（默认 10 秒）后生效；进程内已累计的窗口用量不会回滚，审计事件保留。',
+      danger: true,
+      confirmLabel: '确认删除'
+    })
+    if (!ok) return
+    await api('/quotas/' + encodeURIComponent(quota.id), { method: 'DELETE' })
+    toast('配额已删除')
     return renderRoute()
   }
 

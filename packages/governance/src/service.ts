@@ -2628,6 +2628,34 @@ export class GovernanceService {
     return policy
   }
 
+  /** 删除配额策略：删除后该范围回落次优先策略或默认放行；审计保留。 */
+  async deleteQuota(ctx: RequestContext, quotaId: string): Promise<{ deleted: boolean }> {
+    assertCan(ctx.principal.role, 'quotas:write')
+    const existing = this.store.state.quotas.find((item) => item.id === quotaId)
+    if (existing === undefined) throw new PobuddyError('ADMIN_NOT_FOUND', `quota ${quotaId} not found`)
+    await this.store.mutate((state) => {
+      state.quotas = state.quotas.filter((item) => item.id !== quotaId)
+    })
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'admin-api',
+      action: 'quota.delete',
+      targetType: 'quota',
+      targetId: quotaId,
+      sessionId: null,
+      result: 'success',
+      evidence: 'strong',
+      summary: `删除 ${existing.scope}:${existing.subject} 配额`,
+      detail: {
+        tokensPerMinute: existing.tokensPerMinute,
+        tokensPerDay: existing.tokensPerDay,
+        concurrency: existing.concurrency,
+        requestsPerSecond: existing.requestsPerSecond,
+      },
+    })
+    return { deleted: true }
+  }
+
   async checkQuota(
     ctx: RequestContext,
     input: { memberId: string; sessionId: string; model: string; tokens: number; concurrency?: number; commit?: boolean },

@@ -42,4 +42,10 @@ describe('GatewayLlmAdapter 终结帧', () => {
     ])
     await expect(collect(adapter)).rejects.toMatchObject({ code: 'GATEWAY_TIMEOUT' })
   })
+
+  it('配额错误帧保留可读原因，供控制面落进 system.notice', async () => {
+    const detail = '模型配额已用尽：每分钟 token 配额不足（上限 60,000 tokens/分），约 29 秒后可重试'
+    const adapter = adapterWith([{ type: 'error', code: 'QUOTA_EXCEEDED', message: detail, retryable: true }])
+    await expect(collect(adapter)).rejects.toMatchObject({ code: 'QUOTA_EXCEEDED', message: detail })
+  })
 })
