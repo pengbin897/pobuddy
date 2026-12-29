@@ -188,6 +188,62 @@ describe('S1–S7 技能包', () => {
     }
   })
 
+  it('内置技能免挂载：新建会话即可加载，端侧标注来源', async () => {
+    const test = await startTestPlatform({
+      turns: [
+        { toolCalls: [{ id: 'call-builtin', name: 'skill', arguments: { name: 'document-outline' } }] },
+        { text: '已按内置技能列提纲' },
+      ],
+      clientApp: { enabled: true },
+    })
+    try {
+      // 目录里内置技能对任何成员都在，且不产生挂载记录。
+      for (const member of ['u-chen', 'u-he']) {
+        const catalog = await clientGet(test, member, '/app/api/resources')
+        const builtin = catalog.json.resources.find((item: any) => item.name === 'document-outline')
+        expect(builtin).toMatchObject({ source: 'builtin', mounted: false })
+      }
+
+      // 建会话不选技能：会话引用为空，但 `skill` 工具已经带上内置技能清单。
+      const created = await clientPost(test, 'u-chen', '/app/api/sessions', { model: 'test-model' })
+      expect(created.status).toBe(201)
+      expect(created.json.resources).toEqual([])
+      const sessionId = created.json.id
+
+      const entries = await runTurn(test, sessionId, '用内置技能起草公文提纲')
+      const toolResult = entries.find((entry) => entry.type === 'tool.result')
+      expect(toolResult.data).toMatchObject({ tool: 'skill', ok: true })
+      expect(String(toolResult.data.summary)).toContain('公文提纲')
+
+      const tools = test.script.received[0]?.tools ?? []
+      expect(tools.map((tool: any) => tool.name)).toEqual(['skill'])
+      expect(String(tools[0]?.description)).toContain('document-outline')
+    } finally {
+      await test.close()
+    }
+  })
+
+  it('工具执行开关关闭时内置技能不自动声明 skill，建会话不被拒', async () => {
+    const test = await startTestPlatform({ turns: [{ text: 'ok' }], clientApp: { enabled: true } })
+    try {
+      const disabled = await admin(test, '/admin/api/system/settings', {
+        method: 'PUT',
+        body: { featureFlags: { 'tools.execute': false } },
+      })
+      expect(disabled.status).toBe(200)
+      const created = await clientPost(test, 'u-chen', '/app/api/sessions', { model: 'test-model' })
+      expect(created.status).toBe(201)
+      const document = await test.platform.store.readDocument(String(created.json.id) as never)
+      expect(document.agent.tools).toEqual([])
+    } finally {
+      await admin(test, '/admin/api/system/settings', {
+        method: 'PUT',
+        body: { featureFlags: { 'tools.execute': true } },
+      }).catch(() => undefined)
+      await test.close()
+    }
+  })
+
   it('授权范围：未授权成员看不到也挂载不了；团队授权可见', async () => {
     const test = await startTestPlatform({
       turns: [{ text: '未使用工具' }],
@@ -331,7 +387,7 @@ describe('S1–S7 技能包', () => {
       expect(badPath.status).toBe(400)
       expect(badPath.json.error.code).toBe('BAD_REQUEST')
 
-      // 会话没有挂载任何技能时，`skill` 工具不可见，调用直接被内核拒绝。
+      // 会话没有挂载任何技能时，内置技能仍进入目录；目录外的名字由治理域拒绝。
       const summary = await test.platform.plane.createSession({
         owner: 'u-chen',
         agent: { model: 'test-model', cwd: '/tmp', tools: ['skill'] },
@@ -339,9 +395,10 @@ describe('S1–S7 技能包', () => {
       const entries = await runTurn(test, summary.document.sessionId, '强制调用未挂载技能')
       const toolResult = entries.find((entry) => entry.type === 'tool.result')
       expect(toolResult.data).toMatchObject({ tool: 'skill', ok: false })
-      // 未声明/无目录的工具在 DSH 原生注册表就被拒，模型看不到任何工具。
-      expect(['UNKNOWN_TOOL', 'EXEC_UNAVAILABLE']).toContain(String(toolResult.data.errorCode))
-      expect(test.script.received[0]?.tools ?? []).toEqual([])
+      expect(String(toolResult.data.errorCode)).toBe('SKILL_NOT_MOUNTED')
+      const tools = test.script.received[0]?.tools ?? []
+      expect(tools.map((tool: any) => tool.name)).toEqual(['skill'])
+      expect(String(tools[0]?.description)).toContain('document-outline')
     } finally {
       await test.close()
     }

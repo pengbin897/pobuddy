@@ -43,6 +43,27 @@ export type Permission =
 /** 数据来源：seed=演示台账，api=管理台写入，runtime=运行时上报。 */
 export type Origin = 'seed' | 'api' | 'runtime' | 'system'
 
+/**
+ * 资源来源（design/管理端WEB功能详细设计.md §0.1）。
+ *
+ * `builtin` 随代码包发布、不属任何成员，无需挂载与激活即可用；
+ * `org` 由管理台登记；`personal` 只存在于成员终端本地。
+ * 与 `origin` 并存：`origin` 记录入库方式，`scope` 是治理判定的唯一依据。
+ */
+export type ResourceScope = 'builtin' | 'org' | 'personal'
+
+/**
+ * 读取侧统一口径：缺字段按 `org`，兼容旧快照与 MySQL 数据；
+ * 迁移规则同 design §0.1：`origin='seed'` / `'system'` 视为内置。
+ */
+export function resourceScopeOf(resource: {
+  readonly scope?: ResourceScope
+  readonly origin?: Origin
+}): ResourceScope {
+  if (resource.scope !== undefined) return resource.scope
+  return resource.origin === 'seed' || resource.origin === 'system' ? 'builtin' : 'org'
+}
+
 export type Evidence = 'strong' | 'weak'
 
 export interface Member {
@@ -535,6 +556,8 @@ export interface SharedResource {
   readonly checksum: string
   readonly updatedAt: string
   readonly origin: Origin
+  /** 来源判定；缺字段的旧快照按 `org` 处理。 */
+  readonly scope?: ResourceScope
   readonly displayName?: string
   readonly description?: string
   readonly whenToUse?: string | null
@@ -599,6 +622,8 @@ export interface MemberResourceView {
   readonly tags: readonly string[]
   readonly version: string
   readonly status: ResourceStatus
+  /** 来源：内置技能免挂载免授权即可用，端侧据此隐藏挂载动作。 */
+  readonly source: ResourceScope
   readonly mounted: boolean
   readonly mountId: string | null
   readonly mountMode: 'locked' | 'follow-latest' | null

@@ -188,7 +188,8 @@ describe('O4b 对话页 Office 生成与预览', () => {
       const created = await appFetch(test, '/app/api/sessions', OWNER, { method: 'POST', body: { model: 'test-model' } })
       expect(created.status).toBe(201)
       const document = await test.platform.store.readDocument(String(created.json?.id) as never)
-      expect(document.agent.tools).toEqual([])
+      // 内置技能会声明 `skill`，但 office.* 不应因 Office 未启用而出现。
+      expect(document.agent.tools.filter((tool) => tool.startsWith('office.'))).toEqual([])
       expect(document.agent.systemPrompt ?? '').not.toContain('office.begin')
     } finally {
       await test.close()

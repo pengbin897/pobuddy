@@ -215,7 +215,7 @@ curl -sX POST localhost:8787/sessions -H 'content-type: application/json' \
 
 ## 技能包 / SKILLS（S1–S7）
 
-技能包把固定方法写成 `SKILL.md`；管理端登记后按成员/团队授权，会话挂载后才对模型可见。正文按内容寻址存储（`sha256` 根），加载时重算校验和并验签，篡改 fail-closed；默认锁定版本，升级/回滚需显式确认影响面。
+技能包把固定方法写成 `SKILL.md`；管理端登记后按成员/团队授权，会话挂载后才对模型可见。正文按内容寻址存储（`sha256` 根），加载时重算校验和并验签，篡改 fail-closed；默认锁定版本，升级/回滚需显式确认影响面。随代码包发布的内置技能（`scope: 'builtin'`）是例外：不看授权与挂载，已发布即进入每个会话的技能目录。
 
 ```bash
 # 登记技能包（owner/admin；resources:write）
@@ -241,12 +241,13 @@ curl -sX POST localhost:8787/admin/api/skills/<id>/rollback \
 ```
 
 - **可见性**：未授权技能不返回、不占位；越权挂载 403 并落 `resource.mount` denied 审计。
+- **内置技能**：随代码包发布、不属任何成员，不看挂载与授权；新建会话自动声明 `skill` 并带上清单，端侧目录标「内置 · 免挂载」且不提供挂载动作。与同名挂载并存时按 `builtin > mount` 只保留一条。
 - **挂载**：`POST /app/api/sessions` 支持 `skills[]` 与 `skillMode`（`locked` 默认 / `follow-latest`）；创建后挂载走 `POST /app/api/resources/:id/mount`，卸载走 `/unmount`。端侧「技能」页按全部/已挂载筛选，展示版本、文件与升级提示；会话详情侧栏列出已挂载资源。
-- **模型加载**：不挂 `dsh-tool-skill`，只给已挂载技能的会话追加 `skill` 工具；模型按名称加载正文，输出带版本与校验和。未挂载/未授权返回 `SKILL_NOT_MOUNTED` / `SKILL_NOT_AUTHORIZED`，内容或签名不一致返回 `SKILL_INTEGRITY_FAILED`。
+- **模型加载**：不挂 `dsh-tool-skill`，只给有可用技能（内置或已挂载）的会话追加 `skill` 工具；模型按名称加载正文，输出带版本与校验和。未挂载/未授权返回 `SKILL_NOT_MOUNTED` / `SKILL_NOT_AUTHORIZED`，内容或签名不一致返回 `SKILL_INTEGRITY_FAILED`。
 - **升级语义**：发布新版本/回滚只切换当前版本与 `follow-latest` 挂载，`locked` 挂载不变；有受影响会话时先返回 `detail.affectedSessions`，未确认不落库、不逐出内核。
 - **隔离**：没有容器沙箱，含脚本扩展名的技能包默认拒绝登记（`SKILL_SCRIPTS_DISABLED`）；`POBUDDY_SKILL_ALLOW_SCRIPTS=1` 仅限受信环境。技能包内脚本永不执行，模型只能读取正文。
 - **管理台**：「共享资源」板块拆分技能包台账与其他资源，支持登记、发版、回滚、校验、编辑授权与调用方式、正文预览。
-- **验收**：`packages/governance/src/skill-package.test.ts`（8）、`packages/dsh-kernel/src/skills.test.ts`（4）、`tests/e2e/skills.test.ts`（5，覆盖登记→发布→挂载→加载、团队授权、升级确认与锁定/最新、创建后挂载与卸载、脚本拒绝与未挂载）。
+- **验收**：`packages/governance/src/skill-package.test.ts`（8）、`packages/dsh-kernel/src/skills.test.ts`（4）、`tests/e2e/skills.test.ts`（7，覆盖登记→发布→挂载→加载、内置技能免挂载与开关关闭、团队授权、升级确认与锁定/最新、创建后挂载与卸载、脚本拒绝与目录外技能拒绝）。
 
 ## 专家 / 自定义 Agent（E1–E8）
 

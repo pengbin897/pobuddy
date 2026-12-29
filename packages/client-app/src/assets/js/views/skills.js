@@ -139,10 +139,18 @@ export function createSkillsView(ctx, options = {}) {
 
   function skillCard(item) {
     const isBusy = busy.has(item.id)
-    const state = item.upgradeAvailable ? { label: '有新版本', tone: 'warning' } : item.mounted ? { label: '已挂载', tone: 'ok' } : { label: '未挂载', tone: 'neutral' }
+    const isBuiltin = item.source === 'builtin'
+    const state = isBuiltin
+      ? { label: '内置 · 免挂载', tone: 'ok' }
+      : item.upgradeAvailable
+        ? { label: '有新版本', tone: 'warning' }
+        : item.mounted
+          ? { label: '已挂载', tone: 'ok' }
+          : { label: '未挂载', tone: 'neutral' }
     const metaParts = [`${KIND_LABELS[item.kind] ?? item.kind} · v${item.version}`]
     if (item.category !== null && item.category !== undefined && item.category.length > 0) metaParts.push(item.category)
-    if (item.mounted) metaParts.push(`已挂载 v${item.mountedVersion ?? item.version}`)
+    if (isBuiltin) metaParts.push('随包内置，无需挂载与授权')
+    else if (item.mounted) metaParts.push(`已挂载 v${item.mountedVersion ?? item.version}`)
     metaParts.push(`加载 ${item.loadCount ?? 0} 次`)
     return marketCard({
       iconName: item.kind === 'skill' ? 'sparkles' : 'folder',
@@ -151,23 +159,25 @@ export function createSkillsView(ctx, options = {}) {
       badgeTone: state.tone,
       description: item.description || '暂无说明',
       meta: metaParts.join(' · '),
-      actions: [
-        item.mounted
-          ? button(isBusy ? '处理中…' : '卸载', (event) => {
-              event.stopPropagation()
-              void handleUnmount(item, event.currentTarget)
-            }, {
-              class: 'btn btn-quiet btn-sm',
-              disabled: isBusy || !writable(),
-            })
-          : button(isBusy ? '处理中…' : '挂载', (event) => {
-              event.stopPropagation()
-              void chooseSession(item, event.currentTarget)
-            }, {
-              class: 'btn btn-sm',
-              disabled: isBusy || !writable(),
-            }),
-      ],
+      actions: isBuiltin
+        ? []
+        : [
+            item.mounted
+              ? button(isBusy ? '处理中…' : '卸载', (event) => {
+                  event.stopPropagation()
+                  void handleUnmount(item, event.currentTarget)
+                }, {
+                  class: 'btn btn-quiet btn-sm',
+                  disabled: isBusy || !writable(),
+                })
+              : button(isBusy ? '处理中…' : '挂载', (event) => {
+                  event.stopPropagation()
+                  void chooseSession(item, event.currentTarget)
+                }, {
+                  class: 'btn btn-sm',
+                  disabled: isBusy || !writable(),
+                }),
+          ],
       onOpen: () => void showDetail(item),
     })
   }
@@ -318,6 +328,7 @@ export function createSkillsView(ctx, options = {}) {
       const detailData = payload?.resource ?? item
       const versions = Array.isArray(detailData.versions) ? detailData.versions : []
       const files = Array.isArray(detailData.files) ? detailData.files : []
+      const isBuiltin = detailData.source === 'builtin'
       const sections = [
         { label: '用途', text: detailData.whenToUse || detailData.description || '暂无用途说明' },
         {
@@ -325,6 +336,9 @@ export function createSkillsView(ctx, options = {}) {
           text: `v${detailData.version}${detailData.category === undefined ? '' : ` · ${detailData.category}`} · 加载 ${detailData.loadCount ?? 0} 次`,
         },
       ]
+      if (isBuiltin) {
+        sections.push({ label: '来源', text: '内置技能：随代码包发布，无需挂载与授权，新建会话即可加载。' })
+      }
       sections.push({
         label: '版本历史',
         text:
@@ -341,7 +355,9 @@ export function createSkillsView(ctx, options = {}) {
       }
       detail = openDetail({
         title: detailData.displayName ?? detailData.name,
-        subtitle: `${KIND_LABELS[detailData.kind] ?? detailData.kind} · ${payload?.mounted ? '已挂载本会话' : '未挂载'}`,
+        subtitle: `${KIND_LABELS[detailData.kind] ?? detailData.kind} · ${
+          isBuiltin ? '内置，建会话即可用' : payload?.mounted ? '已挂载本会话' : '未挂载'
+        }`,
         iconName: detailData.kind === 'skill' ? 'sparkles' : 'folder',
         sections,
       })

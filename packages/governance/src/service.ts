@@ -92,6 +92,7 @@ import type {
   WorkerRecord,
   WorkerView,
 } from './types.ts'
+import { resourceScopeOf } from './types.ts'
 import { maskSecret, MemorySecretStore, type SecretStore } from './secrets.ts'
 import {
   MemorySkillContentStore,
@@ -2629,6 +2630,27 @@ export class GovernanceService {
     return this.store.state.system.featureFlags['tools.execute'] !== false
   }
 
+  /** 技能加载开关：关闭后不再自动声明 `skill`，避免建会话被门禁拒绝。 */
+  skillExecutionEnabled(): boolean {
+    return this.store.state.system.featureFlags['skills.execute'] !== false
+  }
+
+  /**
+   * 内置技能（design/管理端WEB功能详细设计.md §0.2）。
+   *
+   * 随代码包发布、不属任何成员：不看挂载、不看授权，已发布且有可用内容即对全体成员生效。
+   */
+  builtinSkills(): SharedResource[] {
+    return this.store.state.resources.filter(
+      (resource) =>
+        resource.kind === 'skill' &&
+        resourceScopeOf(resource) === 'builtin' &&
+        resource.status === 'published' &&
+        resource.invocation?.modelInvocable !== false &&
+        this.currentVersionRecord(resource) !== undefined,
+    )
+  }
+
   /** WebUI 测试形态的测试账号；仅开发令牌开启时可用。 */
   clientAccounts(): { id: string; name: string; role: AdminRole }[] {
     if (!this.options.devTokens) return []
@@ -4006,7 +4028,10 @@ export class GovernanceService {
     return result
   }
 
-  /** 端侧资源目录（S4/S5）：只返回已发布且被授权的资源；未授权不返回、不占位。 */
+  /**
+   * 端侧资源目录（S4/S5）：只返回已发布且被授权的资源；未授权不返回、不占位。
+   * 内置技能不看授权（design §0.2），其余资源仍按可见性过滤。
+   */
   async listMemberResources(
     memberId: string,
     options: { readonly filter?: 'all' | 'mounted'; readonly sessionId?: string } = {},
@@ -4026,7 +4051,8 @@ export class GovernanceService {
     for (const resource of state.resources) {
       if (resource.status !== 'published') continue
       if (resource.kind === 'skill' && this.currentVersionRecord(resource) === undefined) continue
-      if (!this.isResourceVisible(resource, member)) continue
+      const builtin = resource.kind === 'skill' && resourceScopeOf(resource) === 'builtin'
+      if (!builtin && !this.isResourceVisible(resource, member)) continue
       const mount = mounts.find((item) => item.resourceId === resource.id)
       if (options.filter === 'mounted' && mount === undefined) continue
       const effectiveVersion = mount === undefined ? resource.version : mount.mode === 'follow-latest' ? resource.version : mount.version
@@ -4040,6 +4066,7 @@ export class GovernanceService {
         tags: resource.tags ?? [],
         version: resource.version,
         status: resource.status,
+        source: resourceScopeOf(resource),
         mounted: mount !== undefined,
         mountId: mount?.id ?? null,
         mountMode: mount?.mode ?? null,
@@ -4052,7 +4079,7 @@ export class GovernanceService {
     rows.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
     return {
       resources: rows,
-      note: '只展示已发布且授权给当前成员的资源；锁定版本的挂载不会随升级变化。',
+      note: '内置技能无需挂载即对所有成员可用；其余资源只展示已发布且授权给当前成员的项，锁定版本的挂载不会随升级变化。',
     }
   }
 
@@ -4064,13 +4091,20 @@ export class GovernanceService {
   ): { resource: SharedResource; visibilityNote: string; mounted: boolean } {
     const member = this.store.state.members.find((item) => item.id === memberId)
     const resource = this.store.state.resources.find((item) => item.id === resourceId)
-    if (resource === undefined || resource.status !== 'published' || !this.isResourceVisible(resource, member)) {
+    const builtin = resource !== undefined && resource.kind === 'skill' && resourceScopeOf(resource) === 'builtin'
+    if (resource === undefined || resource.status !== 'published' || (!builtin && !this.isResourceVisible(resource, member))) {
       throw new PobuddyError('RESOURCE_NOT_FOUND', `resource ${resourceId} not found`)
     }
     const mounted = this.store.state.mounts.some(
       (mount) => mount.resourceId === resourceId && (sessionId === undefined || mount.sessionId === sessionId),
     )
-    return { resource, visibilityNote: '授权范围：组织 / 团队 / 成员三级，未授权资源不返回。', mounted }
+    return {
+      resource,
+      visibilityNote: builtin
+        ? '内置技能随包发布，无需挂载与授权即对所有成员可用。'
+        : '授权范围：组织 / 团队 / 成员三级，未授权资源不返回。',
+      mounted,
+    }
   }
 
   /** 创建会话前解析技能选择：拒绝未授权、未发布或没有内容的技能，并留痕。 */
@@ -4088,7 +4122,8 @@ export class GovernanceService {
       const resource = this.store.state.resources.find(
         (item) => item.kind === 'skill' && (item.id === key || item.name === key),
       )
-      if (resource === undefined || !this.isResourceVisible(resource, member)) {
+      const builtin = resource !== undefined && resourceScopeOf(resource) === 'builtin'
+      if (resource === undefined || (!builtin && !this.isResourceVisible(resource, member))) {
         await this.denyResource(ctx, 'resource.mount', key, null, '未授权或不存在')
         throw new PobuddyError('RESOURCE_NOT_AUTHORIZED', `技能 ${key} 未授权或不存在`)
       }
@@ -4262,6 +4297,9 @@ export class GovernanceService {
   /**
    * 会话技能目录（S3）：挂载 + 已发布 + 当前仍授权 + 模型可调用，才进入模型可见清单。
    * 取消授权或下线后，即使历史挂载还在也不再返回。
+   *
+   * 内置技能（design §0.2）不看挂载与授权：已发布且有内容就进入每个会话的目录；
+   * 与挂载同名时按 `builtin > mount` 只保留一条，避免模型看到两份正文。
    */
   async sessionSkillCatalog(sessionId: string): Promise<SkillCatalogEntry[]> {
     let owner: string
@@ -4273,12 +4311,31 @@ export class GovernanceService {
     const state = this.store.state
     const member = state.members.find((item) => item.id === owner)
     const entries: SkillCatalogEntry[] = []
+    const seen = new Set<string>()
+    for (const resource of this.builtinSkills()) {
+      const record = this.currentVersionRecord(resource)
+      if (record === undefined) continue
+      entries.push({
+        resourceId: resource.id,
+        // 内置技能没有挂载记录；用固定前缀区分，端侧不解析该值。
+        mountId: `builtin:${resource.id}`,
+        name: resource.name,
+        displayName: resource.displayName ?? resource.name,
+        description: resource.description ?? '',
+        whenToUse: resource.whenToUse ?? null,
+        version: record.version,
+        checksum: record.checksum,
+        mode: 'follow-latest',
+      })
+      seen.add(resource.name)
+    }
     for (const mount of state.mounts.filter((item) => item.sessionId === sessionId)) {
       const resource = state.resources.find((item) => item.id === mount.resourceId)
       if (resource === undefined || resource.kind !== 'skill') continue
       if (resource.status !== 'published') continue
       if (resource.invocation?.modelInvocable === false) continue
       if (!this.isResourceVisible(resource, member)) continue
+      if (seen.has(resource.name)) continue
       const version = mount.mode === 'follow-latest' ? resource.version : mount.version
       const record = this.versionRecord(resource, version)
       if (record === undefined) continue
@@ -4293,6 +4350,7 @@ export class GovernanceService {
         checksum: record.checksum,
         mode: mount.mode,
       })
+      seen.add(resource.name)
     }
     return entries.sort((left, right) => left.name.localeCompare(right.name))
   }
@@ -4314,7 +4372,7 @@ export class GovernanceService {
     return {
       name: 'skill',
       description: [
-        '加载本会话已挂载的技能说明。技能是可复用的任务指令集，必须先加载再按正文执行。',
+        '加载本会话可用的技能说明（内置技能与已挂载技能）。技能是可复用的任务指令集，必须先加载再按正文执行。',
         '可用技能：',
         ...lines,
         '当用户点名技能或任务明显匹配时，调用本工具并传入准确技能名；不要凭摘要臆测正文。',

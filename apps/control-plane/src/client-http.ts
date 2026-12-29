@@ -39,6 +39,7 @@ import type {
   SharedResource,
   SessionResourceRef,
 } from '@pobuddy/governance'
+import { resourceScopeOf } from '@pobuddy/governance'
 import { ArtifactStoreError, type ArtifactRecord, type ArtifactStore } from '@pobuddy/artifact-store'
 import type { ArtifactTicketSigner } from './artifact-ticket.ts'
 
@@ -109,6 +110,9 @@ export interface ClientGovernance {
     memberId: string,
     options: { filter?: 'all' | 'mounted'; sessionId?: string },
   ): Promise<{ resources: MemberResourceView[]; note: string }>
+  /** 内置技能免挂载即进目录（design §0.2）；建会话前据此决定是否声明 `skill`。 */
+  builtinSkills(): readonly SharedResource[]
+  skillExecutionEnabled(): boolean
   memberResourceDetail(
     memberId: string,
     resourceId: string,
@@ -687,14 +691,14 @@ export async function handleClientApi(
         const tools: string[] = expert === null ? [] : [...expert.version.config.tools]
         const model = expert === null ? requestModel : expert.version.config.modelId
         let systemPrompt = expert === null ? undefined : expert.version.config.systemPrompt
+        const modelSupportsTools = options.governance
+          .listMemberModels(member.id)
+          .models.some((item) => item.id === model && item.supportsTools)
         // 对话页不提供工具选择：Office 已启用时，为支持工具调用的模型自动声明，
         // 让模型直接生成文档而不是输出 python-docx 代码。功能开关关闭时不加，
         // 避免把「工具执行被禁用」变成建会话失败。
         if (expert === null && options.office !== undefined && options.governance.toolExecutionEnabled()) {
-          const supportsTools = options.governance
-            .listMemberModels(member.id)
-            .models.some((item) => item.id === model && item.supportsTools)
-          if (supportsTools) {
+          if (modelSupportsTools) {
             for (const tool of options.office.toolNames) {
               if (!tools.includes(tool)) tools.push(tool)
             }
@@ -704,7 +708,15 @@ export async function handleClientApi(
             }
           }
         }
-        if (skills.length > 0 && !tools.includes('skill')) tools.push('skill')
+        // 内置技能免挂载即进目录（design §0.2）：有内置技能就声明 `skill`，
+        // 否则模型看不到可用技能。不支持工具调用的模型、工具执行开关或技能开关关闭时
+        // 都不声明——否则建会话会被门禁直接拒绝。
+        const hasBuiltinSkills =
+          modelSupportsTools &&
+          options.governance.toolExecutionEnabled() &&
+          options.governance.skillExecutionEnabled() &&
+          options.governance.builtinSkills().length > 0
+        if ((skills.length > 0 || hasBuiltinSkills) && !tools.includes('skill')) tools.push('skill')
         const title = rawTitle.length > 0 ? rawTitle.slice(0, 60) : expert?.profile.displayName
         const summary = await options.plane.createSession({
           owner: member.id,
@@ -1200,6 +1212,7 @@ function projectResourceDetail(resource: SharedResource): Record<string, unknown
     tags: resource.tags ?? [],
     version: resource.version,
     status: resource.status,
+    source: resourceScopeOf(resource),
     checksum: resource.checksum,
     invocation: resource.invocation ?? { modelInvocable: true, userInvocable: true },
     updatedAt: resource.updatedAt,
@@ -1381,8 +1394,10 @@ async function projectSummary(
     workspaceMissing: document.workspaceId !== undefined && !workspaceValid,
     permissionMode: mode,
     permissionLabel: permissionLabel(mode),
+    // `skill` 是内置的只读加载工具，任何会话都会声明；权限模式是否「生效」
+    // 仍按能对工作区动手的工具判定，避免每个会话都显示生效。
     permissionEnforced:
-      options.governance.toolExecutionEnabled() && document.agent.tools.length > 0,
+      options.governance.toolExecutionEnabled() && document.agent.tools.some((tool) => tool !== 'skill'),
   }
 }
 

@@ -793,6 +793,24 @@ describe('治理域：配额与审计导出', () => {
 })
 
 describe('治理域：技能包（S1–S7）', () => {
+  it('内置技能免挂载即进入会话目录，不产生挂载记录', async () => {
+    const h = await harness()
+    await h.service.bootstrapSkills()
+    h.sessions.add('sess-builtin', { owner: 'u-chen' })
+
+    const catalog = await h.service.sessionSkillCatalog('sess-builtin')
+    expect(catalog.map((entry) => entry.name)).toEqual(['document-outline', 'frontend-audit'])
+    expect(catalog.every((entry) => entry.mode === 'follow-latest')).toBe(true)
+    expect(h.store.state.mounts.filter((mount) => mount.sessionId === 'sess-builtin')).toHaveLength(0)
+
+    const loaded = await h.service.loadSessionSkill('sess-builtin', 'document-outline')
+    expect(loaded.body).toContain('公文提纲')
+    // 目录之外的名字仍然拒绝：内置技能不等于「任意技能」。
+    await expect(h.service.loadSessionSkill('sess-builtin', 'not-mounted')).rejects.toMatchObject({
+      code: 'SKILL_NOT_MOUNTED',
+    })
+  })
+
   it('内容寻址 + 签名：加载通过；blob 被替换后校验与加载都 fail-closed', async () => {
     const content = new MemorySkillContentStore()
     const h = await harness({ skillContent: content })
