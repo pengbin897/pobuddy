@@ -30,6 +30,8 @@
       "@pobuddy/protocol": ["packages/protocol/src/index.ts"],
       "@pobuddy/mysql": ["packages/mysql/src/index.ts"],
       "@pobuddy/session-store": ["packages/session-store/src/index.ts"],
+      "@pobuddy/workspaces": ["packages/workspaces/src/index.ts"],
+      "@pobuddy/attachments": ["packages/attachments/src/index.ts"],
       "@pobuddy/durable-task": ["packages/durable-task/src/index.ts"],
       "@pobuddy/exec-host": ["packages/exec-host/src/index.ts"],
       "@pobuddy/artifact-store": ["packages/artifact-store/src/index.ts"],

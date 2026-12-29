@@ -1,4 +1,4 @@
-import type { JsonObject, JsonValue } from '@pobuddy/protocol'
+import type { JsonObject, JsonValue, PermissionMode, PermissionPreset } from '@pobuddy/protocol'
 
 /** 管理台角色（功能清单 §2 成员管理）。权限矩阵见 rbac.ts。 */
 export type AdminRole = 'owner' | 'admin' | 'member' | 'viewer'
@@ -225,12 +225,32 @@ export interface PersonalModePolicy {
   readonly updatedAt: string
 }
 
+/**
+ * 权限模式策略（设计 §5.5）。
+ *
+ * 默认放开两个预设；`full-access` 还可以被角色与合规等级收紧。
+ * 这里只表达"允许不允许"，具体沙箱边界由执行面（工具 PEP）负责。
+ */
+export interface PermissionPolicy {
+  readonly allowedModes: readonly PermissionMode[]
+  readonly fullAccessMinRole: 'member' | 'admin' | 'owner'
+  readonly denyFullAccessForHighCompliance: boolean
+  readonly updatedAt: string
+}
+
+/** 端侧权限菜单项：预设 + 当前成员是否可用与原因。 */
+export interface MemberPermissionModeView extends PermissionPreset {
+  readonly allowed: boolean
+  readonly denyReason: string | null
+}
+
 export interface PolicyBundle {
   readonly dlp: readonly DlpRule[]
   readonly approval: ApprovalPolicy
   readonly routing: RoutingPolicy
   readonly egress: EgressPolicy
   readonly personal: PersonalModePolicy
+  readonly permission: PermissionPolicy
 }
 
 export interface PolicyVersion {
@@ -299,6 +319,10 @@ export interface ModelEntry {
   readonly defaultMaxTokens: number
   readonly supportsTools: boolean
   readonly supportsReasoning: boolean
+  /**
+   * 是否接受图片输入。缺省视为不支持：未知能力必须拒绝，不能靠上游报错兜底。
+   */
+  readonly supportsVision?: boolean
   readonly visibility: ModelVisibility
   readonly status: ModelStatus
   readonly createdAt: string
@@ -351,6 +375,8 @@ export interface MemberModelView {
   readonly defaultMaxTokens: number
   readonly supportsTools: boolean
   readonly supportsReasoning: boolean
+  /** 是否接受图片输入；端侧据此决定图片入口是否可用。 */
+  readonly supportsVision: boolean
 }
 
 /** 网关配置快照（控制面 → 网关的内部契约，含解密后的密钥，只在同机内网传输）。 */
@@ -370,6 +396,8 @@ export interface GatewayConfigModel {
   readonly maxOutputTokens: number
   readonly defaultMaxTokens: number
   readonly supportsTools: boolean
+  /** 是否接受图片输入；网关据此拒绝把 image part 发往纯文本上游。 */
+  readonly supportsVision: boolean
   readonly status: ModelStatus
   readonly providerStatus: ProviderStatus
 }
@@ -1156,6 +1184,7 @@ export interface ControlGuard {
     readonly model: string
     readonly tools?: readonly string[]
     readonly executionMode?: 'managed' | 'local'
+    readonly permissionMode?: PermissionMode
   }): Promise<void>
   assertSubmit(sessionId: string): Promise<void>
 }

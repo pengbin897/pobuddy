@@ -31,11 +31,15 @@ const ASSET_FILES: readonly string[] = [
   'js/core/projection.js',
   'js/core/attach.js',
   'js/core/markdown.js',
+  'js/core/workspaces.js',
+  'js/core/uploads.js',
   'js/ui/dom.js',
   'js/ui/icons.js',
   'js/ui/artifact.js',
+  'js/ui/attachment.js',
   'js/ui/preview.js',
   'js/ui/menu.js',
+  'js/ui/permission.js',
   'js/ui/market.js',
   'js/ui/markdown.js',
   'js/ui/composer.js',
@@ -123,7 +127,7 @@ function send(res: ServerResponse, content: string, contentType: string, ui: boo
     ...(ui
       ? {
           'content-security-policy':
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         }
       : {}),
   })

@@ -8,7 +8,7 @@
 
 在此之上已落地**管理控制台 v1 与治理域台账**（阶段 3 主线）：RBAC、策略版本化、DLP/egress 检查、配额令牌桶、审批 fail-closed、只读投影、审计查询与 SIEM 导出，以及 14 个板块的 Web 管理台（含连接器 / MCP 与专家 / Agent）。
 端侧以 **WebUI 测试形态**同源托管在 `/app`（默认关闭；Electron 壳只提供窗口与安全基线，加载同一地址），覆盖 [`design/端侧APP详细设计.md`](design/端侧APP详细设计.md) 第 2 章会话工作台与第 7 章全局状态；设备准入、OIDC、附件与产物、本机执行端、会话内审批未启用，见 T9；端侧入口与浏览器入口未分离的暴露面问题见 T10。
-尚未落地的部分：阶段 2 执行面（容器/Managed Worker 路由调度，含技能脚本沙箱）、模型短期票据（T8 剩余项）、provider 凭证入 Vault、产物对象存储的 S3/MinIO 后端与 Office 高保真预览侧车（Spec 降级预览已交付）；连接器 / 专家 / 技能包已按组交付，四维配额已在网关出口强制（X2），产物旁路存储、下载链路与 PPTX/DOCX/XLSX 生成、跨轮改稿已交付（见「产物链与 Office 文档」），残余项见 [`design/TODO-agent-capabilities.md`](design/TODO-agent-capabilities.md) 与 [`design/TODO-office.md`](design/TODO-office.md)。
+尚未落地的部分：阶段 2 执行面（容器/Managed Worker 路由调度，含技能脚本沙箱）、模型短期票据（T8 剩余项）、provider 凭证入 Vault、产物对象存储的 S3/MinIO 后端与 Office 高保真预览侧车（Spec 降级预览已交付）；连接器 / 专家 / 技能包已按组交付，四维配额已在网关出口强制（X2），产物旁路存储、下载链路与 PPTX/DOCX/XLSX 生成、跨轮改稿已交付（见「产物链与 Office 文档」），残余项见 [`design/TODO-agent-capabilities.md`](design/TODO-agent-capabilities.md) 与 [`design/TODO.md`](design/TODO.md)（Office 余项为 T16–T18）。
 
 ## 一条命令验收
 
@@ -329,7 +329,7 @@ curl -sX POST localhost:8787/sessions -H 'content-type: application/json' \
 - **O4 现状**：主题白名单、编译并发池（`OFFICE_BUSY` 结构化背压，HTTP 429 + `retry-after`）、治理保留期下发、
   管理台产物页（`/admin/api/artifacts` 展示 Store 实况与最近产物，执行清理同步 `purgeExpired()`）、未注册能力引导与
   Spec 降级预览已落地；LibreOffice 高保真预览、S3/MinIO 后端与 VLM 视觉反馈仍待外部依赖，见
-  [`design/TODO-office.md`](design/TODO-office.md) §8。
+  [`design/TODO.md`](design/TODO.md) T16–T18。
 - **验收**：`tests/e2e/office-pptx.test.ts`（3）、`tests/e2e/office-revise.test.ts`（2）、
   `tests/e2e/office-docs.test.ts`（4）、`tests/e2e/office-preview.test.ts`（2）、
   `packages/office-compiler/src/office.test.ts`（9），
@@ -457,7 +457,7 @@ timer → llm → sessionPersistence → sessionData → sessions → sessionPro
 
 ## 已知欠账
 
-全部已知欠账分两处维护，不重复登记：已交付能力的欠账（T1–T10，含现状、影响、收敛动作与**可执行的完成判据**）见 [`design/TODO.md`](design/TODO.md)；连接器 / 专家 / 插件与工具执行链路的未交付工作项（G/M/E/S/X）见 [`design/TODO-agent-capabilities.md`](design/TODO-agent-capabilities.md)。
+全部已知欠账分两处维护，不重复登记：已交付能力的欠账（T1–T18，含现状、影响、收敛动作与**可执行的完成判据**；其中 T16–T18 为 2026-12-29 自 [`design/TODO-office.md`](design/TODO-office.md) 迁入的 Office 外部依赖项）见 [`design/TODO.md`](design/TODO.md)；连接器 / 专家 / 插件与工具执行链路的未交付工作项（G/M/E/S/X）见 [`design/TODO-agent-capabilities.md`](design/TODO-agent-capabilities.md)。
 
 ## 底座版本策略
 

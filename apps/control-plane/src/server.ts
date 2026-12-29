@@ -1,12 +1,14 @@
 import { createServer, type Server } from 'node:http'
 import { randomBytes } from 'node:crypto'
-import { mkdir, mkdtemp } from 'node:fs/promises'
+import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { FileArtifactStore, MemoryArtifactStore, type ArtifactStore } from '@pobuddy/artifact-store'
+import { FileUploadStore, UploadService, type AttachmentLimits } from '@pobuddy/attachments'
+import { FileWorkspaceStore, WorkspaceService } from '@pobuddy/workspaces'
 import { MysqlDatabase, type MysqlConfigInput } from '@pobuddy/mysql'
 import { FileJournalBackend, CommitLineStore, MemoryBackend, MysqlJournalBackend, type StoreBackend } from '@pobuddy/session-store'
-import { type SessionId, type SessionStore } from '@pobuddy/protocol'
+import { type SessionId, type SessionStore, type PermissionMode } from '@pobuddy/protocol'
 import { PobuddyError } from '@pobuddy/protocol'
 import {
   DshKernelHost,
@@ -60,7 +62,7 @@ export interface ClientAppConfig {
   readonly enabled?: boolean
   /** 端侧展示的环境名（如“测试环境”）。 */
   readonly envLabel?: string
-  /** 测试工作区目录；省略时使用系统临时目录。不下发端侧绝对路径。 */
+  /** 工作区根（兼容旧配置）；默认 `<dataDir>/workspaces`。 */
   readonly workspace?: string
   readonly version?: string
 }
@@ -135,6 +137,16 @@ export interface PlatformOptions {
   readonly skills?: {
     readonly allowScripts?: boolean
   }
+  /** 工作区（设计 §4）：根目录与每成员数量上限。 */
+  readonly workspaces?: {
+    readonly root?: string
+    readonly maxPerMember?: number
+  }
+  /** 附件（设计 §6）：根目录与限额；根跟随 dataDir 时落在 `/data/uploads`。 */
+  readonly uploads?: {
+    readonly root?: string
+    readonly limits?: Partial<AttachmentLimits>
+  }
 }
 
 export interface Platform {
@@ -194,6 +206,8 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
 
   // 前向引用：内核在治理服务构造前就要装配，模型上下文 / MCP 工具 / 执行端通过闭包在启动后解析。
   const adminRef: { current: GovernanceService | null } = { current: null }
+  // 附件服务同样晚于内核构造：图片解析走闭包，未启用端侧时保持 null。
+  const uploadRef: { current: UploadService | null } = { current: null }
   const platformTools: PlatformTool[] = [...(options.tools ?? [])]
   let officeApi: ClientHttpOptions['office'] | undefined
   if (options.artifactDemo === true) platformTools.push(createArtifactDemoTool({ store: artifactStore }))
@@ -294,6 +308,21 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
     ...(adminEnabled
       ? { resolveModelContext: (model: string) => adminRef.current?.modelContext(model) }
       : {}),
+    // 图片能力按当前模型目录判定：没有声明视觉能力的模型，图片在请求构建期
+    // 投影成占位文本，而不是假装看过。
+    acceptsImage: (model: string) => adminRef.current?.modelSupportsVision(model) === true,
+    readImage: async (ref: { attachmentId: string }, _model: string) => {
+      const uploads = uploadRef.current
+      if (uploads === null) return null
+      const image = await uploads.resolveRequestImage(ref.attachmentId)
+      if (image === null) return null
+      return {
+        mediaType: image.mime,
+        data: image.data.toString('base64'),
+        width: image.width,
+        height: image.height,
+      }
+    },
     ...(adminEnabled
       ? {
           toolProvider: async ({ sessionId }: { sessionId: SessionId }): Promise<readonly KernelToolDescriptor[]> => {
@@ -359,6 +388,7 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
                 trustLevel: input.trust,
                 placement: input.placement,
                 paramsSummary: summarizeToolArgs(input.args),
+                args: input.args,
               })
             },
             // 审批挂起（G3a）：真正 suspend 当前 turn，人工决策后恢复同一个调用。
@@ -433,6 +463,7 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
               model: string
               tools?: readonly string[]
               executionMode?: 'managed' | 'local'
+              permissionMode?: PermissionMode
             }) => {
               if (adminRef.current !== null) await adminRef.current.guard.assertSessionCreate(input)
             },
@@ -524,17 +555,42 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
 
   // 端侧测试形态依赖治理域（成员/只读/模型可见性）；管理台关闭时不挂载。
   let clientApi: ClientHttpOptions | null = null
+  let workspaceService: WorkspaceService | undefined
+  let uploadService: UploadService | undefined
   const appRequested = options.clientApp?.enabled === true
   if (appRequested && admin === null) {
     log('app.disabled reason=admin-console-disabled')
   } else if (appRequested && admin !== null) {
-    const workspace = options.clientApp?.workspace ?? join(tmpdir(), 'pobuddy-client')
-    await mkdir(workspace, { recursive: true })
+    const workspaceRoot =
+      options.workspaces?.root ?? options.clientApp?.workspace ?? join(dataDir, 'workspaces')
+    const workspaceStore = await FileWorkspaceStore.open({ dir: join(dataDir, 'workspace-registry'), logger: log })
+    workspaceService = new WorkspaceService({
+      store: workspaceStore,
+      root: workspaceRoot,
+      ...(options.workspaces?.maxPerMember === undefined ? {} : { maxPerMember: options.workspaces.maxPerMember }),
+      logger: log,
+    })
+    const uploadRoot = options.uploads?.root ?? join(dataDir, 'uploads', 'v1')
+    const uploadStore = await FileUploadStore.open({ dir: join(dataDir, 'upload-registry'), logger: log })
+    uploadService = new UploadService({
+      store: uploadStore,
+      root: uploadRoot,
+      ...(options.uploads?.limits === undefined ? {} : { limits: options.uploads.limits }),
+      logger: log,
+    })
+    await uploadService.init()
+    uploadRef.current = uploadService
+    // staged 超期回收在启动时跑一遍；进程内不生成长驻定时器，避免测试泄漏。
+    await uploadService.sweepStaged().catch((error: unknown) => {
+      log(`upload.sweep_failed ${error instanceof Error ? error.message : String(error)}`)
+    })
     clientApi = {
       plane,
       store,
       governance: admin,
-      workspace,
+      workspace: workspaceRoot,
+      workspaces: workspaceService,
+      uploads: uploadService,
       envLabel: options.clientApp?.envLabel ?? '测试环境',
       version: options.clientApp?.version ?? options.admin?.dshVersion ?? '0.1.0',
       artifacts: { store: artifactStore, tickets: artifactTickets },
@@ -556,6 +612,7 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
       : {
           strictIdentity: true,
           identity: { lookup: (memberId: string) => admin?.lookupMember(memberId) ?? null },
+          ...(uploadService === undefined ? {} : { uploads: uploadService }),
         }),
   })
 
@@ -614,6 +671,8 @@ export async function startPlatform(options: PlatformOptions): Promise<Platform>
     async close() {
       await attach.close()
       await plane.close()
+      await uploadService?.close()
+      await workspaceService?.close()
       await governance?.flushAudit()
       await governance?.close()
       await artifactStore.close()

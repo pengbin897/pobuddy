@@ -517,6 +517,80 @@ describe('2.1 端侧工作台（WebUI 测试形态）', () => {
     }
   })
 
+  it('权限模式：默认创建、full-access 需确认、切权落文档与审计', async () => {
+    const test = await startTestPlatform({ turns: [{ text: 'ok' }], clientApp: { enabled: true } })
+    try {
+      const created = await createSession(test, 'u-chen')
+      expect(created).toMatchObject({
+        permissionMode: 'default',
+        permissionLabel: '默认权限',
+        permissionEnforced: false,
+      })
+
+      const modes = await appFetch(test, '/app/api/permissions', { member: 'u-chen' })
+      expect(modes.status).toBe(200)
+      expect(modes.json.modes.map((mode: { id: string }) => mode.id)).toEqual(['default', 'full-access'])
+      expect(modes.json.modes.every((mode: { allowed: boolean }) => mode.allowed)).toBe(true)
+
+      const invalid = await appFetch(test, `/app/api/sessions/${created.id}/permission`, {
+        method: 'POST',
+        member: 'u-chen',
+        body: { mode: 'root' },
+      })
+      expect(invalid.status).toBe(400)
+      expect(invalid.json.error.code).toBe('PERMISSION_MODE_INVALID')
+
+      const noConfirm = await appFetch(test, `/app/api/sessions/${created.id}/permission`, {
+        method: 'POST',
+        member: 'u-chen',
+        body: { mode: 'full-access' },
+      })
+      expect(noConfirm.status).toBe(400)
+      expect(noConfirm.json.error.code).toBe('PERMISSION_CONFIRM_REQUIRED')
+
+      const switched = await appFetch(test, `/app/api/sessions/${created.id}/permission`, {
+        method: 'POST',
+        member: 'u-chen',
+        body: { mode: 'full-access', confirm: true },
+      })
+      expect(switched.status).toBe(200)
+      expect(switched.json).toMatchObject({ permissionMode: 'full-access', permissionLabel: '完全控制权限' })
+
+      const reread = await appFetch(test, `/app/api/sessions/${created.id}`, { member: 'u-chen' })
+      expect(reread.json.permissionMode).toBe('full-access')
+
+      // 切权不回写 agent 之外的东西：模型、工作区路径保持原值。
+      const listed = await appFetch(test, '/app/api/sessions', { member: 'u-chen' })
+      expect(listed.json.sessions[0].permissionMode).toBe('full-access')
+
+      const cross = await appFetch(test, `/app/api/sessions/${created.id}/permission`, {
+        method: 'POST',
+        member: 'u-he',
+        body: { mode: 'default', confirm: true },
+      })
+      expect(cross.status).toBe(404)
+
+      const audit = await adminFetch(
+        test,
+        `/admin/api/audit?action=session.permission.change&sessionId=${created.id}`,
+        { token: OWNER },
+      )
+      expect(audit.status).toBe(200)
+      expect(audit.json.total).toBeGreaterThanOrEqual(1)
+      expect(audit.json.events[0]).toMatchObject({ action: 'session.permission.change', result: 'success' })
+
+      const back = await appFetch(test, `/app/api/sessions/${created.id}/permission`, {
+        method: 'POST',
+        member: 'u-chen',
+        body: { mode: 'default' },
+      })
+      expect(back.status).toBe(200)
+      expect(back.json.permissionMode).toBe('default')
+    } finally {
+      await test.close()
+    }
+  })
+
   it('模型目录：default 由服务端计算，未授权模型不可见，不泄露密钥字段', async () => {
     const test = await startTestPlatform({ turns: [{ text: 'ok' }], clientApp: { enabled: true } })
     try {

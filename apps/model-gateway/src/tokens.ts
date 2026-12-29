@@ -12,7 +12,7 @@ export function estimateInputTokens(
 ): number {
   let characters = 0
   for (const message of messages) {
-    characters += message.content.length
+    characters += contentCharacters(message.content)
     characters += 8
     if (message.toolCallId !== undefined) characters += message.toolCallId.length
     for (const call of message.toolCalls ?? []) {
@@ -21,6 +21,23 @@ export function estimateInputTokens(
   }
   if (tools !== undefined && tools.length > 0) characters += JSON.stringify(tools).length
   return Math.ceil(characters / 4) + 16
+}
+
+/**
+ * 图片按固定等价字符折算。
+ *
+ * 直接累加 base64 长度会把一张图算成上万 token，导致明明在窗口内的请求被提前拒绝；
+ * 这里按「一张图约一千 token」的保守经验值计入。
+ */
+const IMAGE_CHARACTER_EQUIVALENT = 4_000
+
+function contentCharacters(content: GatewayMessage['content']): number {
+  if (typeof content === 'string') return content.length
+  let total = 0
+  for (const part of content) {
+    total += part.type === 'text' ? part.text.length : IMAGE_CHARACTER_EQUIVALENT
+  }
+  return total
 }
 
 /** 输出上限：请求值不得超过模型硬上限；未指定时取模型默认值。 */

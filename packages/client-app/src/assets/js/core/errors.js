@@ -79,6 +79,101 @@ const COPY = {
     message: '请返回会话列表。',
     action: '返回列表；不提示会话是否存在。',
   },
+  PERMISSION_MODE_DENIED: {
+    title: '组织策略不允许该权限模式',
+    message: '当前角色或合规等级不能使用完全控制权限。',
+    action: '保持默认权限，或联系管理员调整策略。',
+  },
+  PERMISSION_MODE_INVALID: {
+    title: '权限模式不合法',
+    message: '只支持默认权限与完全控制权限。',
+    action: '刷新页面后重新选择。',
+  },
+  PERMISSION_CONFIRM_REQUIRED: {
+    title: '需要确认风险后才能开启',
+    message: '完全控制权限必须先勾选风险确认。',
+    action: '重新选择并完成确认。',
+  },
+  WORKSPACE_NOT_FOUND: {
+    title: '工作区不存在或无权访问',
+    message: '工作区可能已被删除，或属于其他账号。',
+    action: '刷新工作区列表后重新选择。',
+  },
+  WORKSPACE_NAME_INVALID: {
+    title: '工作区名称不合法',
+    message: '请输入 1–40 个字符，不能只包含空白。',
+    action: '修改名称后重试。',
+  },
+  WORKSPACE_LIMIT_EXCEEDED: {
+    title: '工作区数量已达上限',
+    message: '最多 50 个工作区。',
+    action: '先删除不再使用的工作区，再新建。',
+  },
+  WORKSPACE_PATH_UNAVAILABLE: {
+    title: '工作区目录暂不可用',
+    message: '服务端无法访问该工作区目录。',
+    action: '稍后重试，或联系管理员检查存储。',
+  },
+  WORKSPACE_DELETED: {
+    title: '工作区已删除',
+    message: '该工作区已被删除，不能用于新建会话。',
+    action: '选择其他工作区或新建一个。',
+  },
+  UPLOAD_NOT_FOUND: {
+    title: '附件不存在或无权访问',
+    message: '附件可能已过期，或不属于当前会话。',
+    action: '重新上传该文件。',
+  },
+  UPLOAD_EMPTY: {
+    title: '文件内容为空',
+    message: '空文件不会进入附件库。',
+    action: '选择有内容的文件后重试。',
+  },
+  UPLOAD_TOO_LARGE: {
+    title: '文件超过大小上限',
+    message: '请压缩或拆分后重试。',
+    action: '压缩包可按需拆分，或改用文本粘贴。',
+  },
+  UPLOAD_QUOTA_EXCEEDED: {
+    title: '附件空间不足',
+    message: '已达到成员附件配额。',
+    action: '删除不再需要的附件后再上传。',
+  },
+  UPLOAD_UNSUPPORTED_TYPE: {
+    title: '暂不支持该文件类型',
+    message: '支持文本、图片、Word/Excel/PPT 与 ZIP/TAR。',
+    action: '转换格式或只粘贴关键内容。',
+  },
+  UPLOAD_DECODE_FAILED: {
+    title: '文本解码失败',
+    message: '文件不是有效的 UTF-8 文本。',
+    action: '另存为 UTF-8 后重试。',
+  },
+  UPLOAD_ENCRYPTED: {
+    title: '文件已加密',
+    message: '带密码的 Office 文档无法解析。',
+    action: '解除密码保护后重新上传。',
+  },
+  UPLOAD_EXTRACT_FAILED: {
+    title: '附件解析失败',
+    message: '未能从该文件提取可读内容。',
+    action: '重试、转换格式，或下载后自行查看。',
+  },
+  UPLOAD_EXTRACT_TIMEOUT: {
+    title: '附件解析超时',
+    message: '文件过大或结构过于复杂。',
+    action: '拆分压缩包或缩小文件后重试。',
+  },
+  UPLOAD_ARCHIVE_UNSAFE: {
+    title: '压缩包被拒绝',
+    message: '包含路径穿越、符号链接或超限条目。',
+    action: '重新打包为普通文件后上传。',
+  },
+  UPLOAD_VISION_UNAVAILABLE: {
+    title: '当前模型不支持图片',
+    message: '该模型没有视觉能力。',
+    action: '移除图片，或改用支持图片的模型新建会话。',
+  },
   STORE_SESSION_NOT_FOUND: {
     title: '会话不存在或无权访问',
     message: '请返回会话列表。',

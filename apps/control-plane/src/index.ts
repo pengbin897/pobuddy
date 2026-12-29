@@ -7,6 +7,7 @@ export * from './platform-tools.ts'
 export * from './server.ts'
 
 import { mysqlConfigFromEnv, type MysqlConfigInput } from '@pobuddy/mysql'
+import type { AttachmentLimits } from '@pobuddy/attachments'
 import { createEchoTool } from './platform-tools.ts'
 import { OFFICE_TOOL_NAMES } from './office/index.ts'
 import { startPlatform, type AdminConsoleOptions, type ClientAppConfig, type Platform } from './server.ts'
@@ -35,11 +36,22 @@ export interface ControlPlaneEnvConfig {
   readonly office?: { readonly enabled: true; readonly toolNames?: readonly string[] }
   /** 启用的内置工具名（POBUDDY_TOOLS，逗号分隔）；默认空。 */
   readonly toolNames: readonly string[]
+  /** 工作区根（POBUDDY_WORKSPACE_ROOT）；默认 `<dataDir>/workspaces`。 */
+  readonly workspaceRoot?: string
+  /** 附件根与限额（POBUDDY_UPLOAD_*）。 */
+  readonly uploadRoot?: string
+  readonly uploadLimits?: Partial<AttachmentLimits>
 }
 
 function envFlag(value: string | undefined): boolean | undefined {
   if (value === undefined) return undefined
   return value === '1' || value.toLowerCase() === 'true' || value.toLowerCase() === 'yes'
+}
+
+function envInt(value: string | undefined): number | undefined {
+  if (value === undefined || value.trim().length === 0) return undefined
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : undefined
 }
 
 function sessionStoreMode(value: string | undefined): SessionStoreMode | undefined {
@@ -82,6 +94,19 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ControlPlan
             ? {}
             : { toolNames: officeNames }),
         }
+  const workspaceRoot = env['POBUDDY_WORKSPACE_ROOT'] ?? env['POBUDDY_APP_WORKSPACE']
+  const uploadRoot = env['POBUDDY_UPLOAD_ROOT']
+  const uploadLimits: Partial<AttachmentLimits> = {
+    ...(envInt(env['POBUDDY_UPLOAD_MAX_BYTES']) === undefined
+      ? {}
+      : { maxFileBytes: envInt(env['POBUDDY_UPLOAD_MAX_BYTES']) as number }),
+    ...(envInt(env['POBUDDY_UPLOAD_MAX_MESSAGE_BYTES']) === undefined
+      ? {}
+      : { maxMessageBytes: envInt(env['POBUDDY_UPLOAD_MAX_MESSAGE_BYTES']) as number }),
+    ...(envInt(env['POBUDDY_UPLOAD_MEMBER_QUOTA_BYTES']) === undefined
+      ? {}
+      : { memberQuotaBytes: envInt(env['POBUDDY_UPLOAD_MEMBER_QUOTA_BYTES']) as number }),
+  }
   return {
     port: Number(env['PORT'] ?? 8787),
     host: env['POBUDDY_HOST'] ?? '0.0.0.0',
@@ -113,6 +138,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): ControlPlan
     ...(toolNames.includes('artifact-demo') ? { artifactDemo: true } : {}),
     ...(office === undefined ? {} : { office }),
     ...(env['POBUDDY_SECRET_KEY'] === undefined ? {} : { artifacts: { ticketKey: env['POBUDDY_SECRET_KEY'] } }),
+    ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
+    ...(uploadRoot === undefined ? {} : { uploadRoot }),
+    ...(uploadLimits === undefined ? {} : { uploadLimits }),
     toolNames,
   }
 }
@@ -139,6 +167,15 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<Platfo
     admin: config.admin,
     clientApp: config.app,
     ...(config.skills === undefined ? {} : { skills: config.skills }),
+    ...(config.workspaceRoot === undefined ? {} : { workspaces: { root: config.workspaceRoot } }),
+    ...(config.uploadRoot === undefined && config.uploadLimits === undefined
+      ? {}
+      : {
+          uploads: {
+            ...(config.uploadRoot === undefined ? {} : { root: config.uploadRoot }),
+            ...(config.uploadLimits === undefined ? {} : { limits: config.uploadLimits }),
+          },
+        }),
     logger: (line) => process.stderr.write(`${line}\n`),
   })
   const wildcard = config.host === '0.0.0.0' || config.host === '::' || config.host === '[::]'

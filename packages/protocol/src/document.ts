@@ -1,4 +1,5 @@
 import type { SessionId, UserId } from './ids.ts'
+import { DEFAULT_PERMISSION_MODE, type PermissionMode } from './permission.ts'
 
 /**
  * Agent 运行配置。设计 §3.2「kernel 配置即数据」：这些值来自 Session Document，
@@ -64,6 +65,16 @@ export interface SessionDocument {
   readonly agent: AgentConfig
   readonly status: SessionStatus
   readonly executionMode: ExecutionMode
+  /**
+   * 权限模式：创建时写入，之后只能通过切权 API 走 CAS 修改。
+   * 旧文档没有该字段，读取时用 `permissionModeOf` 归一为 `default`。
+   */
+  readonly permissionMode?: PermissionMode
+  /**
+   * 工作区归属（设计 §4.2）：创建时写入、之后不可变；省略表示旧会话或未分组。
+   * 读取时仍校验 `workspace.path === agent.cwd`，不一致按损坏处理，不静默归组。
+   */
+  readonly workspaceId?: string
   readonly owner: UserId
   /** 端侧展示标题；创建时可由调用方提供，缺省由端侧 API 从首条消息派生。 */
   readonly title?: string
@@ -84,6 +95,8 @@ export function createDocument(input: {
   agent: AgentConfig
   now: string
   executionMode?: ExecutionMode
+  permissionMode?: PermissionMode
+  workspaceId?: string
   title?: string
   expert?: ExpertBinding
 }): SessionDocument {
@@ -93,6 +106,8 @@ export function createDocument(input: {
     agent: input.agent,
     status: 'active',
     executionMode: input.executionMode ?? 'managed',
+    permissionMode: input.permissionMode ?? DEFAULT_PERMISSION_MODE,
+    ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
     owner: input.owner,
     ...(input.title === undefined ? {} : { title: input.title }),
     ...(input.expert === undefined ? {} : { expert: input.expert }),
@@ -100,6 +115,11 @@ export function createDocument(input: {
     createdAt: input.now,
     updatedAt: input.now,
   }
+}
+
+/** 旧文档缺省权限模式时按 `default` 处理；这是读路径的唯一归一入口。 */
+export function permissionModeOf(document: Pick<SessionDocument, 'permissionMode'>): PermissionMode {
+  return document.permissionMode ?? DEFAULT_PERMISSION_MODE
 }
 
 /** CAS 写入信封：`expectedVersion` 必须等于存储中当前版本。 */

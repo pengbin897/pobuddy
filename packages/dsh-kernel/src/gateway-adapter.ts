@@ -8,12 +8,34 @@ import {
   type PreparedAdapterCall,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { PobuddyError, type GatewayChunk, type GatewayRequest, type GatewayToolSchema, type PobuddyErrorCode } from '@pobuddy/protocol'
+import {
+  PobuddyError,
+  type GatewayChunk,
+  type GatewayContentPart,
+  type GatewayRequest,
+  type GatewayToolSchema,
+  type PobuddyErrorCode,
+} from '@pobuddy/protocol'
 
 /** 模型目录提供给内核的上下文信息（管理端 §6.5）。 */
 export interface ModelContextInfo {
   readonly contextWindow: number
   readonly defaultMaxTokens?: number
+}
+
+/** 消息里图片块携带的附件引用；本仓只用到这几个字段。 */
+export interface GatewayImageRef {
+  readonly attachmentId: string
+  readonly mediaType: string
+  readonly name?: string
+}
+
+/** 解析后的请求图片：已归一化类型、base64 与已校验尺寸。 */
+export interface GatewayRequestImage {
+  readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp'
+  readonly data: string
+  readonly width: number
+  readonly height: number
 }
 
 export interface GatewayAdapterOptions {
@@ -34,6 +56,13 @@ export interface GatewayAdapterOptions {
    * 由 `DshKernelHost.ensureSession` 注入；缺失时只保留 model/org 维度。
    */
   readonly resolveIdentity?: (sessionId: string) => { readonly userId?: string } | undefined
+  /**
+   * 把附件引用解析成请求字节。缺失时遇到图片一律按「不支持」投影成占位文本，
+   * 绝不静默丢弃——那会让模型在没看到图的情况下回答。
+   */
+  readonly readImage?: (ref: GatewayImageRef, model: string) => Promise<GatewayRequestImage | null>
+  /** 当前模型是否接受图片输入；省略按不接受处理。 */
+  readonly acceptsImage?: (model: string) => boolean
   readonly fetchImpl?: typeof fetch
 }
 
@@ -101,10 +130,15 @@ export class GatewayLlmAdapter extends LlmAdapter {
     const sessionId = options.sessionId === undefined ? undefined : String(options.sessionId)
     const userId =
       sessionId === undefined ? undefined : this.options.resolveIdentity?.(sessionId)?.userId
+    const readImage = this.options.readImage
+    const images: ImageResolution = {
+      accepts: this.options.acceptsImage?.(options.model) === true,
+      ...(readImage === undefined ? {} : { read: (ref: GatewayImageRef) => readImage(ref, options.model) }),
+    }
     const request: GatewayRequest = {
       provider: this.options.upstreamProvider ?? this.route,
       model: options.model,
-      messages: toGatewayMessages(messages),
+      messages: await toGatewayMessages(messages, images),
       ...(sessionId === undefined ? {} : { sessionId: sessionId as NonNullable<GatewayRequest['sessionId']> }),
       ...(userId === undefined ? {} : { userId: userId as NonNullable<GatewayRequest['userId']> }),
       ...(options.tools === undefined
@@ -280,36 +314,81 @@ interface MessageLike {
   readonly toolCallId?: string
 }
 
-function toGatewayMessages(messages: readonly MessageLike[]): GatewayRequest['messages'] {
-  return messages.map((message) => {
-    const content = extractText(message.content)
-    if (message.role === 'assistant') {
-      const calls = extractToolCalls(message.content)
-      return { role: 'assistant' as const, content, ...(calls.length === 0 ? {} : { toolCalls: calls }) }
-    }
-    if (message.role === 'tool') {
-      return {
-        role: 'tool' as const,
-        content,
-        ...(message.toolCallId === undefined ? {} : { toolCallId: message.toolCallId }),
-      }
-    }
-    if (message.role === 'system') return { role: 'system' as const, content }
-    return { role: 'user' as const, content }
-  })
+/** 图片解析策略：是否接受 + 如何取字节。缺失 read 时一律投影成占位文本。 */
+interface ImageResolution {
+  readonly accepts: boolean
+  readonly read?: (ref: GatewayImageRef) => Promise<GatewayRequestImage | null>
 }
 
-function extractText(content: unknown): string {
+function omittedImageText(ref: GatewayImageRef | undefined): string {
+  const id = ref?.attachmentId ?? 'unknown'
+  return `[image ${id} omitted: the current model accepts text only]`
+}
+
+/**
+ * 把一条消息的内容转成网关线格式。
+ *
+ * 只有一个文本片段时塌缩成字符串，绝大多数没有图片的消息因此与旧格式完全一致；
+ * 出现图片时才发送片段数组。接受图片但解析失败按错误处理，而不是丢掉图。
+ */
+async function toContent(content: unknown, images: ImageResolution): Promise<string | GatewayContentPart[]> {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
-  const parts: string[] = []
+  const parts: GatewayContentPart[] = []
   for (const block of content) {
-    if (typeof block === 'object' && block !== null && (block as { type?: string }).type === 'text') {
-      const text = (block as { text?: unknown }).text
-      if (typeof text === 'string') parts.push(text)
+    if (typeof block !== 'object' || block === null) continue
+    const typed = block as { type?: string; text?: unknown; attachment?: GatewayImageRef }
+    if (typed.type === 'text') {
+      if (typeof typed.text === 'string' && typed.text.length > 0) parts.push({ type: 'text', text: typed.text })
+      continue
     }
+    if (typed.type !== 'image') continue
+    const ref = typed.attachment
+    if (!images.accepts || images.read === undefined || ref === undefined) {
+      parts.push({ type: 'text', text: omittedImageText(ref) })
+      continue
+    }
+    const image = await images.read(ref)
+    if (image === null) {
+      throw new PobuddyError('UPLOAD_NOT_FOUND', `图片附件 ${ref.attachmentId} 的内容不可用`)
+    }
+    parts.push({ type: 'image', ...image, attachmentId: ref.attachmentId })
   }
-  return parts.join('')
+  // 没有图片时就按旧格式拼接成字符串：多段系统提示等消息与改动前完全一致，
+  // 只有真正含图片的消息才发送片段数组。
+  if (parts.every((part) => part.type === 'text')) {
+    return parts.map((part) => (part.type === 'text' ? part.text : '')).join('')
+  }
+  return parts
+}
+
+async function toGatewayMessages(
+  messages: readonly MessageLike[],
+  images: ImageResolution,
+): Promise<GatewayRequest['messages']> {
+  const output: GatewayRequest['messages'][number][] = []
+  for (const message of messages) {
+    const content = await toContent(message.content, images)
+    if (message.role === 'assistant') {
+      const calls = extractToolCalls(message.content)
+      output.push({ role: 'assistant', content, ...(calls.length === 0 ? {} : { toolCalls: calls }) })
+      continue
+    }
+    if (message.role === 'tool') {
+      output.push({
+        role: 'tool',
+        content,
+        ...(message.toolCallId === undefined ? {} : { toolCallId: message.toolCallId }),
+      })
+      continue
+    }
+    if (message.role === 'system') {
+      output.push({ role: 'system', content })
+      continue
+    }
+    output.push({ role: 'user', content })
+  }
+  return output
 }
 
 function extractToolCalls(content: unknown): { id: string; name: string; arguments: string }[] {

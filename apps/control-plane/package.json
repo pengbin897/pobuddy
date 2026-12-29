@@ -21,6 +21,8 @@
     "@pobuddy/office-compiler": "workspace:*",
     "@pobuddy/protocol": "workspace:*",
     "@pobuddy/session-store": "workspace:*",
+    "@pobuddy/workspaces": "workspace:*",
+    "@pobuddy/attachments": "workspace:*",
     "ws": "^8.18.0"
   },
   "devDependencies": {

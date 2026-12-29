@@ -14,10 +14,12 @@ import {
   type PobuddyErrorCode,
   type SessionDocument,
   type SessionStore,
+  type UploadRecord,
 } from '@pobuddy/protocol'
-import type { ControlPlane } from './runtime.ts'
+import type { ControlPlane, SubmissionEntry } from './runtime.ts'
 import { buildBacklog } from './http.ts'
 import type { LiveStreams } from './live.ts'
+import { toAttachmentRef, type UploadService } from '@pobuddy/attachments'
 
 export interface AttachMember {
   readonly id: string
@@ -43,6 +45,8 @@ export interface AttachOptions {
   readonly lease?: (sessionId: ReturnType<typeof asSessionId>) => { readonly epoch: number } | undefined
   /** 未提交的输出实时流；缺省时端侧只看到已提交条目。 */
   readonly live?: LiveStreams
+  /** 附件服务（设计 §6.3）：提供时 submit 帧可携带 uploadIds。 */
+  readonly uploads?: UploadService
 }
 
 interface Connection {
@@ -263,9 +267,40 @@ export class AttachHub {
     }
     await this.options.plane.precheckSubmit(connection.sessionId)
     const summary = await this.options.store.readSummary(connection.sessionId)
+    const uploadIds = Array.isArray(frame.input?.uploadIds)
+      ? frame.input.uploadIds.filter((id): id is string => typeof id === 'string')
+      : []
+    let modelText = text
+    let entry: SubmissionEntry | undefined
+    let records: readonly UploadRecord[] = []
+    if (uploadIds.length > 0) {
+      if (this.options.uploads === undefined) {
+        throw new PobuddyError('BAD_REQUEST', 'attachments are not enabled on this deployment')
+      }
+      // 装配在 ack 之前完成：附件校验失败直接回错误，不产生"已提交"的假象。
+      const assembled = await this.options.uploads.assemble({
+        sessionId: connection.sessionId,
+        owner: summary.document.owner,
+        text,
+        uploadIds,
+      })
+      modelText = assembled.submission.text
+      records = assembled.records
+      entry = {
+        text,
+        attachments: assembled.records.map(toAttachmentRef),
+        ...(assembled.submission.context.length === 0 ? {} : { context: assembled.submission.context }),
+      }
+    }
     this.send(socket, { type: 'submission_ack', submissionId, seq: summary.headSeq })
-    this.log(`attach.submit session=${connection.sessionId} submission=${submissionId}`)
-    void this.options.plane.submit(connection.sessionId, text).catch((error: unknown) => {
+    if (records.length > 0 && this.options.uploads !== undefined) {
+      // 已确认的消息不能再被删除：先绑定，再异步执行本轮。
+      await this.options.uploads.bind(records).catch((error: unknown) => {
+        this.log(`attach.bind_failed session=${connection.sessionId} ${describe(error)}`)
+      })
+    }
+    this.log(`attach.submit session=${connection.sessionId} submission=${submissionId} uploads=${uploadIds.length}`)
+    void this.options.plane.submit(connection.sessionId, modelText, entry).catch((error: unknown) => {
       this.send(socket, {
         type: 'error',
         error: toErrorShape(error instanceof PobuddyError ? error : new PobuddyError('KERNEL_AGENT_FAILED', describe(error))),

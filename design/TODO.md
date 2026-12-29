@@ -9,6 +9,13 @@
 > 2026-12-23：**T2 与 T7 已收敛**（MySQL 持久化后端 + 治理版本化台账 + server 侧 Compose 部署）。
 > 判据：`POBUDDY_TEST_MYSQL_URL=... pnpm test:store:mysql`、`pnpm test:governance:mysql` 全绿；
 > 部署方式见 README「Docker Compose 部署（server 侧）」。
+>
+> 2026-12-29：**权限模式阶段 A 已交付**（PM-1 协议与文档字段、PM-2 治理门禁与审计、PM-5 端侧 chip/菜单/确认/角标；
+> 执行面以治理层 PEP 静态围栏 `packages/governance/src/permission.ts` 替代，`permissionEnforced` 按「开关 && 工具集非空」如实投影，默认对话为 false）。
+> 剩余欠账：执行面接线见 T11、会话工作区见 T12、管理端权限策略展示见 T13、文件上传见 T14、权限 UI 的 DOM 验收见 T15。
+>
+> 2026-12-29：**Office O4 剩余三项迁入**（T16 LibreOffice 高保真预览、T17 `supportsVision` 视觉反馈、T18 S3/MinIO 后端），
+> 均因外部依赖标为 blocked；其余 O 组工作项已收敛，`TODO-office.md` 只保留交付记录。
 
 | 编号 | 欠账 | 一句话说明 | 优先级 | 来源 | 状态 |
 |---|---|---|---|---|---|
@@ -20,6 +27,14 @@
 | T8 | 四维配额已出口强制，但模型短期票据未接入 | 超额请求现在会被网关真正挡住；剩下的问题是网关只认共享令牌，身份可伪造。 | P1 | 管理端详细设计 §6.8、§6.11 | doing（配额已收敛，票据未接入） |
 | T9 | 端侧 P1 剩余能力未交付（OIDC/设备准入、附件产物、本机执行端、会话内审批） | 端侧现在只是联调版：身份可冒充、工具只显示不执行；做完能凭登录 + 公司设备批准正式使用，工具在本机执行并逐次审批。 | P1 | 端侧设计 §0.6、§1.4–§1.7、§2.12、第 4/5 章 | open |
 | T10 | 端侧 `/app` 开关与客户端边界未分离（WebUI 与 Electron 共用入口、无认证暴露面） | 端侧应用和浏览器测试页共用一个开关，开一个就等于开另一个；做完两条入口分开，默认只在本机可用。 | P1 | 端侧设计 §1.4–§1.6、部署安全 | open |
+| T11 | 权限模式执行面未接线（PM-3/PM-4/PM-6） | 现在只有治理层静态围栏，没有文件系统沙箱和真实文件工具；`permissionEnforced` 通常为 false，端侧只能显示「未生效」。 | P1 | 端侧设计 §5.3–§5.4、§5.7 | open |
+| T12 | 会话工作区（WS 组）未实现，权限围栏落在共享目录 | 所有会话共用部署级目录，默认权限挡不住「读别的会话文件」；做完每个会话有自己的工作区，边界才名副其实。 | P1 | 端侧设计 §4、§7.1 | open |
+| T13 | 管理端「策略与 PEP」页未展示权限策略 | 后端能改权限策略，管理台看不到也不能改，字段等于藏在接口里。 | P2 | 端侧设计 §5.5、§7.2 | open |
+| T14 | 文件上传（UP 组）未开工 | 端侧只能纯文本对话，传不了附件；做完可传文档/表格/压缩包/图片并进入上下文。 | P2 | 端侧设计 §6、§7.3 | open |
+| T15 | 权限 UI 缺 DOM 级自动化验收（PM-5 剩余） | 权限 chip、确认弹窗、禁用态只有接口层 e2e，渲染层改坏了测试发现不了。 | P2 | 端侧设计 §5.6、§7.2 PM-5 | open |
+| T16 | Office 高保真预览侧车未交付 | 预览现在只是按 Spec 重建的 HTML；做完能看到与下载文件一致的 PDF/缩略图。 | P2 | `office-suite.md` §10.1、§15 风险 7；自 `TODO-office.md` O4 迁出 | blocked |
+| T17 | 模型目录缺 `supportsVision`，Office 溢出无视觉反馈 | 版面溢出目前靠字宽估算；做完能让视觉模型看真实渲染再判断。 | P2 | `office-suite.md` §15 风险 1/4；自 `TODO-office.md` O4 迁出 | blocked |
+| T18 | Artifact Store 缺 S3/MinIO 后端 | 产物只能存本机磁盘，多实例要共享卷；做完可接对象存储并在实例间共享。 | P2 | `office-suite.md` §9；自 `TODO-office.md` O4 迁出 | blocked |
 
 ---
 
@@ -125,7 +140,7 @@ attach 首屏已是「游标 + 尾部窗口 + 超窗 resync」，禁止全量重
 - MCP / worker 工具级短期令牌签发（Provider 密钥已改为加密文件存储，见 `packages/governance/src/secrets.ts`；Vault/KMS 适配属后续）
 - ~~Artifact Store 的真实对象存储与预签名/鉴权代理~~（2026-12-27 已交付本地内容寻址存储 + 票据下载：
   `packages/artifact-store`、`/app/api/artifacts/*`、端侧产物卡，见 [`office-suite.md`](office-suite.md) §9–§10）；
-  剩余：S3/MinIO 后端、治理保留策略与 Store 对齐、管理台产物页
+  剩余：S3/MinIO 后端（2026-12-29 迁入 T18）；治理保留策略与 Store 对齐、管理台产物页已随 O4 交付（2026-12-27）。
 
 管理台 v1、治理台账（RBAC/策略版本化/配额/审批/审计导出）已落地，见 `packages/governance` 与 README「管理控制台」。
 
@@ -232,6 +247,226 @@ attach 首屏已是「游标 + 尾部窗口 + 超窗 resync」，禁止全量重
 
 **关联位置**
 `docker-compose.yml`、`.env.example`、`apps/control-plane/src/server.ts`、`packages/client-app/src/server.ts`、`apps/desktop/src/host.js`、README「端侧形态」
+
+---
+
+## T11 权限模式执行面未接线（PM-3/PM-4/PM-6）
+
+**现状**
+- 已交付的是治理域 PEP 的**静态**围栏：`packages/governance/src/permission.ts` 的 `checkPermissionFence` 在 `authorizeToolCall` 路由前执行，把 `file_path`/`path`/`cwd` 等参数 canonical 后与 `document.agent.cwd` 比较，越界拒绝；`bash`/`shell`/`exec` 类工具在默认模式直接拒绝；`sandbox_permissions`、`full_access` 等放宽参数在非 full-access 下拒绝；拒绝落 `tool.permission.denied` 审计（路径只记相对路径）。
+- 设计要求的执行面一层未落地：`packages/dsh-kernel/package.json` 没有 `@deepseek-ai/dsh-sandbox-policy` / `dsh-fs-sandbox` / `dsh-tool-fs` / `dsh-fs-observation-policy`，`composition.ts` 也没挂载，因此没有 `FS_SANDBOX_DENIED`，也没有 `read`/`write`/`edit` 工具可调用。
+- PEP 规则表缺项：读侧未允许「本会话附件视图」（依赖 T14，无 `views/<sessionId>`）；`glob`/`grep` 规则未实现（工具未挂）；`agent.tools` 未作为白名单校验（仍只是声明）；`full-access` 下「附件根仍拒绝」；`sandbox:policy` 系统提示缺失（只有自建的 `pobuddy:permission` 段）。
+- 切权物化与设计口径不同：设计是 `ctx.sandboxPolicy.overrideOf(session)` 比较后 `setSandboxMode` 追加 `sandbox/mode` 事件；当前是「文档 CAS + 下次 `ensureSession` 发现模式变化 → `evict` → 恢复 `owners` → 按新模式重建」，不产生内核事件，`meta.permissionMode` 只作投影。
+- 对外投影 `permissionEnforced = toolExecutionEnabled() && document.agent.tools.length > 0`；端侧只在模型支持工具且 Office 功能开启时声明工具，默认对话场景为空，所以通常为 false（如实返回，不宣称已拦截）。
+
+**影响**
+- 默认模式挡的是「治理域看到的越界调用」，不是文件系统级隔离；不经 `authorizeToolCall` 的执行路径（未来的 bash、MCP、桌面执行端）没有第二道闸。
+- 没有可调用工具，PM-3/PM-4 的验收（工具可调用、写围栏生效、白名单）无法执行；端侧 P1 的权限能力不能宣称交付。
+- `permissionEnforced` 为 false，端侧只能显示「未生效」。
+
+**收敛动作**
+1. 补齐依赖与组合：按设计 §5.4 顺序 `SandboxPolicy({ mode })` → `SandboxedFileSystem({ cwd })` → `FsObservationPolicy` → `ToolFs` → `PobuddyToolPolicy({ attachmentRoot, audit })`；`tool-fs-search` 首版不挂。
+2. 把围栏规则搬进 `pobuddy-tool-policy` 的 `tools/pre-execute`，补齐四条：读侧放行本会话 `views/<sessionId>`、`agent.tools` 白名单、`full-access` 下附件根拒绝、`glob`/`grep` canonical 后再判。治理域围栏保留为兜底（插件被跳过时仍拒绝）。
+3. 切权改为 `overrideOf` 比较 + `setSandboxMode`，让重启回放与 LRU 重新激活都不重复追加事件；`meta.permissionMode` 继续作为投影。
+4. `permissionEnforced` 改为「执行面插件已挂载 && 工具集非空」，`GET /app/api/permissions` 的 `enforced` 同步口径（当前只看 `toolExecutionEnabled()` 功能开关，与摘要口径不一致）。
+5. 无 bwrap 验证：镜像默认权限下 `fs-sandbox` 可用；若后续挂 `bash`，`SANDBOX_UNAVAILABLE` 必须 fail-closed。
+
+**完成判据**
+- `grep -r "dsh-fs-sandbox\|dsh-tool-fs" packages/dsh-kernel/src packages/dsh-kernel/package.json` 有结果。
+- 新增单测：默认模式写工作区外 → `FS_SANDBOX_DENIED`（或 PEP deny），写工作区内成功；`full-access` 两者成功，但读其他会话附件视图仍拒绝；`agent.tools` 之外的工具被拒。
+- 新增单测：切权后 `overrideOf` 不重复追加 `sandbox/mode`；重启控制面后 `sandboxMode` 仍为新值。
+- 挂载工具后端侧 `permissionEnforced` 为 `true`，e2e 中「未生效」文案不再出现；`pnpm test` 全绿。
+
+**关联位置**
+`packages/dsh-kernel/src/composition.ts`、`packages/dsh-kernel/src/host.ts`、`packages/governance/src/permission.ts`、`packages/governance/src/service.ts`、`apps/control-plane/src/client-http.ts`
+
+---
+
+## T12 会话工作区（WS 组）未实现，权限围栏落在共享目录
+
+**现状**
+- 唯一的「工作区」是 `SessionDocument.agent.cwd`：端侧建会话固定填部署级 `options.workspace`（`apps/control-plane/src/client-http.ts:626`），内部 API `POST /sessions` 仍由调用方在请求体里传任意 `cwd`（`apps/control-plane/src/http.ts:66-77`）；端侧摘要里的 `workspaceLabel` 是硬编码「测试工作区」（`client-http.ts:342`）。
+- 设计 §4 的工作区实体、存储、API 均未实现：无 `Workspace` 记录、无 per-session 目录、无创建/选择/重命名/归档、无配额与占用统计、无删除与保留策略。
+- 因此 default 模式的实际边界是「这个共享目录」，而不是「这个会话自己的目录」：一旦挂载文件工具（T11），同一部署下任一成员只要在同一 `cwd` 下，其文件对其他成员会话就是可读的。full-access 的风险文案「可读取其他成员工作区（共享服务器时）」在补上 T11 后就是必然成立，因为根本不存在成员工作区。
+
+**影响**
+- 预设表里 default 的「读写都限制在会话工作区」不成立，成员隔离只在会话/消息层，不在文件层。
+- 内部 API 传任意 `cwd` 会让围栏边界随调用方漂移（`cwd=/` 等于放开整机读），虽然仍受 `allowedModes` 与角色约束。
+- 无法按会话做磁盘配额、清理与保留。
+
+**收敛动作**
+1. 落工作区实体与存储（设计 §4.1–§4.3）：`workspaces/<workspaceId>/` 目录 + 元数据，会话文档引用 `workspaceId`，`agent.cwd` 由控制面从工作区解析，不再信任请求体。
+2. 建/选/改名/归档 API 与端侧交互（WS-4/WS-5）；内部 `POST /sessions` 的 `cwd` 改为可选 `workspaceId`，保留 `cwd` 仅限显式开发开关。
+3. 配额、占用统计、GC 与删除（设计 §4.3）；`workspaceLabel` 由工作区真实名称投影。
+
+**完成判据**
+- `grep -n "测试工作区" apps/control-plane/src/client-http.ts` 无结果。
+- 新增 e2e：成员 A、B 各建会话，A 的默认模式读 B 工作区文件被拒（依赖 T11 的工具挂载），读自己工作区放行。
+- 内部 `POST /sessions` 不传 `workspaceId` 且开发开关关闭时返回 400；传任意 `cwd` 不再生效。
+- 删除工作区后其会话 attach 返回结构化错误且不 500。
+
+**关联位置**
+`packages/protocol/src/document.ts`、`apps/control-plane/src/client-http.ts`、`apps/control-plane/src/http.ts`、`design/端侧APP工作区权限与文件上传设计.md` §4、§7.1
+
+---
+
+## T13 管理端「策略与 PEP」页未展示权限策略（PM-2 剩余）
+
+**现状**
+- 后端已就绪：`PermissionPolicy` 在治理快照中（旧快照由 `normalizePolicies` 补齐），`PUT /policies/permission` 可改 `allowedModes` / `fullAccessMinRole` / `denyFullAccessForHighCompliance`，变更生成策略版本并审计（`packages/governance/src/http.ts:355`）。
+- 管理端「策略与 PEP」页（`packages/governance/src/ui/app.js:1212-1253`）只有 DLP、工具审批、路由、出网、个人模式五张卡，`policies.permission` 在 UI 中没有任何引用。
+- 端侧 `GET /app/api/permissions` 已按策略与合规等级返回 `allowed`/`denyReason`，但拒绝原因在管理端不可见。
+
+**影响**
+- 违反设计 §5.5「避免把后端字段藏在没有 UI 的地方」：管理员在页面上既看不到也改不了，策略会一直停在种子默认值。
+- 出问题时无法从管理台回答「为什么这个成员开不了 full-access」。
+
+**收敛动作**
+1. 在策略页加「权限模式」卡：允许模式 chips、完全控制最低角色、高合规拒绝开关、`updatedAt`，风格对齐「个人模式治理」卡。
+2. 复用现有 `edit-*` 弹窗加 `edit-permission`，走 `PUT /policies/permission`；保存后自动出现在「策略版本与生效」卡。
+3. 可选：卡内展示最近 `session.permission.denied` / `tool.permission.denied` 条数，作为拒绝可观测性。
+
+**完成判据**
+- `grep -n "policies.permission" packages/governance/src/ui/app.js` 有结果（读取与渲染）。
+- 管理台渲染断言包含「权限模式」卡（新增 e2e 抓 `/admin` 页面，或补 `ui/app.js` 的单测）。
+- e2e：`PUT /policies/permission` 把 `fullAccessMinRole` 改为 `owner` 后，member 的 `GET /app/api/permissions` 中 `full-access.allowed=false` 且 `denyReason` 含角色说明。
+
+**关联位置**
+`packages/governance/src/ui/app.js`、`packages/governance/src/http.ts`、`packages/governance/src/types.ts`、`design/端侧APP工作区权限与文件上传设计.md` §5.5、§7.2
+
+---
+
+## T14 文件上传（UP 组）未开工
+
+**现状**
+- 设计 §6 的上传链路完全没有实现：无上传 API、无 UploadStore、无文本/OOXML/压缩包提取、无上下文装配，端侧没有回形针/拖拽/粘贴入口。
+- 产物侧可复用：`packages/artifact-store` 的内容寻址存储与票据下载已交付（见 T6 备注），上传可沿用同一套存储、配额与审计口径。
+- 端侧当前只能纯文本对话；`SessionDocument.agent.tools` 里没有读附件的能力，`views/<sessionId>` 附件视图不存在（这也是 T11 规则表读侧白名单缺项的原因）。T9 里「附件上传」的缺口即本条，收敛后一并更新 T9 判据。
+
+**影响**
+- 端侧设计 §6 的四类文件（文本、Office、压缩包、图片）全部不可用。
+- T11 的「读本会话附件视图」与「附件根禁区」两条规则没有可作用对象，只能等上传落地。
+
+**收敛动作**
+按设计 §7.3 顺序开工：UP-1 存储与元数据（content-addressed、去重、配额、GC）→ UP-2 上传 API（流式、上限、魔数、幂等、取消、审计）→ UP-3 文本提取 → UP-4 OOXML → UP-5 压缩包 → UP-7 上下文装配 → UP-8 端侧 UI → UP-9 安全 e2e；UP-6 图片走网关多模态，可与 T11 并行。
+
+**完成判据**
+- `tests/e2e/uploads.test.ts`：上传 → 提交引用 → 历史卡片 → 下载 全链通过；超限、取消、IDOR、重复 digest 各有断言。
+- zip slip / zip bomb / 宏不执行三个恶意样本被拒且有审计；Docker 数据卷下重启后对象仍可读。
+- 端侧提交门禁：上传未完成不能提交；CSP 无违规。
+
+**关联位置**
+`packages/artifact-store`、`apps/control-plane/src/client-http.ts`、`packages/client-app/src/assets/js/views/session-detail.js`、`design/端侧APP工作区权限与文件上传设计.md` §6、§7.3
+
+---
+
+## T15 权限 UI 缺 DOM 级自动化验收（PM-5 剩余）
+
+**现状**
+- 端侧权限 chip、两预设菜单、`full-access` 确认弹窗、禁用态均已实现（`packages/client-app/src/assets/js/ui/permission.js`、`ui/composer.js`、`views/home.js`、`views/session-detail.js`），但自动化只到 HTTP 层：`tests/e2e/client-app.test.ts` 覆盖创建/切权/非法值/未确认/投影/审计，没有渲染层断言。
+- 仓库没有 DOM 测试环境（无 `jsdom`/`happy-dom`，vitest 未配置 `environment`），设计 PM-5 的「手工 + DOM 单测」只有手工部分，且没有留下记录。
+
+**影响**
+- chip 文案、`full-access` 红色标识、「未生效」小字、viewer/归档禁用、确认弹窗必须勾选这些交互，改坏了测试不会失败。
+- 端侧 UI 的权限语义没有回归保护，只能靠人眼看。
+
+**收敛动作**
+1. 加 DOM 测试环境：`jsdom` 作为 devDependency，按文件用 `// @vitest-environment jsdom` 或全局 `environment: 'jsdom'`。
+2. 为 `ui/permission.js` 写 DOM 单测：菜单项禁用时展示 `denyReason`、`confirmFullAccess` 未勾选时确认不可用、Escape/遮罩返回 false。
+3. 为视图写轻量断言：`session-detail` 抽屉「权限模式」行在 `permissionEnforced=false` 时带「未生效」；viewer/归档时 chip 为禁用态。
+4. 手工矩阵（创建页/详情页 × default/full-access × 运行中/只读/归档）补进 `design/端侧APP功能清单.md` 的验收或测试说明。
+
+**完成判据**
+- `pnpm exec vitest run tests/dom/permission.test.ts` 全绿，覆盖上述四类状态。
+- 删掉「未生效」分支后该测试失败（断言有效，不是空跑）。
+- `package.json` 出现 `jsdom` devDependency；`pnpm typecheck`、`pnpm test` 全绿。
+
+**关联位置**
+`packages/client-app/src/assets/js/ui/permission.js`、`packages/client-app/src/assets/js/ui/composer.js`、`packages/client-app/src/assets/js/views/session-detail.js`、`tests/e2e/client-app.test.ts`、`design/端侧APP工作区权限与文件上传设计.md` §5.6、§7.2
+
+---
+
+## T16 Office 高保真预览侧车（LibreOffice）未交付
+
+**现状**
+产物预览是 O4b 交付的 Spec 降级预览：`GET /app/api/artifacts/:id/preview` 读取 `meta.specRef` 指向的 Spec，
+由 `packages/office-compiler/src/preview.ts` 的 `previewHtml()` 渲成无脚本 HTML，**不是 OOXML 渲染**。
+仓库内没有 LibreOffice（`soffice`）侧车、PDF/缩略图生成与缓存；`apps/control-plane/src/office/` 只有草稿区、
+Spec 存储、七个工具、编译并发池与 DLP 预检。
+
+**影响**
+- 预览显示的是「按 Spec 重建的图」，字体、分页、图表细节与下载文件可能不一致（`office-suite.md` §15 风险 7）；
+  用户校验版面只能下载后用 Office/WPS 打开。
+- T17 的视觉自检缺少「真实渲染出图」这一半前置。
+
+**收敛动作**
+1. 部署侧增加 LibreOffice 侧车（容器或受控本机进程），只接受控制面传入的产物文件，禁网、禁宏，带超时与并发上限。
+2. 产物生成后异步排队渲染（首页缩略图 + 可选全量 PDF），结果按产物 `digest` 缓存，随产物保留期回收。
+3. 预览接口在高保真结果可用时返回 PDF/图片，缺失或侧车故障时回退现有 Spec 降级 HTML，不阻塞下载。
+
+**完成判据**
+- 新增 e2e：生成 pptx 后可取到真实渲染结果；杀掉侧车后预览仍返回 Spec 降级版本，下载不受影响。
+- 侧车超时/失败有结构化错误与审计，`office.render` 主链路耗时不受影响。
+- `pnpm test` 全绿，`pnpm verify:m1` 增加对应行。
+
+**关联位置**
+`apps/control-plane/src/office/`、`apps/control-plane/src/client-http.ts`（`/app/api/artifacts/:id/preview`）、
+`packages/office-compiler/src/preview.ts`、`packages/client-app/src/assets/js/ui/artifact.js`、`design/office-suite.md` §10.1 / §15 风险 7
+
+---
+
+## T17 模型目录缺 `supportsVision`，Office 溢出无视觉反馈
+
+**现状**
+`ModelEntry`（`packages/governance/src/types.ts:311`）只有 `supportsTools` / `supportsReasoning`，没有视觉能力字段；
+网关目录快照与 `apps/model-gateway` 同样不携带该字段。Office 的溢出判断仍靠 `packages/office-compiler` 的
+CJK/Latin 字宽表估算（`TEXT_OVERFLOW`），没有「真实渲染出图 → VLM 判断」的闭环。
+注意：`packages/attachments` 里的 `supportsVision` 是附件图片进入模型的能力开关，与 Office 版面自检无关。
+
+**影响**
+- 溢出告警可能误报/漏报；模型看不到自己产物的真实版面（`office-suite.md` §15 风险 1、风险 4）。
+- 高保真预览（T16）出图后，仍缺「看懂图」的一环，视觉反馈无法闭环。
+
+**收敛动作**
+1. 模型目录增加 `supportsVision`（`ModelEntry`、网关目录快照、管理端表单与校验），缺省 `false`，旧快照按 false 迁移。
+2. 依赖 T16 渲出首页图后，对 warning 级 `TEXT_OVERFLOW` 调 VLM 判定；无视觉模型、无 `supportsVision`
+   或侧车不可用时跳过，不阻塞 `render`。
+3. 判定结果写 `office.render` 审计（模型、结论、耗时），不落图片正文。
+
+**完成判据**
+- 模型未声明 `supportsVision` 时照常生成，审计写明视觉自检 `skipped`。
+- 配置视觉模型后，构造一条真实溢出 Spec，判定结论进入审计并影响 warning 汇总。
+- `pnpm typecheck`、`pnpm test` 全绿，管理端模型表单可读写该字段。
+
+**关联位置**
+`packages/governance/src/types.ts`、`packages/governance/src/ui/app.js`、`apps/model-gateway/src/catalog.ts`、
+`apps/control-plane/src/office/service.ts`、`design/office-suite.md` §15 风险 1/4
+
+---
+
+## T18 Artifact Store 缺 S3/MinIO 后端
+
+**现状**
+`ArtifactStore` 接口已定义（`packages/artifact-store/src/types.ts`，`kind: 'memory' | 'file'`），
+实现只有 `file.ts`（内容寻址 `objects/<sha256>` + `index.ndjson`）与 `memory.ts`（测试用）；
+没有 S3 兼容适配、预签名直传/下载与对象生命周期回收。多实例部署只能依赖共享卷（NFS 等）让产物可见。
+
+**影响**
+- 无共享卷的多实例部署下，产物只落在生成它的实例磁盘，其他实例下载/预览 404；对象回收只能靠本地清理任务。
+- 大文件与高并发下载压控制面进程，无法用对象存储/CDN 卸载（联动 T3 多实例）。
+
+**收敛动作**
+1. 在现有 `ArtifactStore` 接口下新增 S3 兼容实现（MinIO/OSS），`kind` 扩展为 `'s3'`；内容寻址与 `sessionId + callId` 幂等语义保持不变。
+2. 下载票据在 S3 后端下改为预签名 URL（保留现有 HMAC 票据作为 file/memory 后端路径），过期时间仍取 `artifactPolicy.presignedTtlSeconds`。
+3. 后端由部署配置选择并在启动时自检连通性；`purgeExpired()` 映射对象删除与生命周期策略，失败显式告警不静默丢产物。
+
+**完成判据**
+- `packages/artifact-store/src/store.test.ts` 的契约测试在 MinIO 后端（容器夹具）全绿。
+- 新增 e2e：两个控制面实例指向同一 MinIO，A 生成的产物在 B 可下载与预览。
+- 后端不可达时启动失败或降级为本地并在日志/管理台显式告警。
+
+**关联位置**
+`packages/artifact-store/src/`、`apps/control-plane/src/client-http.ts`、`design/office-suite.md` §9 / §15、本文件 T3
 
 ---
 

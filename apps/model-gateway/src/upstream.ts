@@ -64,7 +64,7 @@ export class OpenAiCompatibleUpstream implements Upstream {
       model: upstreamModel,
       messages: request.messages.map((message) => ({
         role: message.role,
-        content: message.content,
+        content: toUpstreamContent(message.content),
         ...(message.toolCallId === undefined ? {} : { tool_call_id: message.toolCallId }),
         ...(message.toolCalls === undefined
           ? {}
@@ -205,6 +205,19 @@ interface ToolNameMap {
   readonly toWire: Map<string, string>
   /** 线上函数名 → 内部名。 */
   readonly toOriginal: Map<string, string>
+}
+
+/**
+ * 上游 OpenAI 协议的内容格式：纯文本保持字符串，含图片时映射成 part 数组。
+ * 图片用 data URL 内联，不暴露任何存储路径或对象地址。
+ */
+function toUpstreamContent(content: GatewayMessage['content']): unknown {
+  if (typeof content === 'string') return content
+  return content.map((part) =>
+    part.type === 'image'
+      ? { type: 'image_url', image_url: { url: `data:${part.mediaType};base64,${part.data}` } }
+      : { type: 'text', text: part.text },
+  )
 }
 
 /**

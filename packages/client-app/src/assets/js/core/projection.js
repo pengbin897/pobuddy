@@ -99,6 +99,8 @@ export function buildItems(entries) {
         entry,
         text: String(data.text ?? ''),
         source: data.source === 'system' ? 'system' : 'user',
+        attachments: Array.isArray(data.attachments) ? data.attachments : [],
+        context: typeof data.context === 'string' ? data.context : '',
       })
       continue
     }

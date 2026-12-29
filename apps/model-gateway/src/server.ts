@@ -196,6 +196,17 @@ async function handle(
     })
   }
 
+  // 能力兜底：控制面已经按目录投影过图片，这里再拒绝一次纯文本路由带图，
+  // 避免把 image part 发给不认识它的上游。
+  if (carriesImage(request.messages) && route.supportsVision !== true) {
+    return fail(res, {
+      status: 400,
+      code: 'UPLOAD_VISION_UNAVAILABLE',
+      message: `model ${route.modelId} does not accept image input`,
+      retryable: false,
+    })
+  }
+
   let apiKey = route.apiKey
   if (apiKey === null && options.credentials !== undefined) {
     apiKey = (await options.credentials.resolve(route.providerId)) ?? null
@@ -399,6 +410,18 @@ async function closeServer(server: Server): Promise<void> {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** 请求里是否带图片片段；纯文本内容（字符串）永远不含图片。 */
+function carriesImage(messages: GatewayRequest['messages']): boolean {
+  for (const message of messages) {
+    const content = message.content
+    if (typeof content === 'string') continue
+    for (const part of content) {
+      if (part.type === 'image') return true
+    }
+  }
+  return false
 }
 
 export type { GatewayChunk }

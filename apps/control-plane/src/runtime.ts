@@ -3,17 +3,21 @@ import {
   asSessionId,
   asSeq,
   asWriterId,
+  assertJsonValue,
   createDocument,
+  permissionModeOf,
   toErrorShape,
   withDocumentVersion,
   type AgentConfig,
   type CommitEvent,
   type NewEntry,
+  type PermissionMode,
   type PobuddyErrorShape,
   type SessionDocument,
   type SessionId,
   type SessionStore,
   type SessionSummary,
+  type UserAttachmentRef,
   type UserId,
   type WriterId,
   type WriterLease,
@@ -52,6 +56,18 @@ interface SessionRuntimeState {
 }
 
 /**
+ * 一次提交的附件上下文（设计 §6.5）。
+ *
+ * 模型收到的是装配后的全文（含附件正文），但 transcript 里保留用户原文，
+ * 附件正文以 `context` 单独保存，历史气泡与"查看送入模型的内容"各自取所需。
+ */
+export interface SubmissionEntry {
+  readonly text: string
+  readonly attachments: readonly UserAttachmentRef[]
+  readonly context?: string
+}
+
+/**
  * 控制面运行时（Kernel Host Service 与单提交线的粘合层）。
  *
  * 提交权责：
@@ -72,6 +88,8 @@ export class ControlPlane {
   private readonly readOnly: () => boolean
   private readonly toolCatalog: { has(name: string): boolean } | undefined
   private readonly runtimes = new Map<SessionId, SessionRuntimeState>()
+  /** 已入队、尚未被内核投影成 user.message 的提交上下文；按会话 FIFO 消费。 */
+  private readonly pendingUserEntries = new Map<SessionId, SubmissionEntry[]>()
   private readonly phase = new Map<SessionId, 'running' | 'idle'>()
   private readonly writerId: WriterId = asWriterId(`cp-${process.pid}`)
   private readonly unsubscribe: () => void
@@ -109,6 +127,10 @@ export class ControlPlane {
     readonly title?: string
     readonly agent: AgentConfig
     readonly executionMode?: 'managed' | 'local'
+    /** 权限模式（设计 §5）：缺省 `default`；由调用方先经治理门禁校验。 */
+    readonly permissionMode?: PermissionMode
+    /** 工作区归属（设计 §4）：创建时写入、之后不可变。 */
+    readonly workspaceId?: string
     /** 专家绑定（E3）：与版本一起写入 Document，后续发布不影响本会话。 */
     readonly expert?: { readonly id: string; readonly version: string }
   }): Promise<SessionSummary> {
@@ -120,6 +142,7 @@ export class ControlPlane {
       model: input.agent.model,
       tools: input.agent.tools,
       ...(input.executionMode === undefined ? {} : { executionMode: input.executionMode }),
+      ...(input.permissionMode === undefined ? {} : { permissionMode: input.permissionMode }),
     })
     const document = createDocument({
       sessionId,
@@ -127,11 +150,13 @@ export class ControlPlane {
       agent: input.agent,
       now: new Date(this.now()).toISOString(),
       ...(input.executionMode === undefined ? {} : { executionMode: input.executionMode }),
+      ...(input.permissionMode === undefined ? {} : { permissionMode: input.permissionMode }),
+      ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
       ...(input.title === undefined ? {} : { title: input.title }),
       ...(input.expert === undefined ? {} : { expert: input.expert }),
     })
     await this.store.createSession(document)
-    this.log(`session.create id=${sessionId} owner=${owner}`)
+    this.log(`session.create id=${sessionId} owner=${owner} permission=${permissionModeOf(document)}`)
     return { sessionId, headSeq: asSeq(0), document }
   }
 
@@ -230,6 +255,40 @@ export class ControlPlane {
     throw new PobuddyError('STORE_DOCUMENT_VERSION_CONFLICT', `cannot declare tool for ${sessionId}`)
   }
 
+  /**
+   * 切换会话权限模式（设计 §5.6）。
+   *
+   * 文档是唯一真源：CAS 更新后不打断进行中的 turn；内核在下一次 `ensureSession`
+   * 发现模式变化时丢弃旧作用域并按新模式重建，因此"下一次工具调用生效"。
+   * 门禁与审计由调用方完成。
+   */
+  async setPermissionMode(sessionId: SessionId, mode: PermissionMode): Promise<SessionSummary> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const document = await this.store.readDocument(sessionId)
+      if (permissionModeOf(document) === mode) return this.store.readSummary(sessionId)
+      const next = withDocumentVersion(document, { permissionMode: mode }, new Date(this.now()).toISOString())
+      const mutation = { expectedVersion: document.version, next }
+      const state = this.runtimes.get(sessionId)
+      if (state !== undefined) {
+        await this.store.commit({ sessionId, epoch: state.lease.epoch, document: mutation }, this.now())
+        this.log(`session.permission id=${sessionId} mode=${mode} active=true`)
+        return this.store.readSummary(sessionId)
+      }
+      const committed = await withWriter(this.store, sessionId, this.writerId, async (lease) => {
+        await this.store.commit({ sessionId, epoch: lease.epoch, document: mutation }, this.now())
+        return true
+      }).catch((error: unknown) => {
+        if (error instanceof PobuddyError && error.code === 'STORE_DOCUMENT_VERSION_CONFLICT') return false
+        throw error
+      })
+      if (committed === true) {
+        this.log(`session.permission id=${sessionId} mode=${mode} active=false`)
+        return this.store.readSummary(sessionId)
+      }
+    }
+    throw new PobuddyError('STORE_DOCUMENT_VERSION_CONFLICT', `cannot change permission mode for ${sessionId}`)
+  }
+
   /** 恢复归档会话：重新校验模型可见性与只读状态，失败时保持归档。 */
   async resumeSession(sessionId: SessionId): Promise<SessionSummary> {
     const document = await this.store.readDocument(sessionId)
@@ -258,7 +317,13 @@ export class ControlPlane {
     await this.guard?.assertSubmit(sessionId)
   }
 
-  async submit(sessionId: SessionId, text: string): Promise<void> {
+  /**
+   * 提交用户输入：进入 inbox 队列串行执行，返回该轮结束的 promise。
+   *
+   * `modelText` 是装配了附件上下文的全文；`entry` 给出时用于把内核投影出的
+   * user.message 还原成"用户原文 + 附件引用 + 附件上下文"。
+   */
+  async submit(sessionId: SessionId, modelText: string, entry?: SubmissionEntry): Promise<void> {
     const runtime = await this.ensureRuntime(sessionId)
     const task = runtime.queue.then(async () => {
       await this.guard?.assertSubmit(sessionId)
@@ -267,10 +332,33 @@ export class ControlPlane {
         throw new PobuddyError('BAD_REQUEST', `session ${sessionId} is ${document.status}`)
       }
       this.phase.set(sessionId, 'running')
+      if (entry !== undefined) this.pushPendingEntry(sessionId, entry)
       try {
-        await this.kernel.ensureSession({ sessionId, agent: document.agent, owner: String(document.owner) })
-        await this.kernel.submit(sessionId, text)
+        await this.kernel.ensureSession({
+          sessionId,
+          agent: document.agent,
+          owner: String(document.owner),
+          permissionMode: permissionModeOf(document),
+        })
+        // 图片只交出引用：字节由适配器按当前模型路由解析，transcript 与文档里都不存。
+        const images = (entry?.attachments ?? []).flatMap((attachment) => {
+          const image = attachment.image
+          if (attachment.kind !== 'image' || image === undefined) return []
+          return [
+            {
+              id: attachment.id,
+              name: attachment.name,
+              mime: attachment.mime,
+              bytes: attachment.bytes,
+              width: image.width,
+              height: image.height,
+            },
+          ]
+        })
+        await this.kernel.submit(sessionId, modelText, images)
       } catch (error) {
+        // 内核没有产出 user.message 时上下文不会被消费，必须撤回，避免污染下一轮。
+        if (entry !== undefined) this.dropPendingEntry(sessionId, entry)
         await this.recordTurnFailure(sessionId, error)
         throw error
       } finally {
@@ -318,6 +406,44 @@ export class ControlPlane {
   }
 
   // ── 内部 ──────────────────────────────────────────────────────────────
+
+  private pushPendingEntry(sessionId: SessionId, entry: SubmissionEntry): void {
+    const queue = this.pendingUserEntries.get(sessionId)
+    if (queue === undefined) this.pendingUserEntries.set(sessionId, [entry])
+    else queue.push(entry)
+  }
+
+  private dropPendingEntry(sessionId: SessionId, entry: SubmissionEntry): void {
+    const queue = this.pendingUserEntries.get(sessionId)
+    if (queue === undefined) return
+    const index = queue.indexOf(entry)
+    if (index >= 0) queue.splice(index, 1)
+    if (queue.length === 0) this.pendingUserEntries.delete(sessionId)
+  }
+
+  /**
+   * 内核投影的 user.message 只带装配文本；这里换回用户原文并附上附件元数据。
+   * 只有 `source: 'user'` 的提交会消费队列，系统注入消息不会错配。
+   */
+  private decorateUserEntry(sessionId: SessionId, entry: NewEntry): NewEntry {
+    if (entry.type !== 'user.message') return entry
+    if (entry.data['source'] !== 'user') return entry
+    const queue = this.pendingUserEntries.get(sessionId)
+    if (queue === undefined || queue.length === 0) return entry
+    const next = queue.shift() as SubmissionEntry
+    if (queue.length === 0) this.pendingUserEntries.delete(sessionId)
+    return {
+      ...entry,
+      data: {
+        ...entry.data,
+        text: next.text,
+        ...(next.attachments.length === 0
+          ? {}
+          : { attachments: assertJsonValue(next.attachments.map((item) => ({ ...item })), 'user.message.attachments') }),
+        ...(next.context === undefined || next.context.length === 0 ? {} : { context: next.context }),
+      },
+    }
+  }
 
   /** 会话级能力声明（G4）：目录外/未配置目录的工具一律拒绝，避免"声明了但永不执行"。 */
   private assertToolsDeclared(tools: readonly string[]): void {
@@ -372,6 +498,7 @@ export class ControlPlane {
   private async dropRuntime(sessionId: SessionId): Promise<void> {
     const state = this.runtimes.get(sessionId)
     this.phase.delete(sessionId)
+    this.pendingUserEntries.delete(sessionId)
     // 运行时消失后未提交的增量不可能再结算：让端侧撤掉流式气泡。
     this.live.clear(sessionId)
     if (state === undefined) return
@@ -397,8 +524,9 @@ export class ControlPlane {
     }
     try {
       if (emission.entry !== undefined) {
+        const entry = this.decorateUserEntry(emission.sessionId, emission.entry)
         await this.store.commit(
-          { sessionId: emission.sessionId, epoch: state.lease.epoch, entries: [emission.entry] },
+          { sessionId: emission.sessionId, epoch: state.lease.epoch, entries: [entry] },
           this.now(),
         )
       }

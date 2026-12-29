@@ -1159,3 +1159,128 @@ describe('治理域：专家（E1–E8）', () => {
     await expect(h.service.publishExpert(chen, expert.id)).rejects.toMatchObject({ code: 'ADMIN_FORBIDDEN' })
   })
 })
+
+describe('权限模式（设计 §5）', () => {
+  it('策略默认放开两个预设；非法模式与策略关闭的模式都被拒绝并审计', async () => {
+    const h = await harness()
+    const owner = await h.ctx('dev-owner-token')
+
+    expect(h.service.permissionModesFor('member').map((item) => [item.id, item.allowed])).toEqual([
+      ['default', true],
+      ['full-access', true],
+    ])
+
+    await expect(
+      h.service.guard.assertSessionCreate({
+        owner: 'u-chen',
+        model: 'prov-deepseek/deepseek-flash',
+        permissionMode: 'root' as never,
+      }),
+    ).rejects.toMatchObject({ code: 'PERMISSION_MODE_INVALID' })
+
+    await h.service.updatePermissionPolicy(owner, { allowedModes: ['default'] })
+    await expect(
+      h.service.guard.assertSessionCreate({
+        owner: 'u-chen',
+        model: 'prov-deepseek/deepseek-flash',
+        permissionMode: 'full-access',
+      }),
+    ).rejects.toMatchObject({ code: 'PERMISSION_MODE_DENIED' })
+
+    expect(h.service.permissionModesFor('member')[1]).toMatchObject({ allowed: false })
+    expect(h.store.listAudit({ action: 'session.permission.denied' }).total).toBeGreaterThanOrEqual(2)
+  })
+
+  it('高合规会话拒绝 full-access，默认权限仍可用', async () => {
+    const h = await harness()
+    const owner = await h.ctx('dev-owner-token')
+    h.sessions.add('sess-permission', { owner: 'u-chen' })
+    await h.service.annotateSession(owner, 'sess-permission', { complianceTier: 'high' })
+
+    await expect(
+      h.service.assertPermissionChange({
+        sessionId: 'sess-permission',
+        owner: 'u-chen',
+        role: 'member',
+        mode: 'full-access',
+        complianceTier: 'high',
+      }),
+    ).rejects.toMatchObject({ code: 'PERMISSION_MODE_DENIED' })
+
+    await expect(
+      h.service.assertPermissionChange({
+        sessionId: 'sess-permission',
+        owner: 'u-chen',
+        role: 'member',
+        mode: 'default',
+        complianceTier: 'high',
+      }),
+    ).resolves.toBeUndefined()
+  })
+
+  it('工具 PEP：默认模式拒绝越界读写与放宽参数，full-access 放行', async () => {
+    const h = await harness()
+    h.sessions.add('sess-pep', { owner: 'u-chen' })
+    const cwd = '/Users/chen/secret-workspace'
+
+    const outside = await h.service.authorizeToolCall({
+      sessionId: 'sess-pep',
+      callId: 'call-1',
+      tool: 'read',
+      trustLevel: 'trusted',
+      placement: 'in-process',
+      paramsSummary: '{}',
+      args: { path: '/etc/passwd' },
+    })
+    expect(outside).toMatchObject({ decision: 'deny', code: 'PERMISSION_MODE_DENIED' })
+    expect(h.store.listAudit({ action: 'tool.permission.denied', sessionId: 'sess-pep' }).total).toBe(1)
+
+    const inside = await h.service.authorizeToolCall({
+      sessionId: 'sess-pep',
+      callId: 'call-2',
+      tool: 'read',
+      trustLevel: 'trusted',
+      placement: 'in-process',
+      paramsSummary: '{}',
+      args: { path: `${cwd}/notes/a.md` },
+    })
+    expect(inside.decision).toBe('deny')
+    expect((inside as { code?: string }).code).not.toBe('PERMISSION_MODE_DENIED')
+
+    const escalation = await h.service.authorizeToolCall({
+      sessionId: 'sess-pep',
+      callId: 'call-3',
+      tool: 'write',
+      trustLevel: 'trusted',
+      placement: 'in-process',
+      paramsSummary: '{}',
+      args: { path: `${cwd}/a.md`, sandbox_permissions: 'danger-full-access' },
+    })
+    expect(escalation).toMatchObject({ decision: 'deny', code: 'PERMISSION_MODE_DENIED' })
+
+    const shell = await h.service.authorizeToolCall({
+      sessionId: 'sess-pep',
+      callId: 'call-4',
+      tool: 'bash',
+      trustLevel: 'trusted',
+      placement: 'in-process',
+      paramsSummary: '{}',
+      args: { command: 'cat /etc/passwd' },
+    })
+    expect(shell).toMatchObject({ decision: 'deny', code: 'PERMISSION_MODE_DENIED' })
+
+    const document = h.sessions.documents.get('sess-pep') as SessionDocument
+    h.sessions.documents.set('sess-pep', { ...document, permissionMode: 'full-access' })
+    const allowed = await h.service.authorizeToolCall({
+      sessionId: 'sess-pep',
+      callId: 'call-5',
+      tool: 'read',
+      trustLevel: 'trusted',
+      placement: 'in-process',
+      paramsSummary: '{}',
+      args: { path: '/etc/passwd' },
+    })
+    expect(allowed.decision).toBe('deny')
+    expect((allowed as { code?: string }).code).not.toBe('PERMISSION_MODE_DENIED')
+  })
+})

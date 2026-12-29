@@ -8,7 +8,7 @@ import {
   type SqlParam,
 } from '@pobuddy/mysql'
 import type { AuditEvent, AuditQuery, GovernanceSnapshot, ModelEntry, ProviderRecord } from './types.ts'
-import { createSeedState } from './seed.ts'
+import { createSeedState, defaultPermissionPolicy } from './seed.ts'
 import { newId, nowIso, safeJsonParse } from './utils.ts'
 
 export interface GovernanceMysqlOptions {
@@ -991,11 +991,29 @@ function normalizeV2(record: Record<string, unknown>): GovernanceSnapshot {
   })
   const connectors = Array.isArray(record['connectors']) ? record['connectors'] : []
   const experts = Array.isArray(record['experts']) ? record['experts'] : []
+  const seededAt = typeof record['seededAt'] === 'string' ? record['seededAt'] : new Date(0).toISOString()
+  const policies = normalizePolicies(record['policies'], seededAt)
   return {
     ...(record as unknown as GovernanceSnapshot),
     models: models as unknown as ModelEntry[],
     connectors: connectors as unknown as GovernanceSnapshot['connectors'],
     experts: experts as unknown as GovernanceSnapshot['experts'],
+    policies,
+  }
+}
+
+/**
+ * 策略补齐：`permission`（权限模式）是后加的字段，旧快照缺省时按默认策略补齐，
+ * 由下一次写入自然持久化；其余策略对象原样保留。
+ */
+function normalizePolicies(value: unknown, now: string): GovernanceSnapshot['policies'] {
+  const bundle = isRecord(value) ? value : {}
+  const permission = isRecord(bundle['permission'])
+    ? (bundle['permission'] as unknown as GovernanceSnapshot['policies']['permission'])
+    : defaultPermissionPolicy(now)
+  return {
+    ...(bundle as unknown as GovernanceSnapshot['policies']),
+    permission,
   }
 }
 
@@ -1053,6 +1071,8 @@ function migrateV1(record: Record<string, unknown>, now: string): GovernanceSnap
         defaultMaxTokens: 4_096,
         supportsTools: true,
         supportsReasoning: /reason/i.test(modelId),
+        // 迁移来的旧条目没有能力声明：图片能力不猜，一律按不支持处理。
+        supportsVision: false,
         visibility: { allMembers, memberIds: allMembers ? [] : memberIds, updatedAt: now },
         status: 'disabled',
         createdAt: now,
@@ -1067,6 +1087,7 @@ function migrateV1(record: Record<string, unknown>, now: string): GovernanceSnap
   return {
     ...(rest as unknown as GovernanceSnapshot),
     schemaVersion: 2,
+    policies: normalizePolicies(rest['policies'], now),
     providers,
     models,
   }

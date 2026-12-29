@@ -19,7 +19,7 @@ export interface TestPlatform {
 
 /** 测试目录：模型经网关转发到 ScriptedUpstream，不触碰真实上游。 */
 function testCatalog(timeoutMs = 30_000): GatewayModelRoute[] {
-  const route = (modelId: string): GatewayModelRoute => ({
+  const route = (modelId: string, supportsVision = false): GatewayModelRoute => ({
     modelId,
     upstreamModel: modelId,
     displayName: modelId,
@@ -33,10 +33,15 @@ function testCatalog(timeoutMs = 30_000): GatewayModelRoute[] {
     maxOutputTokens: 8_192,
     defaultMaxTokens: 4_096,
     supportsTools: true,
+    supportsVision,
     status: 'enabled',
     providerStatus: 'enabled',
   })
-  return [route('test-model'), route('prov-deepseek/deepseek-flash'), route('prov-deepseek/deepseek-v4-pro')]
+  return [
+    route('test-model', true),
+    route('prov-deepseek/deepseek-flash', true),
+    route('prov-deepseek/deepseek-v4-pro', false),
+  ]
 }
 
 /**
@@ -62,6 +67,7 @@ async function bootstrapCatalog(baseUrl: string, token: string): Promise<void> {
     displayName: 'Test Model',
     contextWindow: 128_000,
     maxOutputTokens: 8_192,
+    supportsVision: true,
   })
   await call('/admin/api/models/test-model/visibility', 'PUT', { allMembers: true })
 }

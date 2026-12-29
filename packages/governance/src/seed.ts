@@ -12,6 +12,7 @@ import type {
   Member,
   ModelEntry,
   MountPolicy,
+  PermissionPolicy,
   PersonalModePolicy,
   PolicyBundle,
   PolicyVersion,
@@ -474,8 +475,7 @@ function buildCapabilities(now: string): Capability[] {
 }
 
 function buildPolicies(now: string): PolicyBundle {
-  const dlp: DlpRule[] = [
-    {
+  const dlp: DlpRule[] = [    {
       id: 'dlp-private-key',
       name: '私钥材料',
       scope: 'context-pre',
@@ -566,7 +566,22 @@ function buildPolicies(now: string): PolicyBundle {
     updatedAt: now,
   }
 
-  return { dlp, approval, routing, egress, personal }
+  const permission: PermissionPolicy = defaultPermissionPolicy(now)
+
+  return { dlp, approval, routing, egress, personal, permission }
+}
+
+/**
+ * 权限模式的默认策略：两个预设都放开，`full-access` 需显式风险确认，
+ * 高合规会话默认拒绝。旧快照升级时也用它补齐缺省字段。
+ */
+export function defaultPermissionPolicy(now: string): PermissionPolicy {
+  return {
+    allowedModes: ['default', 'full-access'],
+    fullAccessMinRole: 'member',
+    denyFullAccessForHighCompliance: true,
+    updatedAt: now,
+  }
 }
 
 function buildProviders(now: string): ProviderRecord[] {
@@ -628,6 +643,7 @@ function buildModels(now: string): ModelEntry[] {
       defaultMaxTokens: 4_096,
       supportsTools: true,
       supportsReasoning: false,
+      supportsVision: true,
       visibility: { allMembers: true, memberIds: [], updatedAt: now },
       status: 'enabled',
       createdAt: ago(2_880),
@@ -644,6 +660,7 @@ function buildModels(now: string): ModelEntry[] {
       defaultMaxTokens: 4_096,
       supportsTools: false,
       supportsReasoning: true,
+      supportsVision: false,
       visibility: { allMembers: false, memberIds: ['u-chen'], updatedAt: now },
       status: 'enabled',
       createdAt: ago(2_880),
@@ -660,6 +677,7 @@ function buildModels(now: string): ModelEntry[] {
       defaultMaxTokens: 2_048,
       supportsTools: true,
       supportsReasoning: false,
+      supportsVision: false,
       visibility: { allMembers: false, memberIds: [], updatedAt: now },
       status: 'enabled',
       createdAt: ago(2_880),

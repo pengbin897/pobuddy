@@ -1,6 +1,7 @@
 import type { CallId, EntryId, SessionId, Seq } from './ids.ts'
 import type { JsonObject } from './json.ts'
 import type { PobuddyErrorCode } from './errors.ts'
+import type { UserAttachmentRef } from './attachments.ts'
 
 /**
  * Entry：不可变 transcript 记录（设计 §3.1）。
@@ -20,6 +21,10 @@ export interface EntryPayloadMap {
     readonly text: string
     /** 来源区分：人工提交 / 系统注入。 */
     readonly source: 'user' | 'system'
+    /** 本轮附件引用（设计 §6.5）：只含元数据，不含内容。 */
+    readonly attachments?: readonly UserAttachmentRef[]
+    /** 实际送入模型的附件上下文（有界、已截断）；仅展示用，不是第二事实源。 */
+    readonly context?: string
   }
   'assistant.message': {
     readonly role: 'assistant'

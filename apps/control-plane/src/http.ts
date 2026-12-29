@@ -188,6 +188,7 @@ export function statusFor(code: string): number {
   if (code === 'ATTACH_FORBIDDEN') return 403
   if (code === 'ADMIN_UNAUTHORIZED' || code === 'GATEWAY_UNAUTHORIZED') return 401
   if (code === 'ADMIN_FORBIDDEN' || code === 'ADMIN_POLICY_DENIED' || code === 'MODEL_NOT_VISIBLE') return 403
+  if (code === 'PERMISSION_MODE_DENIED') return 403
   if (code === 'ADMIN_NOT_FOUND' || code === 'MODEL_NOT_FOUND') return 404
   if (code === 'ADMIN_CONFLICT') return 409
   if (code === 'RESOURCE_NOT_FOUND' || code === 'SKILL_NOT_FOUND' || code === 'EXPERT_NOT_FOUND') return 404
@@ -221,6 +222,15 @@ export function statusFor(code: string): number {
   if (code === 'ARTIFACT_QUOTA_EXCEEDED' || code === 'OFFICE_BUSY') return 429
   if (code === 'ARTIFACT_TOO_LARGE') return 413
   if (code === 'ARTIFACT_BAD_REQUEST' || code === 'ARTIFACT_TICKET_INVALID') return 400
+  // 工作区（设计 §4.7）
+  if (code === 'WORKSPACE_NOT_FOUND') return 404
+  if (code === 'WORKSPACE_LIMIT_EXCEEDED' || code === 'WORKSPACE_DELETED') return 409
+  if (code === 'WORKSPACE_PATH_UNAVAILABLE') return 503
+  // 附件（设计 §6.3）
+  if (code === 'UPLOAD_NOT_FOUND') return 404
+  if (code === 'UPLOAD_TOO_LARGE' || code === 'UPLOAD_QUOTA_EXCEEDED') return 413
+  if (code === 'UPLOAD_EXTRACT_TIMEOUT') return 504
+  if (code === 'UPLOAD_EXTRACT_FAILED' || code === 'UPLOAD_ARCHIVE_UNSAFE') return 422
   if (code === 'OFFICE_SPEC_INVALID' || code === 'OFFICE_LIMIT_EXCEEDED' || code === 'OFFICE_UNSUPPORTED_FORMAT') return 422
   if (code === 'OFFICE_COMPILE_FAILED') return 502
   if (code === 'OFFICE_TIMEOUT') return 504

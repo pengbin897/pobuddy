@@ -103,7 +103,7 @@ export class AttachClient {
     if (!visible) this.clearRetry()
   }
 
-  submit(text) {
+  submit(text, uploadIds = []) {
     if (this.state !== 'open' || this.socket === null) {
       return Promise.reject(new ClientError('NETWORK_UNAVAILABLE', '连接未就绪，当前只读', { retryable: true }))
     }
@@ -118,7 +118,8 @@ export class AttachClient {
       }, 15_000)
       this.acks.set(submissionId, { resolve, reject, timer })
     })
-    const sent = this.send({ type: 'submit', submissionId, input: { text } })
+    const input = { text, ...(uploadIds.length === 0 ? {} : { uploadIds }) }
+    const sent = this.send({ type: 'submit', submissionId, input })
     if (!sent) {
       this.rejectAcks(new ClientError('NETWORK_UNAVAILABLE', '连接已断开', { retryable: true }))
       return Promise.reject(new ClientError('NETWORK_UNAVAILABLE', '连接已断开', { retryable: true }))

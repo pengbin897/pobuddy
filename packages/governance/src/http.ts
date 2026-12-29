@@ -352,6 +352,17 @@ async function handleApi(
     const data = await body()
     return json(res, 200, await service.updatePersonalPolicy(ctx, pick(data, ['enabled', 'allowedMembers', 'requiresOwnDevice'])))
   }
+  if (method === 'PUT' && subpath === '/policies/permission') {
+    const data = await body()
+    return json(
+      res,
+      200,
+      await service.updatePermissionPolicy(
+        ctx,
+        pick(data, ['allowedModes', 'fullAccessMinRole', 'denyFullAccessForHighCompliance']),
+      ),
+    )
+  }
   const rollbackMatch = /^\/policies\/versions\/(\d+)\/rollback$/.exec(subpath)
   if (rollbackMatch !== null && method === 'POST') {
     return json(res, 200, await service.rollbackPolicy(ctx, Number(rollbackMatch[1])))
@@ -419,6 +430,7 @@ async function handleApi(
       ...(typeof data['defaultMaxTokens'] === 'number' ? { defaultMaxTokens: data['defaultMaxTokens'] } : {}),
       ...(typeof data['supportsTools'] === 'boolean' ? { supportsTools: data['supportsTools'] } : {}),
       ...(typeof data['supportsReasoning'] === 'boolean' ? { supportsReasoning: data['supportsReasoning'] } : {}),
+      ...(typeof data['supportsVision'] === 'boolean' ? { supportsVision: data['supportsVision'] } : {}),
     }))
   }
   const modelAction = /^\/models\/([^/]+)\/(visibility|status)$/.exec(subpath)
@@ -445,6 +457,7 @@ async function handleApi(
       'defaultMaxTokens',
       'supportsTools',
       'supportsReasoning',
+      'supportsVision',
     ])))
   }
   if (method === 'POST' && subpath === '/quotas') {

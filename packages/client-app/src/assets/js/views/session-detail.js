@@ -3,12 +3,15 @@ import { LAST_SESSION_KEY, writeStored } from '../core/config.js'
 import { describeError, isAuthError, isModelError } from '../core/errors.js'
 import { formatTime, formatTokens, relativeTime } from '../core/format.js'
 import { applyCommitEvent, applyStreamDelta, buildItems, endsTurn, streamFromSnapshot, thinkingLabel, toolStatus } from '../core/projection.js'
+import { createUploadController } from '../core/uploads.js'
 import { createArtifactCard } from '../ui/artifact.js'
+import { createDropZone, createUserAttachmentCard } from '../ui/attachment.js'
 import { createComposer } from '../ui/composer.js'
 import { badge, button, copyToClipboard, el, spinner, statusDot } from '../ui/dom.js'
 import { brandMark, icon } from '../ui/icons.js'
 import { createMarkdownView } from '../ui/markdown.js'
 import { confirmAction } from '../ui/menu.js'
+import { confirmFullAccess, openPermissionMenu } from '../ui/permission.js'
 
 const CONNECTION_META = {
   connecting: { label: '连接中', tone: 'pending' },
@@ -59,6 +62,10 @@ export function createSessionDetailView(ctx, sessionId) {
     live: null,
     /** 实时输出开始时已提交的最大 seq；超过它的条目才是本次输出的结算。 */
     liveAfterSeq: 0,
+    /** 服务端返回的权限模式菜单（含 allowed/denyReason）；懒加载一次。 */
+    permissionModes: null,
+    /** 附件上传就绪后才提交的队列（首页带附件创建会话时使用）。 */
+    queuedSubmit: null,
   }
   let attach = null
   let destroyed = false
@@ -90,15 +97,35 @@ export function createSessionDetailView(ctx, sessionId) {
 
   const pendingEl = el('div', { class: 'composer-alert is-hidden', attrs: { role: 'status' } })
 
+  const uploadLimits = ctx.meta?.features?.attachments === true ? ctx.meta?.limits?.upload ?? null : null
+  const uploads =
+    uploadLimits === null
+      ? null
+      : createUploadController({
+          api: ctx.api,
+          sessionId,
+          // 会话模型创建后不再变化；模型列表晚到时按需再查，避免首次进入时误禁用。
+          supportsVision: () => {
+            const modelId = state.summary?.modelId
+            if (typeof modelId !== 'string') return false
+            const items = ctx.models?.snapshot?.().items ?? []
+            return items.find((item) => item.id === modelId)?.supportsVision === true
+          },
+          maxPerMessage: uploadLimits.maxPerMessage,
+          maxBytes: uploadLimits.maxFileBytes,
+          imageMaxBytes: uploadLimits.imageMaxBytes,
+        })
+
   const composer = createComposer({
     placeholder: '给 pobuddy 发送消息，Enter 发送',
     value: state.draft,
     maxChars: ctx.meta.limits?.maxInputChars,
+    ...(uploads === null ? {} : { uploads }),
     canSubmit: () => {
       const reason = submitBlockedReason()
       return { disabled: reason !== null, reason }
     },
-    onSubmit: (text) => submit(text),
+    onSubmit: (text, uploadIds) => submit(text, { uploadIds }),
     onCancel: () => void cancelTurn(),
     onDraftChange: (text) => {
       state.draft = text
@@ -119,6 +146,12 @@ export function createSessionDetailView(ctx, sessionId) {
       drawer,
     ]),
   ])
+
+  // 整页拖拽落在消息区：输入区内部由组合输入区自己接管，避免双重上传。
+  const dropZone = createDropZone(entriesScroll, {
+    enabled: () => uploads !== null && readOnlyInfo() === null,
+    onFiles: (files) => composer.acceptFiles(files),
+  })
 
   // ── 数据加载 ────────────────────────────────────────────────────────
 
@@ -148,6 +181,7 @@ export function createSessionDetailView(ctx, sessionId) {
       updateComposer()
       connect(state.cursor)
       maybeSubmitPending()
+      void adoptPendingUploads()
     } catch (error) {
       if (destroyed) return
       state.loading = false
@@ -176,6 +210,7 @@ export function createSessionDetailView(ctx, sessionId) {
         if (next === 'open') {
           scheduleSummaryRefresh()
           maybeSubmitPending()
+          flushQueuedSubmit()
         }
         renderChrome()
         updateComposer()
@@ -383,6 +418,7 @@ export function createSessionDetailView(ctx, sessionId) {
 
   async function submit(text, options = {}) {
     const mode = options.mode ?? 'composer'
+    const uploadIds = Array.isArray(options.uploadIds) ? options.uploadIds : []
     const reason = submitBlockedReason()
     if (reason !== null) {
       state.composerError = { title: '暂时不能提交', message: reason, action: null }
@@ -398,8 +434,10 @@ export function createSessionDetailView(ctx, sessionId) {
     renderBanners()
     updateComposer()
     try {
-      await attach.submit(text)
+      await attach.submit(text, uploadIds)
       if (destroyed) return false
+      // 提交成功后清空草稿 rail；附件引用已随条目落到历史。
+      uploads?.clear()
       state.pending = { phase: 'submitted', text }
       state.turnRunning = true
       if (mode === 'composer') {
@@ -441,6 +479,50 @@ export function createSessionDetailView(ctx, sessionId) {
     composer.setValue(pending.text)
     updateComposer()
     void submit(pending.text)
+  }
+
+  /**
+   * 首页带附件创建会话的交接：文件在这里上传，文本在附件就绪后一次性提交。
+   * 上传失败不静默发送——保留 rail 与草稿，让用户重试或移除。
+   */
+  async function adoptPendingUploads() {
+    const pending = ctx.pendingUploads
+    if (pending === null || pending === undefined || pending.sessionId !== sessionId) return
+    ctx.pendingUploads = null
+    if (uploads === null) {
+      state.composerError = { title: '当前部署未启用附件', message: '文件未上传，请改用文本发送。', action: null }
+      renderBanners()
+      return
+    }
+    const text = typeof pending.text === 'string' ? pending.text : ''
+    if (text.length > 0) {
+      state.draft = text
+      ctx.drafts.set(sessionId, text)
+      composer.setValue(text)
+    }
+    const result = uploads.add(pending.files)
+    if (result.reason !== null) {
+      state.composerError = { title: '部分附件未加入', message: result.reason, action: null }
+      renderBanners()
+    }
+    updateComposer()
+    await uploads.whenSettled()
+    if (destroyed || text.length === 0) return
+    if (uploads.gate().disabled === true) {
+      updateComposer()
+      return
+    }
+    state.queuedSubmit = { text }
+    flushQueuedSubmit()
+  }
+
+  function flushQueuedSubmit() {
+    const queued = state.queuedSubmit
+    if (queued === null) return
+    if (state.loading || state.connection !== 'open') return
+    state.queuedSubmit = null
+    if (uploads !== null && uploads.gate().disabled === true) return
+    void submit(queued.text, { uploadIds: uploads?.readyIds() ?? [] })
   }
 
   function cancelTurn() {
@@ -529,6 +611,76 @@ export function createSessionDetailView(ctx, sessionId) {
       attach = null
     }
     connect(state.summary?.headSeq ?? state.cursor)
+  }
+
+  // ── 权限模式（设计 §5.6） ────────────────────────────────────────────
+
+  async function loadPermissionModes() {
+    try {
+      const payload = await ctx.api.permissions({ sessionId })
+      if (destroyed) return
+      if (Array.isArray(payload?.modes) && payload.modes.length > 0) {
+        state.permissionModes = payload.modes
+        updateComposer()
+      }
+    } catch {
+      // 菜单退化为 meta 中的静态预设；切权仍由服务端裁决。
+    }
+  }
+
+  function permissionModes() {
+    if (Array.isArray(state.permissionModes) && state.permissionModes.length > 0) return state.permissionModes
+    const fallback = Array.isArray(ctx.meta?.permissionModes) ? ctx.meta.permissionModes : []
+    return fallback.map((mode) => ({ ...mode, allowed: true, denyReason: null }))
+  }
+
+  /** 只读、归档、断连时不提供切换入口；不是"隐藏失败"，而是本就不允许。 */
+  function canSwitchPermission() {
+    const summary = state.summary
+    if (summary === null || state.fatal !== null) return false
+    if (summary.role === 'viewer' || ctx.member.role === 'viewer') return false
+    if (ctx.meta.readOnly === true) return false
+    if (summary.status === 'archived' || summary.status === 'read-only' || summary.status === 'closed') return false
+    return permissionModes().some((mode) => mode.id !== summary.permissionMode && mode.allowed !== false)
+  }
+
+  function openPermissionPicker(anchor) {
+    const summary = state.summary
+    if (summary === null) return
+    openPermissionMenu(anchor, {
+      modes: permissionModes(),
+      current: summary.permissionMode ?? 'default',
+      enforced: summary.permissionEnforced !== false,
+      onSelect: (mode) => {
+        void (async () => {
+          if (mode.requiresConfirm === true) {
+            const ok = await confirmFullAccess({ message: mode.riskNote ?? undefined })
+            if (!ok) return
+          }
+          await changePermission(mode.id)
+        })()
+      },
+    })
+  }
+
+  async function changePermission(mode) {
+    if (state.summary === null || (state.summary.permissionMode ?? 'default') === mode) return
+    try {
+      const summary = await ctx.api.setPermission(sessionId, { mode, confirm: true })
+      if (destroyed) return
+      state.summary = summary
+      state.composerError = null
+      ctx.sessions.invalidate(false)
+      ctx.sessions.invalidate(true)
+      ctx.refreshSessions()
+      renderChrome()
+      updateComposer()
+    } catch (error) {
+      if (destroyed) return
+      state.composerError = describeError(error)
+      renderBanners()
+      updateComposer()
+    }
   }
 
   function maxEntrySeq() {
@@ -730,9 +882,25 @@ export function createSessionDetailView(ctx, sessionId) {
         el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '模型'), el('span', { class: 'kv-value mono' }, summary?.modelId ?? '—')]),
         el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, 'Provider'), el('span', { class: 'kv-value' }, summary?.provider ?? '—')]),
         el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '执行位置'), el('span', { class: 'kv-value' }, PLACEMENT_LABELS[summary?.placement] ?? summary?.placement ?? '—')]),
+        el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '工作区'), el('span', { class: 'kv-value' }, workspaceText(summary))]),
+        el('div', { class: 'kv' }, [
+          el('span', { class: 'kv-key' }, '权限模式'),
+          el(
+            'span',
+            { class: `kv-value${summary?.permissionMode === 'full-access' ? ' is-warning' : ''}` },
+            `${summary?.permissionLabel ?? '默认权限'}${summary?.permissionEnforced === false ? ' · 未生效' : ''}`,
+          ),
+        ]),
         el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '审计等级'), el('span', { class: 'kv-value' }, AUDIT_LABELS[summary?.auditTier] ?? summary?.auditTier ?? '—')]),
         el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '会话 ID'), el('span', { class: 'kv-value mono break' }, sessionId)]),
         el('div', { class: 'kv' }, [el('span', { class: 'kv-key' }, '更新时间'), el('span', { class: 'kv-value' }, relativeTime(summary?.updatedAt) || '—')]),
+        el(
+          'p',
+          { class: 'drawer-note' },
+          summary?.permissionEnforced === false
+            ? '当前部署未启用工具执行，权限模式尚未真正拦截工具调用。'
+            : '默认权限只允许会话工作区内读写；切换后下一次工具调用生效。',
+        ),
       ]),
       el('div', { class: 'drawer-block' }, [
         el('h3', { class: 'drawer-title' }, '用量'),
@@ -760,6 +928,16 @@ export function createSessionDetailView(ctx, sessionId) {
   function toggleInfo(next) {
     state.drawerOpen = next === undefined ? !state.drawerOpen : next
     renderDrawer()
+  }
+
+  /** 工作区在创建后不可更换；缺失时明确说明，不假装仍归组。 */
+  function workspaceText(summary) {
+    if (summary === null || summary === undefined) return '—'
+    if (typeof summary.workspaceName === 'string' && summary.workspaceName.length > 0) {
+      return `${summary.workspaceName} · 平台工作区`
+    }
+    if (summary.workspaceMissing === true) return '工作区已不可用'
+    return '未分组'
   }
 
   function renderEntries() {
@@ -809,9 +987,17 @@ export function createSessionDetailView(ctx, sessionId) {
       index += 1
       if (item.kind === 'user') {
         if (item.source !== 'system') lastUserText = item.text
+        const attachments = Array.isArray(item.attachments) ? item.attachments : []
         nodes.push(
           el('article', { class: 'msg msg-user' }, [
             el('div', { class: 'bubble' }, item.text),
+            attachments.length === 0
+              ? null
+              : el(
+                  'div',
+                  { class: 'attach-cards', attrs: { 'aria-label': '已发送的附件' } },
+                  attachments.map((ref) => createUserAttachmentCard(ref, { api: ctx.api, sessionId })),
+                ),
             item.source === 'system'
               ? el('span', { class: 'msg-tag' }, '系统注入')
               : el('div', { class: 'msg-user-actions' }, [resendButton(item.text)]),
@@ -1111,6 +1297,26 @@ export function createSessionDetailView(ctx, sessionId) {
           },
     )
     const connection = CONNECTION_META[state.connection] ?? CONNECTION_META.closed
+    composer.setWorkspace(
+      summary === null ? null : workspaceText(summary),
+      '工作区在创建后不可更换；如需更换请新建会话',
+    )
+    const mode = summary?.permissionMode ?? 'default'
+    const switchable = canSwitchPermission()
+    composer.setPermission(
+      summary === null
+        ? null
+        : {
+            mode,
+            label: summary.permissionLabel ?? (mode === 'full-access' ? '完全控制权限' : '默认权限'),
+            enforced: summary.permissionEnforced === true,
+            disabled: !switchable,
+            title: switchable
+              ? `当前会话权限：${summary.permissionLabel ?? mode}，点击切换`
+              : `当前会话权限：${summary.permissionLabel ?? mode}，不可调整`,
+            ...(switchable ? { onClick: (anchor) => openPermissionPicker(anchor) } : {}),
+          },
+    )
     pendingEl.replaceChildren(
       statusDot(connection.tone),
       el('span', {}, connection.label),
@@ -1169,6 +1375,7 @@ export function createSessionDetailView(ctx, sessionId) {
       renderEntries()
       updateComposer()
       void loadInitial()
+      void loadPermissionModes()
     },
     destroy() {
       destroyed = true
@@ -1177,6 +1384,9 @@ export function createSessionDetailView(ctx, sessionId) {
       if (copiedTimer !== null) clearTimeout(copiedTimer)
       if (liveTimer !== null) clearTimeout(liveTimer)
       if (liveCancel !== null) liveCancel()
+      uploads?.reset()
+      dropZone.destroy()
+      composer.destroy()
       if (attach !== null) attach.stop()
       attach = null
       ctx.currentAttach = null

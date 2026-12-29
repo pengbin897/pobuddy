@@ -1,16 +1,28 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { randomUUID } from 'node:crypto'
+import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
+import { pipeline } from 'node:stream/promises'
 import {
+  PERMISSION_PRESETS,
   PobuddyError,
   asSessionId,
   asSeq,
+  isPermissionMode,
+  permissionLabel,
+  permissionModeOf,
+  permissionPreset,
   toErrorShape,
   type Entry,
+  type PermissionMode,
   type PobuddyErrorCode,
   type SessionDocument,
   type SessionId,
   type SessionStore,
+  type UploadRecord,
 } from '@pobuddy/protocol'
+import type { UploadService } from '@pobuddy/attachments'
+import type { WorkspaceService, WorkspaceView } from '@pobuddy/workspaces'
 import type { ControlPlane } from './runtime.ts'
 import { statusFor } from './http.ts'
 import type {
@@ -19,6 +31,7 @@ import type {
   ExpertListPage,
   ExpertVersionView,
   MemberExpertView,
+  MemberPermissionModeView,
   MemberResourceView,
   ResolvedExpert,
   ResourceMount,
@@ -49,6 +62,8 @@ export interface ClientModelView {
   readonly defaultMaxTokens: number
   readonly supportsTools: boolean
   readonly supportsReasoning: boolean
+  /** 是否接受图片输入；端侧据此决定该模型下图片能否提交。 */
+  readonly supportsVision: boolean
 }
 
 export interface ClientConnectorSummary {
@@ -71,6 +86,8 @@ type ClientCtx = {
 export interface ClientGovernance {
   lookupMember(memberId: string): ClientMember | null
   clientAccounts(): { id: string; name: string; role: string }[]
+  /** 部署里是否存在任何可用的视觉模型（meta 免身份，因此不看成员可见性）。 */
+  anyModelSupportsVision(): boolean
   listMemberModels(memberId: string | null): {
     models: ClientModelView[]
     default: string | null
@@ -192,14 +209,40 @@ export interface ClientGovernance {
   isReadOnly(): boolean
   /** 工具执行功能开关；关闭时端侧不能为会话自动声明工具。 */
   toolExecutionEnabled(): boolean
+  /** 权限模式菜单（设计 §5.6）：按角色与合规等级给出可选项。 */
+  permissionModesFor(role: ClientMember['role'], complianceTier?: 'standard' | 'high'): MemberPermissionModeView[]
+  /** 会话合规等级（full-access 收紧依据）。 */
+  sessionComplianceTier(sessionId: string): 'standard' | 'high'
+  /** 切权门禁：策略不允许时抛 `PERMISSION_MODE_DENIED` 并审计。 */
+  assertPermissionChange(input: {
+    readonly sessionId: string
+    readonly owner: string | null
+    readonly role: ClientMember['role']
+    readonly mode: PermissionMode
+    readonly complianceTier: 'standard' | 'high'
+  }): Promise<void>
+  /** 切权成功审计（`session.permission.change`）。 */
+  recordPermissionChange(
+    ctx: ClientCtx,
+    input: {
+      readonly sessionId: string
+      readonly previous: PermissionMode
+      readonly mode: PermissionMode
+      readonly reason?: string
+    },
+  ): Promise<void>
 }
 
 export interface ClientHttpOptions {
   readonly plane: ControlPlane
   readonly store: SessionStore
   readonly governance: ClientGovernance
-  /** 测试工作区绝对路径：只用于服务端创建会话，不下发端侧。 */
+  /** 服务端工作区根：只用于路径脱敏，不下发端侧。 */
   readonly workspace: string
+  /** 工作区服务（设计 §4）：列表/创建/改名/删除与会话 cwd 解析。 */
+  readonly workspaces: WorkspaceService
+  /** 附件服务（设计 §6）：提供时启用上传与附件上下文装配。 */
+  readonly uploads?: UploadService
   readonly envLabel: string
   readonly version: string
   readonly artifacts?: {
@@ -242,6 +285,16 @@ export interface ClientSessionSummary {
   readonly expert: SessionExpertRef | null
   /** 会话挂载的资源（技能等）；端侧侧栏与升级提示用。 */
   readonly resources: readonly SessionResourceRef[]
+  /** 工作区归属（设计 §4.5）；旧会话或损坏归属为 null。 */
+  readonly workspaceId: string | null
+  readonly workspaceName: string | null
+  /** 文档记录了工作区但路径对不上：按损坏处理，端侧归入未分组。 */
+  readonly workspaceMissing: boolean
+  /** 权限模式（设计 §5）：创建后只能通过切权 API 修改。 */
+  readonly permissionMode: PermissionMode
+  readonly permissionLabel: string
+  /** 执行面是否真正拦截：工具执行已启用且本会话声明了工具。 */
+  readonly permissionEnforced: boolean
 }
 
 const MAX_INPUT_CHARS = 8_000
@@ -293,7 +346,10 @@ export async function handleClientApi(
         readOnly: options.governance.isReadOnly(),
         warnings: ['开发身份，非生产可用', '设备准入未启用'],
         features: {
-          attachments: false,
+          attachments: options.uploads !== undefined,
+          workspaces: true,
+          // 部署层面是否存在视觉模型；具体模型是否接受图片由 /app/api/models 给出。
+          vision: options.governance.anyModelSupportsVision(),
           artifacts: options.artifacts !== undefined,
           office: options.office !== undefined,
           officePreview: options.office !== undefined,
@@ -303,9 +359,33 @@ export async function handleClientApi(
           connectors: true,
           skills: true,
           experts: true,
+          permissions: true,
         },
         workspaceLabel: '测试工作区',
-        limits: { maxInputChars: MAX_INPUT_CHARS },
+        permissionModes: PERMISSION_PRESETS.map((preset) => ({
+          id: preset.id,
+          label: preset.label,
+          description: preset.description,
+          requiresConfirm: preset.requiresConfirm,
+          riskNote: preset.riskNote,
+        })),
+        limits: {
+          maxInputChars: MAX_INPUT_CHARS,
+          ...(options.uploads === undefined
+            ? {}
+            : {
+                upload: {
+                  maxFileBytes: options.uploads.currentLimits.maxFileBytes,
+                  maxImageBytes: options.uploads.currentLimits.maxImageBytes,
+                  maxArchiveBytes: options.uploads.currentLimits.maxArchiveBytes,
+                  maxMessageBytes: options.uploads.currentLimits.maxMessageBytes,
+                  maxPerMessage: options.uploads.currentLimits.maxPerMessage,
+                  memberQuotaBytes: options.uploads.currentLimits.memberQuotaBytes,
+                  vision: options.governance.anyModelSupportsVision(),
+                  kinds: ['text', 'image', 'office', 'archive'],
+                },
+              }),
+        },
       })
     }
 
@@ -313,6 +393,62 @@ export async function handleClientApi(
     if (artifactMatch !== null) return await handleArtifactRoute(req, res, url, options, artifactMatch)
 
     const member = requireMember(req, options)
+
+    if (path === '/app/api/permissions' && req.method === 'GET') {
+      const sessionId = url.searchParams.get('sessionId')
+      let complianceTier: 'standard' | 'high' = 'standard'
+      if (sessionId !== null && sessionId.length > 0) {
+        const ownedSession = asSessionId(sessionId)
+        await assertOwned(ownedSession, member, options)
+        complianceTier = options.governance.sessionComplianceTier(ownedSession)
+      }
+      return json(res, 200, {
+        modes: options.governance.permissionModesFor(member.role, complianceTier),
+        // 部署级执行面开关：关闭时端侧明确显示"执行面未启用"，不宣称已拦截。
+        enforced: options.governance.toolExecutionEnabled(),
+      })
+    }
+
+    // 工作区（设计 §4.4）：列表/创建/改名/软删除；路径不下发端侧。
+    if (path === '/app/api/workspaces') {
+      if (req.method === 'GET') {
+        return json(res, 200, { workspaces: await workspaceViews(member, options) })
+      }
+      if (req.method === 'POST') {
+        await assertWritable(member, options, 'create workspace')
+        const body = (await readJson(req)) as Record<string, unknown>
+        const name = typeof body['name'] === 'string' ? body['name'] : undefined
+        const workspace = await options.workspaces.create(member.id, name)
+        return json(res, 201, options.workspaces.view(workspace, { sessionCount: 0, lastActiveAt: null }))
+      }
+      throw new PobuddyError('NOT_IMPLEMENTED', `unsupported route ${req.method} ${path}`)
+    }
+
+    const workspaceMatch = /^\/app\/api\/workspaces\/([^/]+)$/.exec(path)
+    if (workspaceMatch !== null) {
+      const workspaceId = decodeURIComponent(workspaceMatch[1] as string)
+      await assertWritable(member, options, 'update workspace')
+      if (req.method === 'PATCH') {
+        const body = (await readJson(req)) as Record<string, unknown>
+        const name = typeof body['name'] === 'string' ? body['name'] : ''
+        const updated = await options.workspaces.rename(member.id, workspaceId, name)
+        const counts = await workspaceCounts(member.id, options)
+        return json(
+          res,
+          200,
+          options.workspaces.view(updated, {
+            sessionCount: counts.get(updated.id)?.sessionCount ?? 0,
+            lastActiveAt: counts.get(updated.id)?.lastActiveAt ?? null,
+            available: await options.workspaces.isAvailable(updated),
+          }),
+        )
+      }
+      if (req.method === 'DELETE') {
+        await options.workspaces.remove(member.id, workspaceId)
+        return json(res, 200, { deleted: true })
+      }
+      throw new PobuddyError('NOT_IMPLEMENTED', `unsupported route ${req.method} ${path}`)
+    }
 
     if (path === '/app/api/models' && req.method === 'GET') {
       const catalog = options.governance.listMemberModels(member.id)
@@ -326,6 +462,7 @@ export async function handleClientApi(
           defaultMaxTokens: model.defaultMaxTokens,
           supportsTools: model.supportsTools,
           supportsReasoning: model.supportsReasoning,
+          supportsVision: model.supportsVision,
         })),
         default: catalog.default,
         note: catalog.note,
@@ -513,6 +650,23 @@ export async function handleClientApi(
           throw new PobuddyError('BAD_REQUEST', 'model is required')
         }
         const rawTitle = typeof body['title'] === 'string' ? body['title'].trim() : ''
+        const permissionRaw = body['permissionMode']
+        if (
+          permissionRaw !== undefined &&
+          permissionRaw !== null &&
+          permissionRaw !== '' &&
+          !isPermissionMode(permissionRaw)
+        ) {
+          throw new PobuddyError('PERMISSION_MODE_INVALID', 'permissionMode must be default or full-access')
+        }
+        const permissionMode: PermissionMode | undefined = isPermissionMode(permissionRaw) ? permissionRaw : undefined
+        const workspaceRaw = typeof body['workspaceId'] === 'string' ? body['workspaceId'].trim() : ''
+        // 工作区先解析：创建会话的 cwd 只能来自工作区，客户端不能直接传路径。
+        const workspace = await options.workspaces.resolveForSession(
+          member.id,
+          workspaceRaw.length === 0 ? undefined : workspaceRaw,
+        )
+        await options.workspaces.ensureDirectory(workspace)
         const skillSelection = Array.isArray(body['skills']) ? body['skills'].map(String).filter((id) => id.length > 0) : []
         const mode = body['skillMode'] === 'follow-latest' ? 'follow-latest' : body['skillMode'] === 'locked' ? 'locked' : undefined
         const ctx = clientCtx(member)
@@ -556,13 +710,19 @@ export async function handleClientApi(
           owner: member.id,
           agent: {
             model,
-            cwd: options.workspace,
+            cwd: workspace.path,
             tools,
             ...(systemPrompt === undefined ? {} : { systemPrompt }),
           },
           ...(title === undefined ? {} : { title }),
+          ...(permissionMode === undefined ? {} : { permissionMode }),
+          workspaceId: workspace.id,
           ...(expert === null ? {} : { expert: { id: expert.profile.id, version: expert.version.version } }),
         })
+        // 读回校验归属（设计 §4.5）：路径不一致属于损坏，拒绝继续而不是静默归组。
+        if (summary.document.agent.cwd !== workspace.path) {
+          throw new PobuddyError('WORKSPACE_PATH_UNAVAILABLE', '工作区路径校验失败，请重新创建工作区')
+        }
         if (expert !== null) {
           await options.governance.bindExpertOnCreate(ctx, summary.document.sessionId, member.id, expert)
         }
@@ -579,6 +739,86 @@ export async function handleClientApi(
       if (req.method === 'GET') {
         return listSessions(url, res, member, options)
       }
+      throw new PobuddyError('NOT_IMPLEMENTED', `unsupported route ${req.method} ${path}`)
+    }
+
+    // 附件（设计 §6.3）：上传、列表、内容、提取文本与删除。
+    const uploadMatch = /^\/app\/api\/sessions\/([^/]+)\/uploads(?:\/([^/]+)(?:\/(content|extract))?)?$/.exec(path)
+    if (uploadMatch !== null && options.uploads !== undefined) {
+      const uploads = options.uploads
+      const sessionForUpload = asSessionId(decodeURIComponent(uploadMatch[1] as string))
+      await assertOwned(sessionForUpload, member, options)
+      const uploadId = uploadMatch[2] === undefined ? null : decodeURIComponent(uploadMatch[2])
+      const action = uploadMatch[3]
+
+      if (uploadId === null) {
+        if (req.method === 'GET') {
+          return json(res, 200, {
+            uploads: (await uploads.list(sessionForUpload, member.id)).map(projectUpload),
+          })
+        }
+        if (req.method === 'POST') {
+          await assertWritable(member, options, 'upload attachment')
+          const name = url.searchParams.get('name') ?? 'file'
+          const declared = url.searchParams.get('declaredType') ?? header(req, 'content-type')
+          const result = await uploads.receive({
+            sessionId: sessionForUpload,
+            owner: member.id,
+            name,
+            ...(declared.length === 0 ? {} : { declaredMime: declared }),
+            stream: req,
+          })
+          return json(res, 201, {
+            upload: { ...projectUpload(result.record), deduplicated: result.deduplicated },
+          })
+        }
+        throw new PobuddyError('NOT_IMPLEMENTED', `unsupported route ${req.method} ${path}`)
+      }
+
+      if (action === 'content' && req.method === 'GET') {
+        const record = await uploads.require(member.id, sessionForUpload, uploadId)
+        const filePath = await uploads.contentPath(record)
+        const info = await stat(filePath)
+        const base = record.mime.split(';')[0]?.trim().toLowerCase() ?? ''
+        const inline = url.searchParams.get('inline') === '1' && /^image\/(png|jpeg|gif|webp)$/.test(base)
+        res.writeHead(200, {
+          'content-type': record.mime,
+          'content-length': String(info.size),
+          'content-disposition': contentDisposition(record.name, inline),
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+          'referrer-policy': 'no-referrer',
+        })
+        await pipeline(createReadStream(filePath), res).catch(() => undefined)
+        return true
+      }
+
+      if (action === 'extract' && req.method === 'GET') {
+        const record = await uploads.require(member.id, sessionForUpload, uploadId)
+        const text = await uploads.readExtract(record)
+        if (text === null) throw new PobuddyError('UPLOAD_NOT_FOUND', '该附件没有可预览的提取文本')
+        const body = Buffer.from(text, 'utf8')
+        res.writeHead(200, {
+          'content-type': 'text/plain; charset=utf-8',
+          'content-length': String(body.byteLength),
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        })
+        res.end(body)
+        return true
+      }
+
+      if (action === undefined && req.method === 'GET') {
+        const record = await uploads.require(member.id, sessionForUpload, uploadId)
+        return json(res, 200, { upload: projectUpload(record) })
+      }
+
+      if (action === undefined && req.method === 'DELETE') {
+        await assertWritable(member, options, 'delete attachment')
+        await uploads.deleteStaged(member.id, sessionForUpload, uploadId)
+        return json(res, 200, { deleted: true })
+      }
+
       throw new PobuddyError('NOT_IMPLEMENTED', `unsupported route ${req.method} ${path}`)
     }
 
@@ -607,6 +847,43 @@ export async function handleClientApi(
       if (action === 'resume' && req.method === 'POST') {
         await assertWritable(member, options, 'resume')
         const summary = await options.plane.resumeSession(sessionId)
+        return json(res, 200, await projectSummary(summary.document, summary.headSeq, member, options))
+      }
+
+      // 切权（设计 §5.6）：文档立即更新；活跃内核在 next turn 前重建，进行中的调用不受影响。
+      if (action === 'permission' && req.method === 'POST') {
+        await assertWritable(member, options, 'change permission mode')
+        const body = (await readJson(req)) as Record<string, unknown>
+        const target = body['mode']
+        if (!isPermissionMode(target)) {
+          throw new PobuddyError('PERMISSION_MODE_INVALID', 'mode must be default or full-access')
+        }
+        const preset = permissionPreset(target)
+        if (preset.requiresConfirm && body['confirm'] !== true) {
+          throw new PobuddyError('PERMISSION_CONFIRM_REQUIRED', `${preset.label} requires explicit confirmation`)
+        }
+        const current = await options.store.readDocument(sessionId)
+        if (current.status !== 'active') {
+          throw new PobuddyError('BAD_REQUEST', `session ${sessionId} is ${current.status}`)
+        }
+        const previous = permissionModeOf(current)
+        if (previous !== target) {
+          await options.governance.assertPermissionChange({
+            sessionId,
+            owner: current.owner,
+            role: member.role,
+            mode: target,
+            complianceTier: options.governance.sessionComplianceTier(sessionId),
+          })
+          const updated = await options.plane.setPermissionMode(sessionId, target)
+          await options.governance.recordPermissionChange(clientCtx(member), {
+            sessionId,
+            previous,
+            mode: target,
+          })
+          return json(res, 200, await projectSummary(updated.document, updated.headSeq, member, options))
+        }
+        const summary = await options.store.readSummary(sessionId)
         return json(res, 200, await projectSummary(summary.document, summary.headSeq, member, options))
       }
     }
@@ -792,8 +1069,7 @@ function projectArtifact(record: ArtifactRecord): Record<string, unknown> {
   }
 }
 
-function sendArtifactBytes(res: ServerResponse, record: ArtifactRecord, bytes: Uint8Array): void {
-  const base = record.mime.split(';')[0]?.trim().toLowerCase() ?? ''
+function sendArtifactBytes(res: ServerResponse, record: ArtifactRecord, bytes: Uint8Array): void {  const base = record.mime.split(';')[0]?.trim().toLowerCase() ?? ''
   const mime = ARTIFACT_INLINE_MIMES.has(base) ? record.mime : 'application/octet-stream'
   const ascii = record.name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')
   // RFC 5987 ext-value：encodeURIComponent 不转义 ' ( ) *，需补一次百分号编码。
@@ -810,6 +1086,80 @@ function sendArtifactBytes(res: ServerResponse, record: ArtifactRecord, bytes: U
     'referrer-policy': 'no-referrer',
   })
   res.end(Buffer.from(bytes))
+}
+
+/** 上传记录投影：不返回对象存储路径与 owner 之外的内部字段。 */
+function projectUpload(record: UploadRecord): Record<string, unknown> {
+  return {
+    id: record.id,
+    sessionId: record.sessionId,
+    name: record.name,
+    mime: record.mime,
+    kind: record.kind,
+    bytes: record.bytes,
+    digest: record.digest,
+    state: record.state,
+    extract: record.extract,
+    ...(record.image === undefined ? {} : { image: record.image }),
+    createdAt: record.createdAt,
+    ...(record.boundAt === undefined ? {} : { boundAt: record.boundAt }),
+  }
+}
+
+function contentDisposition(name: string, inline: boolean): string {
+  const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')
+  const encoded = encodeURIComponent(name).replace(
+    /['()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  )
+  return `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${encoded}`
+}
+
+/** 工作区会话计数：只统计归属校验通过的会话（路径与文档一致）。 */
+async function workspaceCounts(
+  owner: string,
+  options: ClientHttpOptions,
+): Promise<Map<string, { sessionCount: number; lastActiveAt: string | null }>> {
+  const counts = new Map<string, { sessionCount: number; lastActiveAt: string | null }>()
+  const summaries = (await options.store.listSessions()).filter(
+    (summary) => summary.document.owner === owner && summary.document.workspaceId !== undefined,
+  )
+  const workspaces = new Map<string, Awaited<ReturnType<WorkspaceService['get']>>>()
+  for (const summary of summaries) {
+    const workspaceId = summary.document.workspaceId as string
+    let workspace = workspaces.get(workspaceId)
+    if (workspace === undefined) {
+      workspace = await options.workspaces.get(owner, workspaceId)
+      workspaces.set(workspaceId, workspace)
+    }
+    if (workspace === null || workspace.path !== summary.document.agent.cwd) continue
+    const entry = counts.get(workspaceId) ?? { sessionCount: 0, lastActiveAt: null }
+    entry.sessionCount += 1
+    const updatedAt = summary.document.updatedAt
+    if (entry.lastActiveAt === null || updatedAt > entry.lastActiveAt) entry.lastActiveAt = updatedAt
+    counts.set(workspaceId, entry)
+  }
+  return counts
+}
+
+async function workspaceViews(
+  member: ClientMember,
+  options: ClientHttpOptions,
+): Promise<WorkspaceView[]> {
+  const counts = await workspaceCounts(member.id, options)
+  const workspaces = await options.workspaces.list(member.id)
+  const views: WorkspaceView[] = []
+  for (const workspace of workspaces) {
+    const count = counts.get(workspace.id)
+    views.push(
+      options.workspaces.view(workspace, {
+        sessionCount: count?.sessionCount ?? 0,
+        lastActiveAt: count?.lastActiveAt ?? null,
+        available: await options.workspaces.isAvailable(workspace),
+      }),
+    )
+  }
+  return views
 }
 
 function requireMember(req: IncomingMessage, options: ClientHttpOptions): ClientMember {
@@ -965,12 +1315,12 @@ async function readEntryPage(
   const all = end <= 1 ? [] : (await options.store.readEntries(sessionId, asSeq(0), end)).entries
   const visible = all.filter((entry) => Number(entry.seq) < end)
   const page = visible.slice(-limit)
-  return json(res, 200, {
-    sessionId,
-    headSeq: head,
-    entries: page.map((entry) => projectEntry(entry, options.workspace)),
-    hasMore: visible.length > page.length,
-  })
+    return json(res, 200, {
+      sessionId,
+      headSeq: head,
+      entries: page.map((entry) => projectEntry(entry, [options.workspace, summary.document.agent.cwd])),
+      hasMore: visible.length > page.length,
+    })
 }
 
 async function projectSummary(
@@ -994,6 +1344,14 @@ async function projectSummary(
 
   const catalog = options.governance.listMemberModels(member.id)
   const provider = catalog.models.find((model) => model.id === document.agent.model)?.providerName ?? null
+  const mode = permissionModeOf(document)
+  const workspace =
+    document.workspaceId === undefined ? null : await options.workspaces.get(document.owner, document.workspaceId)
+  // 归属一致（设计 §4.2）：路径对不上按损坏处理，投影为未分组，不静默归组。
+  const workspaceValid =
+    workspace !== null &&
+    workspace.status === 'active' &&
+    workspace.path === document.agent.cwd
 
   return {
     id: document.sessionId,
@@ -1018,6 +1376,13 @@ async function projectSummary(
     readOnlyReason: readOnlyReasons[0] ?? null,
     expert: options.governance.expertRefOf(document.expert),
     resources: options.governance.sessionResourceRefs(document.sessionId),
+    workspaceId: workspaceValid ? workspace.id : null,
+    workspaceName: workspaceValid ? workspace.name : null,
+    workspaceMissing: document.workspaceId !== undefined && !workspaceValid,
+    permissionMode: mode,
+    permissionLabel: permissionLabel(mode),
+    permissionEnforced:
+      options.governance.toolExecutionEnabled() && document.agent.tools.length > 0,
   }
 }
 
@@ -1046,13 +1411,13 @@ async function resolveTitle(store: SessionStore, document: SessionDocument): Pro
  * 条目投影：只保留端侧展示字段，并对绝对路径做脱敏。
  * 未知字段一律丢弃，避免未来新增内部字段意外泄露。
  */
-function projectEntry(entry: Entry, workspace: string): Record<string, unknown> {
+function projectEntry(entry: Entry, workspaces: readonly string[]): Record<string, unknown> {
   return {
     id: entry.id,
     seq: Number(entry.seq),
     type: entry.type,
     at: entry.at,
-    data: maskPaths(projectData(entry), workspace),
+    data: maskPaths(projectData(entry), workspaces),
   }
 }
 
@@ -1060,7 +1425,7 @@ function projectData(entry: Entry): Record<string, unknown> {
   const data = entry.data
   switch (entry.type) {
     case 'user.message':
-      return pick(data, ['role', 'text', 'source'])
+      return pick(data, ['role', 'text', 'source', 'attachments', 'context'])
     case 'assistant.message':
       return pick(data, ['role', 'text', 'reasoning', 'model', 'toolCalls'])
     case 'tool.result':
@@ -1085,22 +1450,26 @@ function pick(source: Readonly<Record<string, unknown>>, keys: readonly string[]
   return out
 }
 
-function maskPaths(value: unknown, workspace: string, depth = 0): unknown {
-  if (typeof value === 'string') return maskString(value, workspace)
+function maskPaths(value: unknown, workspaces: readonly string[], depth = 0): unknown {
+  if (typeof value === 'string') return maskString(value, workspaces)
   if (depth >= 6) return value
-  if (Array.isArray(value)) return value.map((item) => maskPaths(item, workspace, depth + 1))
+  if (Array.isArray(value)) return value.map((item) => maskPaths(item, workspaces, depth + 1))
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = maskPaths(item, workspace, depth + 1)
+      out[key] = maskPaths(item, workspaces, depth + 1)
     }
     return out
   }
   return value
 }
 
-function maskString(text: string, workspace: string): string {
-  let out = workspace.length > 0 ? text.split(workspace).join('<path>') : text
+function maskString(text: string, workspaces: readonly string[]): string {
+  let out = text
+  for (const workspace of workspaces) {
+    if (workspace.length === 0) continue
+    out = out.split(workspace).join('<path>')
+  }
   out = out.replace(/(?:\/Users\/|\/home\/|\/private\/|\/var\/folders\/)[^\s"'`<>)]*/g, '<path>')
   out = out.replace(/[A-Za-z]:\\[^\s"'`<>)]*/g, '<path>')
   return out

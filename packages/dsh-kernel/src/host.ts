@@ -8,11 +8,17 @@ import {
   type EntryType,
   type JsonObject,
   type NewEntry,
+  type PermissionMode,
   type PobuddyErrorCode,
   type SessionId,
 } from '@pobuddy/protocol'
 import { composeKernel, services, type KernelAgentHandle, type KernelContext } from './composition.ts'
-import { GatewayLlmAdapter, type ModelContextInfo } from './gateway-adapter.ts'
+import {
+  GatewayLlmAdapter,
+  type GatewayImageRef,
+  type GatewayRequestImage,
+  type ModelContextInfo,
+} from './gateway-adapter.ts'
 import { McpRuntime } from './mcp.ts'
 import { createSkillRuntime, type KernelSkillPort, type KernelSkillRuntime } from './skills.ts'
 import {
@@ -62,6 +68,20 @@ export interface KernelHostOptions {
    * 省略时内核不挂载 `dsh-skill` 的会话 provider，`skill` 工具也无法加载。
    */
   readonly skillPort?: KernelSkillPort
+  /** 把附件引用解析成请求图片字节；省略时图片一律按不支持处理。 */
+  readonly readImage?: (ref: GatewayImageRef, model: string) => Promise<GatewayRequestImage | null>
+  /** 当前模型是否接受图片输入；省略按不接受处理。 */
+  readonly acceptsImage?: (model: string) => boolean
+}
+
+/** 提交时携带的图片引用：消息里只放引用，字节由适配器按路由解析。 */
+export interface KernelImageSnippet {
+  readonly id: string
+  readonly name: string
+  readonly mime: string
+  readonly bytes: number
+  readonly width: number
+  readonly height: number
 }
 
 export interface KernelEntryEmission {
@@ -103,6 +123,11 @@ export interface KernelSessionSpec {
   readonly agent: AgentConfig
   /** 会话归属成员（X2/T8）：随网关请求上报，用于成员维度配额。 */
   readonly owner?: string
+  /**
+   * 权限模式（设计 §5）：执行面按此 pin 住；模式变化时重建 agent 作用域，
+   * 让系统提示与工具策略同步切换，不把两种模式混在同一个内核会话里。
+   */
+  readonly permissionMode?: PermissionMode
 }
 
 interface ActiveKernel {
@@ -110,6 +135,7 @@ interface ActiveKernel {
   readonly dispose: () => unknown
   readonly toolRuntime?: KernelToolRuntime
   readonly skillRuntime?: KernelSkillRuntime
+  readonly permissionMode: PermissionMode
   lastUsedAt: number
 }
 
@@ -186,9 +212,18 @@ export class DshKernelHost {
   /** 确保会话在内核中有活跃 agent。 */
   async ensureSession(spec: KernelSessionSpec): Promise<void> {
     if (spec.owner !== undefined && spec.owner.length > 0) this.owners.set(spec.sessionId, spec.owner)
-    if (this.active.has(spec.sessionId)) {
-      this.touch(spec.sessionId)
-      return
+    const mode = spec.permissionMode ?? 'default'
+    const existing = this.active.get(spec.sessionId)
+    if (existing !== undefined) {
+      if (existing.permissionMode === mode) {
+        this.touch(spec.sessionId)
+        return
+      }
+      // 模式已变化：文档是真源，先丢弃旧作用域再按新模式重建。
+      this.log(`kernel.repin session=${spec.sessionId} ${existing.permissionMode}->${mode}`)
+      await this.evict(spec.sessionId)
+      // evict 会回收归属映射；重建前恢复，否则网关成员维度配额会丢失。
+      if (spec.owner !== undefined && spec.owner.length > 0) this.owners.set(spec.sessionId, spec.owner)
     }
     const ctx = await this.ensureKernel()
     const registry = services(ctx.ctx)['agents'] as AnyAgents
@@ -198,8 +233,9 @@ export class DshKernelHost {
     const toolSetup =
       toolRuntime !== undefined && toolRuntime.definitions.length > 0 ? toolRuntime : undefined
     const hasSystemPrompt = (spec.agent.systemPrompt ?? '').trim().length > 0
+    const permissionNote = mode === 'default' ? DEFAULT_PERMISSION_PROMPT : ''
     const setup =
-      toolSetup === undefined && !hasSystemPrompt
+      toolSetup === undefined && !hasSystemPrompt && permissionNote.length === 0
         ? {}
         : {
             setup: (agentCtx: unknown): void => {
@@ -208,11 +244,12 @@ export class DshKernelHost {
                 this.installTools(agentCtx, toolSetup)
               }
               this.installSystemPrompt(agentCtx, spec.agent.systemPrompt)
+              this.installPermissionNote(agentCtx, permissionNote)
             },
           }
     const created = await registry.create({
       sessionId: spec.sessionId,
-      meta: { cwd: spec.agent.cwd },
+      meta: { cwd: spec.agent.cwd, permissionMode: mode },
       agentOptions: {
         provider: this.route,
         model: spec.agent.model,
@@ -225,17 +262,32 @@ export class DshKernelHost {
       dispose: created.dispose,
       ...(toolRuntime === undefined ? {} : { toolRuntime }),
       ...(skillRuntime === undefined ? {} : { skillRuntime }),
+      permissionMode: mode,
       lastUsedAt: Date.now(),
     })
-    this.log(`kernel.activate session=${spec.sessionId} active=${this.active.size} tools=${toolRuntime?.definitions.length ?? 0}`)
+    this.log(`kernel.activate session=${spec.sessionId} active=${this.active.size} tools=${toolRuntime?.definitions.length ?? 0} permission=${mode}`)
     await this.evictIfNeeded()
   }
 
   /** 提交一条用户输入；返回该轮结束的 promise。 */
-  async submit(sessionId: SessionId, text: string): Promise<void> {
+  async submit(sessionId: SessionId, text: string, images: readonly KernelImageSnippet[] = []): Promise<void> {
     const entry = this.requireActive(sessionId)
     this.touch(sessionId)
-    entry.handle.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+    const content = [
+      { type: 'text', text },
+      ...images.map((image) => ({
+        type: 'image',
+        attachment: {
+          attachmentId: image.id,
+          mediaType: image.mime,
+          bytes: image.bytes,
+          width: image.width,
+          height: image.height,
+          ...(image.name.length === 0 ? {} : { name: image.name }),
+        },
+      })),
+    ] as never
+    entry.handle.followup(createUserMessage({ content, source: { kind: 'user' } }))
     const run = (async () => {
       this.emit({ sessionId, status: 'running' })
       try {
@@ -384,6 +436,16 @@ export class DshKernelHost {
     scoped.systemPrompt.section({ name: 'pobuddy:expert', order: 100, text, interpolate: false })
   }
 
+  /**
+   * 默认权限模式的行为约束（设计 §5.3）：只做模型可见说明，真正的拦截在工具 PEP。
+   * 明确禁止"申请临时放宽"，避免模型反复尝试越界参数。
+   */
+  private installPermissionNote(agentCtx: unknown, note: string): void {
+    if (note.length === 0) return
+    const scoped = agentCtx as AnyAgentScope
+    scoped.systemPrompt.section({ name: 'pobuddy:permission', order: 90, text: note, interpolate: false })
+  }
+
   private installTools(agentCtx: unknown, runtime: KernelToolRuntime): void {    const scoped = agentCtx as AnyAgentScope
     for (const definition of runtime.definitions) scoped.tools.register(definition)
     scoped.on('tools/pre-execute', async (execution: unknown, next: () => Promise<unknown>) => {
@@ -429,6 +491,8 @@ export class DshKernelHost {
             const owner = this.owners.get(sessionId as SessionId)
             return owner === undefined ? undefined : { userId: owner }
           },
+          ...(this.options.readImage === undefined ? {} : { readImage: this.options.readImage }),
+          ...(this.options.acceptsImage === undefined ? {} : { acceptsImage: this.options.acceptsImage }),
         })
       const kernel = await composeKernel({
         sessionRoot: this.options.sessionRoot,
@@ -736,6 +800,11 @@ function extractToolCalls(content: unknown): { callId: string; tool: string }[] 
   }
   return calls
 }
+
+const DEFAULT_PERMISSION_PROMPT = [
+  '当前会话使用「默认权限」：只能读取和修改会话工作区内的文件，附件目录只读。',
+  '任何越界读写都会被工具边界拒绝；不要请求临时放宽权限，也不要尝试用 shell 绕过。',
+].join('\n')
 
 const EMISSION_CODES: ReadonlySet<string> = new Set<string>([
   'GATEWAY_UNAUTHORIZED',

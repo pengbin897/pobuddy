@@ -16,9 +16,10 @@ import { createModelsController } from './core/models.js'
 import { createPrefs } from './core/prefs.js'
 import { playSound } from './core/sound.js'
 import { createSessionsController } from './core/store.js'
+import { createWorkspacesController } from './core/workspaces.js'
 import { button, el } from './ui/dom.js'
 import { brandMark, icon } from './ui/icons.js'
-import { closePopover, confirmAction, menuDivider, menuItem, openPopover } from './ui/menu.js'
+import { closePopover, confirmAction, menuDivider, menuItem, menuLabel, openPopover, promptText } from './ui/menu.js'
 import { createHomeView } from './views/home.js'
 import { createConnectorsView } from './views/connectors.js'
 import { createExpertsView } from './views/experts.js'
@@ -70,12 +71,15 @@ const ctx = {
   api: null,
   models: null,
   sessions: null,
+  workspaces: null,
   currentAttach: null,
   lastSession: null,
   selectedModelId: null,
   homeMode: 'work',
   marketTab: 'expert',
   pendingSubmit: null,
+  /** 首页带附件创建会话后的交接：{ sessionId, files, text }。 */
+  pendingUploads: null,
   navigate,
   openSession,
   login,
@@ -151,6 +155,7 @@ function renderGate() {
   ctx.api = null
   ctx.models = null
   ctx.sessions = null
+  ctx.workspaces = null
   document.title = BASE_TITLE
   const view = createIdentityView(ctx)
   root.replaceChildren(view.element)
@@ -173,9 +178,15 @@ function login(memberId, options = {}) {
   ctx.models = createModelsController({ api: ctx.api })
   ctx.sessions = createSessionsController({ api: ctx.api })
   ctx.sessions.subscribe(() => renderSessions())
+  ctx.workspaces = createWorkspacesController({ api: ctx.api })
+  ctx.workspaces.subscribe(() => {
+    sessionsSignature = ''
+    renderSessions()
+  })
   renderShell()
   void ctx.models.refresh({ force: true }).catch(() => undefined)
   void ctx.sessions.load(false).catch(() => undefined)
+  void ctx.workspaces.load().catch(() => undefined)
 
   const hash = window.location.hash
   if (options.restore === true && (hash === '' || hash === '#/' || hash === '#/sessions')) {
@@ -222,8 +233,10 @@ function logout() {
   ctx.drafts.clear()
   ctx.models?.reset()
   ctx.sessions?.reset()
+  ctx.workspaces?.reset()
   ctx.lastSession = null
   ctx.pendingSubmit = null
+  ctx.pendingUploads = null
   ctx.selectedModelId = null
   writeStored(storage, IDENTITY_KEY, null)
   writeStored(storage, LAST_SESSION_KEY, null)
@@ -412,11 +425,14 @@ function renderSessions() {
   if (shell === null || ctx.sessions === null) return
   const active = ctx.sessions.snapshot(false)
   const archived = ctx.sessions.snapshot(true)
+  const workspaceSnapshot = ctx.workspaces?.snapshot() ?? { items: [], status: 'idle' }
   const signature = JSON.stringify([
     active.status,
-    active.items.map((item) => [item.id, item.title, item.status, item.updatedAt]),
+    active.items.map((item) => [item.id, item.title, item.status, item.updatedAt, item.permissionMode, item.workspaceId]),
     archived.status,
-    archived.items.map((item) => [item.id, item.title, item.status, item.updatedAt]),
+    archived.items.map((item) => [item.id, item.title, item.status, item.updatedAt, item.permissionMode, item.workspaceId]),
+    workspaceSnapshot.status,
+    workspaceSnapshot.items.map((item) => [item.id, item.name, item.sessionCount, item.status]),
     archivedLoaded,
     [...collapsedGroups],
     parseRoute(window.location.hash).sessionId,
@@ -427,25 +443,54 @@ function renderSessions() {
   const route = parseRoute(window.location.hash)
   const activeView = route.name === 'detail' ? route.sessionId : null
   const fragment = document.createDocumentFragment()
+  const workspaces = workspaceSnapshot.items
+  const known = new Set(workspaces.map((item) => item.id))
 
-  fragment.append(
-    sessionGroup({
-      key: 'workspace',
-      label: meta?.workspaceLabel ?? '测试工作区',
-      items: active.items,
-      status: active.status,
-      emptyText: '暂无会话',
-      activeId: activeView,
-      archived: false,
-      nextCursor: active.nextCursor,
-      loadingMore: active.status === 'loadingMore',
-    }),
-  )
+  // 按工作区分组：组头名称、会话数与折叠状态都以服务端列表为准。
+  for (const workspace of workspaces) {
+    const items = active.items.filter((item) => item.workspaceId === workspace.id)
+    fragment.append(
+      sessionGroup({
+        key: `ws:${workspace.id}`,
+        label: workspace.name,
+        icon: 'folder',
+        items,
+        status: active.status,
+        emptyText: workspace.status === 'missing' ? '工作区目录不可用' : '暂无会话',
+        activeId: activeView,
+        archived: false,
+        nextCursor: items.length > 0 ? active.nextCursor : null,
+        loadingMore: active.status === 'loadingMore',
+        count: items.length,
+        menu: (anchor) => openWorkspaceGroupMenu(anchor, workspace),
+      }),
+    )
+  }
+
+  // 旧会话（无 workspaceId）或工作区已删除/路径不一致：单列一组，不静默归组。
+  const ungrouped = active.items.filter((item) => item.workspaceId === null || !known.has(item.workspaceId))
+  if (ungrouped.length > 0 || workspaces.length === 0) {
+    fragment.append(
+      sessionGroup({
+        key: 'ungrouped',
+        label: workspaces.length === 0 ? '会话' : '未分组',
+        icon: 'folder',
+        items: ungrouped,
+        status: active.status,
+        emptyText: '暂无会话',
+        activeId: activeView,
+        archived: false,
+        nextCursor: active.nextCursor,
+        loadingMore: active.status === 'loadingMore',
+      }),
+    )
+  }
 
   fragment.append(
     sessionGroup({
       key: 'archived',
       label: '归档',
+      icon: 'lock',
       items: archivedLoaded ? archived.items : [],
       status: archivedLoaded ? archived.status : 'idle',
       emptyText: archivedLoaded ? '暂无归档会话' : '展开后加载归档会话',
@@ -462,11 +507,11 @@ function renderSessions() {
 
 function sessionGroup(options) {
   const collapsed = collapsedGroups.has(options.key)
-  const head = el(
+  const toggle = el(
     'button',
     {
       type: 'button',
-      class: 'sb-group-head',
+      class: 'sb-group-toggle',
       attrs: { 'aria-expanded': String(!collapsed) },
       onClick: () => {
         if (collapsed) collapsedGroups.delete(options.key)
@@ -481,11 +526,31 @@ function sessionGroup(options) {
     },
     [
       el('span', { class: 'group-chevron' }, icon(collapsed ? 'chevronRight' : 'chevronDown', 13)),
-      el('span', { class: 'group-icon' }, icon(options.archived ? 'lock' : 'folder', 14)),
+      el('span', { class: 'group-icon' }, icon(options.icon ?? 'folder', 14)),
       el('span', { class: 'group-title' }, options.label),
       options.count === null || options.count === undefined ? null : el('span', { class: 'group-count' }, String(options.count)),
     ],
   )
+
+  const head = el('div', { class: 'sb-group-head' }, [
+    toggle,
+    options.menu === undefined
+      ? null
+      : el(
+          'button',
+          {
+            type: 'button',
+            class: 'sb-group-more',
+            title: '工作区操作',
+            attrs: { 'aria-label': `${options.label} 工作区操作` },
+            onClick: (event) => {
+              event.stopPropagation()
+              options.menu(event.currentTarget)
+            },
+          },
+          icon('more', 13),
+        ),
+  ])
 
   const body = el('div', { class: `sb-rows${collapsed ? ' is-hidden' : ''}` })
 
@@ -524,6 +589,62 @@ function sessionGroup(options) {
   return el('section', { class: 'sb-group' }, [head, body])
 }
 
+function openWorkspaceGroupMenu(anchor, workspace) {
+  openPopover(
+    anchor,
+    [
+      menuLabel('工作区'),
+      menuItem(
+        '重命名',
+        () => {
+          closePopover()
+          promptText({
+            title: '重命名工作区',
+            label: '工作区名称',
+            value: workspace.name,
+            maxLength: 40,
+            confirmText: '保存',
+            onSubmit: async (name) => {
+              await ctx.workspaces.rename(workspace.id, name)
+              sessionsSignature = ''
+              renderSessions()
+            },
+          })
+        },
+        { icon: icon('sliders', 14) },
+      ),
+      menuDivider(),
+      menuItem(
+        '删除工作区',
+        () => {
+          closePopover()
+          confirmAction({
+            title: '删除工作区',
+            message: '只移除分组，不删除目录与会话；组内会话会进入「未分组」。',
+            confirmText: '删除',
+            danger: true,
+            onConfirm: () => void runDeleteWorkspace(workspace),
+          })
+        },
+        { icon: icon('x', 14), danger: true },
+      ),
+    ],
+    { align: 'end' },
+  )
+}
+
+async function runDeleteWorkspace(workspace) {
+  try {
+    await ctx.workspaces.remove(workspace.id)
+    sessionsSignature = ''
+    renderSessions()
+    // 服务端会把组内会话投影为未分组：强制刷新一次列表。
+    refreshSessions()
+  } catch {
+    // 删除失败保留分组，下一次刷新以服务端为准。
+  }
+}
+
 function sessionRow(item, options) {
   const active = options.activeId === item.id
   const dot = item.status === 'running' ? 'is-running' : item.status === 'read-only' ? 'is-warning' : null
@@ -542,6 +663,10 @@ function sessionRow(item, options) {
     },
     [
       el('span', { class: 'sb-row-title' }, item.title ?? '未命名会话'),
+      // 完全控制权限在侧栏直接可见：不只靠会话详情里的文字提示。
+      item.permissionMode === 'full-access'
+        ? el('span', { class: 'sb-shield', title: '完全控制权限', attrs: { 'aria-label': '完全控制权限' } }, icon('alert', 12))
+        : null,
       dot === null ? null : el('span', { class: `sb-dot ${dot}`, attrs: { 'aria-hidden': 'true' } }),
       el(
         'button',

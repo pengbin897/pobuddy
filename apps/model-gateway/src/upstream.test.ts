@@ -133,6 +133,39 @@ describe('OpenAiCompatibleUpstream', () => {
     expect(history[0]?.tool_calls?.[0]?.function.name).toBe('office_render')
   })
 
+  it('图片片段映射成 OpenAI 的 image_url data URL，纯文本仍保持字符串', async () => {
+    const bodies: { messages?: { content: unknown }[] }[] = []
+    const upstream = new OpenAiCompatibleUpstream({
+      fetchImpl: async (_input, init) => {
+        bodies.push(JSON.parse(String(init?.body)) as { messages?: { content: unknown }[] })
+        return sseResponse([{ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: null }])
+      },
+    })
+
+    await collect(
+      upstream.stream({
+        ...upstreamRequest(),
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '看图' },
+              { type: 'image', mediaType: 'image/png', data: 'AAAA', width: 1, height: 1 },
+            ],
+          },
+          { role: 'user', content: '纯文本' },
+        ],
+      }),
+    )
+
+    expect(bodies[0]?.messages?.[0]?.content).toEqual([
+      { type: 'text', text: '看图' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+    ])
+    // 没有图片的消息保持旧格式，上游不需要理解片段数组。
+    expect(bodies[0]?.messages?.[1]?.content).toBe('纯文本')
+  })
+
   it('模型返回线上函数名时还原成内部工具名', async () => {
     const upstream = new OpenAiCompatibleUpstream({
       fetchImpl: async () =>

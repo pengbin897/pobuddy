@@ -53,6 +53,9 @@ services:
       POBUDDY_SECRET_KEY: ${POBUDDY_SECRET_KEY:?set POBUDDY_SECRET_KEY in .env}
       POBUDDY_APP_UI_ENABLED: ${POBUDDY_APP_UI_ENABLED:-0}
       POBUDDY_APP_ENV_LABEL: ${POBUDDY_APP_ENV_LABEL:-生产环境}
+      # 工作区与会话附件：默认都落在 /data 命名卷内；上传/提取上限见 .env.example。
+      POBUDDY_WORKSPACE_ROOT: ${POBUDDY_WORKSPACE_ROOT:-/data/workspaces}
+      POBUDDY_UPLOAD_ROOT: ${POBUDDY_UPLOAD_ROOT:-/data/uploads/v1}
       # 内置工具（逗号分隔）；office 开启后对话页自动声明 office.* 并启用产物预览。
       POBUDDY_TOOLS: ${POBUDDY_TOOLS:-}
       # 端侧工作台的开发身份开关；默认关闭，仅受信环境开启。

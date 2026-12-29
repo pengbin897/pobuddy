@@ -25,6 +25,8 @@ export interface GatewayModelRoute {
   readonly maxOutputTokens: number
   readonly defaultMaxTokens: number
   readonly supportsTools: boolean
+  /** 是否接受图片输入；缺省按不支持处理。 */
+  readonly supportsVision?: boolean
   readonly status: GatewayModelStatus
   readonly providerStatus: 'enabled' | 'disabled'
 }

@@ -22,6 +22,8 @@ COPY packages/artifact-store/package.json packages/artifact-store/
 COPY packages/dsh-kernel/package.json packages/dsh-kernel/
 COPY packages/governance/package.json packages/governance/
 COPY packages/client-app/package.json packages/client-app/
+COPY packages/workspaces/package.json packages/workspaces/
+COPY packages/attachments/package.json packages/attachments/
 COPY packages/test-support/package.json packages/test-support/
 COPY apps/control-plane/package.json apps/control-plane/
 COPY apps/model-gateway/package.json apps/model-gateway/

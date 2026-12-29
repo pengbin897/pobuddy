@@ -364,7 +364,7 @@ GET /app/api/artifacts/:id/preview     # 需要 x-pobuddy-user，且是会话 ow
 
 > 2026-12-27：M-C 的主题白名单、并发池、保留期对齐与管理台产物页已随 O4 落地；
 > 2026-12-28：Spec 降级预览随 O4b 落地（`/app/api/artifacts/:id/preview`、产物卡「预览」与端侧自动声明 `office.*`）；
-> LibreOffice 高保真预览、S3/MinIO 与 `supportsVision` 视觉反馈仍未启用，见 [`TODO-office.md`](TODO-office.md) §8。
+> LibreOffice 高保真预览、S3/MinIO 与 `supportsVision` 视觉反馈仍未启用，见 [`TODO.md`](TODO.md) T16–T18。
 
 合计 **9–13 pw**（未含产物链 O1 的 1.5 pw，也未含改稿前置的 Spec 持久化与 `office.inspect`/`list`，后者见 [`TODO-office.md`](TODO-office.md) O3a/O5）；若只做「PPTX 演示版」约 2 pw。
 
@@ -377,7 +377,7 @@ GET /app/api/artifacts/:id/preview     # 需要 x-pobuddy-user，且是会话 ow
 | O3a | 跨轮改稿：`parentId` 正确、旧产物仍可下载、跨会话 404、`inspect`/`list` 可用 | `tests/e2e/office-revise.test.ts`（已交付） |
 | O5 | 契约补充：Spec 存储、`inspect`/`list` 工具面、`revise` 语义 | 本文 §5 / §9.1 / §12 |
 | O3b | DOCX/XLSX 生成、公式拒绝、chart/image 限额 | `tests/e2e/office-docs.test.ts`（已交付） |
-| O4 | 模板白名单、预览失败降级、配额与背压、管理台产物页 | 白名单/并发池/保留期/产物页已交付；LibreOffice 高保真预览与 S3 待外部依赖 |
+| O4 | 模板白名单、预览失败降级、配额与背压、管理台产物页 | 白名单/并发池/保留期/产物页已交付；LibreOffice 高保真预览与 S3 待外部依赖（`TODO.md` T16 / T18） |
 | O4b | 对话页自动声明 `office.*`、Spec 降级预览、跨成员 404 | `tests/e2e/office-preview.test.ts`（已交付） |
 
 ## 15. 风险与未决
@@ -387,10 +387,10 @@ GET /app/api/artifacts/:id/preview     # 需要 x-pobuddy-user，且是会话 ow
 3. **保留期双写**：治理 `artifactPolicy.retentionDays` 与 Store `retentionMs` 曾各自生效，
    **O4** 已统一为「治理策略下发 → Store 执行」；管理台产物页直接读 Store `stats()`，执行清理时同步 `purgeExpired()`，
    台账（显式登记项）与 Store（实际对象）的差异并排展示，不互相掩盖。
-4. **视觉反馈前置条件**：模型目录没有 `supportsVision`，M-C 前无法做 VLM 自检（不阻塞 M-A/M-B）。
+4. **视觉反馈前置条件**：模型目录没有 `supportsVision`，M-C 前无法做 VLM 自检（不阻塞 M-A/M-B）。跟踪项见 [`TODO.md`](TODO.md) T17。
 5. **能力双开关摩擦**：部署侧登记工具 + 治理侧登记能力是刻意设计，但会让新环境首次使用失败；
    管理台「能力与路由」页已展示部署工具、漏登记工具与两条失败路径（创建会话 `unknown tools`、
    执行 `CAPABILITY_NOT_REGISTERED`）的修复步骤（2026-12-27）。
 6. **图片/图表的资产来源**：v1 无附件上传，image 版式只能引用同会话已有产物；M-B 视附件能力（T9）进度决定是否开放。
 7. **Spec 预览保真度**：HTML 预览按 Spec 重建，不等同于 OOXML 渲染（字体、分页、图表细节可能有差异）；
-   已通过预览页说明与「以下载文件为准」文案显式告知。高保真需 M-C 的 LibreOffice 侧车。
+   已通过预览页说明与「以下载文件为准」文案显式告知。高保真需 M-C 的 LibreOffice 侧车（`TODO.md` T16）。

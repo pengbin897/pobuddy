@@ -9,6 +9,8 @@ export default defineConfig({
       '@pobuddy/protocol': r('./packages/protocol/src/index.ts'),
       '@pobuddy/mysql': r('./packages/mysql/src/index.ts'),
       '@pobuddy/session-store': r('./packages/session-store/src/index.ts'),
+      '@pobuddy/workspaces': r('./packages/workspaces/src/index.ts'),
+      '@pobuddy/attachments': r('./packages/attachments/src/index.ts'),
       '@pobuddy/durable-task': r('./packages/durable-task/src/index.ts'),
       '@pobuddy/exec-host': r('./packages/exec-host/src/index.ts'),
       '@pobuddy/artifact-store': r('./packages/artifact-store/src/index.ts'),

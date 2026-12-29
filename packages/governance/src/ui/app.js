@@ -1337,7 +1337,7 @@
           ? '指定 ' + n(visibility.memberIds.length) + ' 人'
           : '未授权'
       var visibilityBadge = visibility.allMembers ? badge(visibilityText, 'ok') : visibilityText === '未授权' ? badge(visibilityText, 'warn') : badge(visibilityText, 'neutral')
-      var capability = [model.supportsTools ? '工具' : null, model.supportsReasoning ? '推理' : null].filter(Boolean)
+      var capability = [model.supportsTools ? '工具' : null, model.supportsReasoning ? '推理' : null, model.supportsVision ? '视觉' : null].filter(Boolean)
       var providerCell = provider
         ? '<div class="cell-main">' + esc(provider.name) + '</div>' +
           '<div class="cell-sub mono" title="' + esc(provider.baseUrl) + '">' + esc(mid(provider.baseUrl || '—', 32)) + '</div>' +
@@ -3522,6 +3522,7 @@
       { name: 'defaultMaxTokens', label: '默认输出（tokens）', type: 'number', value: model ? model.defaultMaxTokens : 4096, min: 1 },
       { name: 'supportsTools', label: '支持工具调用', type: 'checkbox', value: model ? model.supportsTools : true },
       { name: 'supportsReasoning', label: '支持推理', type: 'checkbox', value: model ? model.supportsReasoning : false },
+      { name: 'supportsVision', label: '支持图片输入（视觉）', type: 'checkbox', value: model ? model.supportsVision === true : false },
       { type: 'section', label: 'Provider 接入' }
     ]
 
@@ -3584,7 +3585,8 @@
         maxOutputTokens: maxOutputTokens,
         defaultMaxTokens: defaultMaxTokens,
         supportsTools: values.supportsTools,
-        supportsReasoning: values.supportsReasoning
+        supportsReasoning: values.supportsReasoning,
+        supportsVision: values.supportsVision === true
       }
     })
     state.gatewayTab = 'models'
@@ -3637,7 +3639,8 @@
         maxOutputTokens: maxOutputTokens,
         defaultMaxTokens: defaultMaxTokens,
         supportsTools: values.supportsTools,
-        supportsReasoning: values.supportsReasoning
+        supportsReasoning: values.supportsReasoning,
+        supportsVision: values.supportsVision === true
       }
     })
     toast('模型配置已更新')

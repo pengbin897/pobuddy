@@ -11,6 +11,11 @@ export type AttachRole = 'editor' | 'viewer'
 
 export interface SubmissionInput {
   readonly text: string
+  /**
+   * 已上传、尚未绑定的附件 id（设计 §6.3）。
+   * 服务端按 `sessionId + owner` 校验后装配进本轮上下文，并标记为 `bound`。
+   */
+  readonly uploadIds?: readonly string[]
 }
 
 /** client → server */

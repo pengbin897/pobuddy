@@ -1,3 +1,4 @@
+import { describeError } from '../core/errors.js'
 import { el } from './dom.js'
 
 let layer = null
@@ -162,5 +163,104 @@ export function confirmAction(options) {
   }
 
   return { element: mask, close }
+}
+
+/**
+ * 单行输入对话框（新建/重命名工作区）。
+ *
+ * `onSubmit` 抛错时把归一化后的原因显示在对话框内，不清空输入、不关闭，
+ * 用户修正后可再次提交；成功才关闭并把焦点交回触发者。
+ */
+export function promptText(options) {
+  const input = el('input', {
+    type: 'text',
+    class: 'input prompt-input',
+    value: options.value ?? '',
+    placeholder: options.placeholder ?? '',
+    attrs: {
+      'aria-label': options.label ?? options.title,
+      maxlength: String(options.maxLength ?? 40),
+      autocomplete: 'off',
+    },
+    onInput: () => hideError(),
+  })
+  const hint =
+    options.hint === undefined ? null : el('p', { class: 'confirm-message prompt-hint' }, options.hint)
+  const error = el('p', { class: 'prompt-error is-hidden', attrs: { role: 'alert' } })
+  const cancelButton = el('button', { type: 'button', class: 'btn btn-quiet', onClick: () => close() }, '取消')
+  const confirmButton = el('button', { type: 'submit', class: 'btn btn-primary' }, options.confirmText ?? '确定')
+  const form = el(
+    'form',
+    {
+      class: 'confirm-modal prompt-modal',
+      attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': options.title },
+      onSubmit: (event) => {
+        event.preventDefault()
+        void run()
+      },
+    },
+    [
+      el('h2', { class: 'confirm-title' }, options.title),
+      options.message === undefined ? null : el('p', { class: 'confirm-message' }, options.message),
+      el('div', { class: 'prompt-field' }, [input]),
+      hint,
+      error,
+      el('div', { class: 'confirm-actions' }, [cancelButton, confirmButton]),
+    ],
+  )
+  const mask = el('div', { class: 'modal-mask' }, [form])
+  mask.addEventListener('pointerdown', (event) => {
+    if (event.target === mask) close()
+  })
+  const onKeyDown = (event) => {
+    if (event.key !== 'Escape') return
+    event.stopPropagation()
+    close()
+  }
+  window.addEventListener('keydown', onKeyDown, true)
+  const trigger = document.activeElement
+  getLayer().append(mask)
+  input.focus()
+  input.select()
+  let busy = false
+
+  function hideError() {
+    error.textContent = ''
+    error.classList.add('is-hidden')
+  }
+
+  function showError(message) {
+    error.textContent = message
+    error.classList.remove('is-hidden')
+    input.focus()
+  }
+
+  async function run() {
+    if (busy) return
+    const value = input.value.trim()
+    if (value.length === 0) {
+      showError('请输入名称')
+      return
+    }
+    busy = true
+    confirmButton.disabled = true
+    try {
+      await options.onSubmit?.(value)
+      close()
+    } catch (failure) {
+      showError(describeError(failure).message ?? '操作失败，请重试')
+    } finally {
+      busy = false
+      confirmButton.disabled = false
+    }
+  }
+
+  function close() {
+    window.removeEventListener('keydown', onKeyDown, true)
+    mask.remove()
+    trigger?.focus?.()
+  }
+
+  return { element: mask, close, input }
 }
 

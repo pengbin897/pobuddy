@@ -1,7 +1,8 @@
-import { PobuddyError, asSeq, asSessionId, type Entry, type EntryPage, type JsonValue, type SessionDocument, type SessionId, type SessionSummary, type TaskRecord, type WriterLease } from '@pobuddy/protocol'
+import { PERMISSION_PRESETS, PobuddyError, asSeq, asSessionId, permissionModeOf, permissionPreset, type Entry, type EntryPage, type JsonObject, type JsonValue, type PermissionMode, type SessionDocument, type SessionId, type SessionSummary, type TaskRecord, type WriterLease } from '@pobuddy/protocol'
 import { ADMIN_BOUNDARIES, assertCan, can, permissionsFor } from './rbac.ts'
 import { QuotaGovernor, type QuotaDecision } from './quota.ts'
 import { DEMO_TOKENS } from './seed.ts'
+import { checkPermissionFence, summarizeFencePath } from './permission.ts'
 import { GovernanceStore } from './store.ts'
 import type {
   AdminRole,
@@ -52,6 +53,8 @@ import type {
   MemberConnectorView,
   MemberExpertView,
   MemberModelView,
+  MemberPermissionModeView,
+  PermissionPolicy,
   ModelEntry,
   ModelStatus,
   ModelView,
@@ -357,6 +360,17 @@ export class GovernanceService {
           })
           throw new PobuddyError('ADMIN_POLICY_DENIED', 'skill execution is disabled by feature flag')
         }
+        // 权限模式准入（设计 §5.5）：模式必须合法且被组织策略放行，否则在落库前拒绝。
+        if (input.permissionMode !== undefined) {
+          await this.assertPermissionMode({
+            mode: input.permissionMode,
+            owner: input.owner ?? null,
+            sessionId: input.sessionId ?? null,
+            role: this.roleOf(input.owner),
+            complianceTier: this.complianceTierOf(input.sessionId),
+            action: 'session.create.permission',
+          })
+        }
         if (input.executionMode === 'local') {
           const personal = state.policies.personal
           const ownerAllowed = input.owner !== undefined && personal.allowedMembers.includes(input.owner)
@@ -436,6 +450,162 @@ export class GovernanceService {
   }
 
   // ── 认证与权限 ────────────────────────────────────────────────────────
+
+  /**
+   * 端侧权限菜单（设计 §5.6）：返回两个预设在当前成员/合规等级下是否可选。
+   * 只做展示与预检；最终裁决仍在 `assertSessionCreate` / `assertPermissionChange`。
+   */
+  permissionModesFor(
+    role: AdminRole,
+    complianceTier: 'standard' | 'high' = 'standard',
+  ): MemberPermissionModeView[] {
+    return PERMISSION_PRESETS.map((preset) => {
+      const denyReason = this.permissionDenyReason(preset.id, role, complianceTier)
+      return { ...preset, allowed: denyReason === null, denyReason }
+    })
+  }
+
+  /** 会话合规等级（权限模式的 full-access 收紧依据）。 */
+  sessionComplianceTier(sessionId: string): 'standard' | 'high' {
+    return this.store.state.annotations[sessionId]?.complianceTier ?? 'standard'
+  }
+
+  /** 切权门禁：校验目标模式是否被组织策略允许；失败写 `session.permission.denied`。 */
+  async assertPermissionChange(input: {
+    readonly sessionId: string
+    readonly owner: string | null
+    readonly role: AdminRole
+    readonly mode: PermissionMode
+    readonly complianceTier?: 'standard' | 'high'
+  }): Promise<void> {
+    await this.store.refresh().catch(() => undefined)
+    await this.assertPermissionMode({
+      mode: input.mode,
+      owner: input.owner,
+      sessionId: input.sessionId,
+      role: input.role,
+      complianceTier: input.complianceTier ?? this.complianceTierOf(input.sessionId),
+      action: 'session.permission.change',
+    })
+  }
+
+  /** 切权成功后的审计（设计 §5.5）：actor、旧值/新值、原因都留痕。 */
+  async recordPermissionChange(
+    ctx: RequestContext,
+    input: {
+      readonly sessionId: string
+      readonly previous: PermissionMode
+      readonly mode: PermissionMode
+      readonly reason?: string
+    },
+  ): Promise<void> {
+    const preset = permissionPreset(input.mode)
+    await this.auditEvent({
+      actor: actorOf(ctx),
+      source: 'control-plane',
+      action: 'session.permission.change',
+      targetType: 'session',
+      targetId: input.sessionId,
+      sessionId: input.sessionId,
+      result: 'success',
+      evidence: 'strong',
+      summary: `会话权限模式 ${input.previous} → ${input.mode}（${preset.label}）`,
+      detail: {
+        from: input.previous,
+        to: input.mode,
+        sandbox: preset.sandbox,
+        approval: preset.approval,
+        reason: input.reason ?? null,
+      },
+    })
+  }
+
+  async updatePermissionPolicy(
+    ctx: RequestContext,
+    patch: Partial<Pick<PermissionPolicy, 'allowedModes' | 'fullAccessMinRole' | 'denyFullAccessForHighCompliance'>>,
+  ): Promise<PermissionPolicy> {
+    assertCan(ctx.principal.role, 'policies:write')
+    const current = this.store.state.policies.permission
+    const allowedModes = patch.allowedModes === undefined ? current.allowedModes : [...new Set(patch.allowedModes)]
+    if (allowedModes.length === 0) throw new PobuddyError('BAD_REQUEST', 'allowedModes cannot be empty')
+    for (const mode of allowedModes) {
+      if (mode !== 'default' && mode !== 'full-access') {
+        throw new PobuddyError('BAD_REQUEST', `unknown permission mode ${String(mode)}`)
+      }
+    }
+    const next: PermissionPolicy = {
+      ...current,
+      allowedModes,
+      ...(patch.fullAccessMinRole === undefined ? {} : { fullAccessMinRole: patch.fullAccessMinRole }),
+      ...(patch.denyFullAccessForHighCompliance === undefined
+        ? {}
+        : { denyFullAccessForHighCompliance: patch.denyFullAccessForHighCompliance }),
+      updatedAt: nowIso(this.clock),
+    }
+    await this.commitPolicy(ctx, (bundle) => ({ ...bundle, permission: next }), '更新权限模式策略')
+    return next
+  }
+
+  private async assertPermissionMode(input: {
+    readonly mode: PermissionMode
+    readonly owner: string | null
+    readonly sessionId: string | null
+    readonly role: AdminRole
+    readonly complianceTier: 'standard' | 'high'
+    readonly action: string
+  }): Promise<void> {
+    if (input.mode !== 'default' && input.mode !== 'full-access') {
+      await this.auditSystemDenied('session.permission.denied', '权限模式取值非法', {
+        action: input.action,
+        mode: String(input.mode),
+        sessionId: input.sessionId,
+        owner: input.owner,
+      })
+      throw new PobuddyError('PERMISSION_MODE_INVALID', `unknown permission mode ${String(input.mode)}`)
+    }
+    const reason = this.permissionDenyReason(input.mode, input.role, input.complianceTier)
+    if (reason === null) return
+    await this.auditSystemDenied('session.permission.denied', reason, {
+      action: input.action,
+      mode: input.mode,
+      sessionId: input.sessionId,
+      owner: input.owner,
+      role: input.role,
+      complianceTier: input.complianceTier,
+    })
+    throw new PobuddyError('PERMISSION_MODE_DENIED', reason)
+  }
+
+  /** 策略判定：模式被禁、角色不足、高合规会话都给出可展示原因。 */
+  private permissionDenyReason(
+    mode: PermissionMode,
+    role: AdminRole,
+    complianceTier: 'standard' | 'high',
+  ): string | null {
+    const policy = this.store.state.policies.permission
+    if (!policy.allowedModes.includes(mode)) {
+      return `组织策略未开放「${permissionPreset(mode).label}」`
+    }
+    if (mode !== 'full-access') return null
+    if (complianceTier === 'high' && policy.denyFullAccessForHighCompliance) {
+      return '高合规会话不允许使用完全控制权限'
+    }
+    if (ROLE_RANK[role] < ROLE_RANK[policy.fullAccessMinRole]) {
+      return `当前角色无权使用完全控制权限（至少需要 ${policy.fullAccessMinRole}）`
+    }
+    return null
+  }
+
+  private roleOf(memberId: string | undefined): AdminRole {
+    if (memberId === undefined) return 'member'
+    const member = this.store.state.members.find((item) => item.id === memberId)
+    return member?.role ?? 'member'
+  }
+
+  private complianceTierOf(sessionId: string | undefined): 'standard' | 'high' {
+    if (sessionId === undefined) return 'standard'
+    return this.store.state.annotations[sessionId]?.complianceTier ?? 'standard'
+  }
 
   async login(token: string | null): Promise<LoginResult> {
     const principal = await this.authenticate(token)
@@ -2152,6 +2322,7 @@ export class GovernanceService {
       defaultMaxTokens?: number
       supportsTools?: boolean
       supportsReasoning?: boolean
+      supportsVision?: boolean
     },
   ): Promise<ModelView> {
     assertCan(ctx.principal.role, 'gateway:write')
@@ -2190,6 +2361,7 @@ export class GovernanceService {
       defaultMaxTokens,
       supportsTools: input.supportsTools ?? true,
       supportsReasoning: input.supportsReasoning ?? false,
+      ...(input.supportsVision === undefined ? {} : { supportsVision: input.supportsVision }),
       visibility: { allMembers: false, memberIds: [], updatedAt: now },
       status: 'enabled',
       createdAt: now,
@@ -2238,6 +2410,7 @@ export class GovernanceService {
         | 'defaultMaxTokens'
         | 'supportsTools'
         | 'supportsReasoning'
+        | 'supportsVision'
       >
     >,
   ): Promise<ModelView> {
@@ -2287,6 +2460,9 @@ export class GovernanceService {
       if (patch.supportsReasoning !== undefined && patch.supportsReasoning !== model.supportsReasoning) {
         changed.push('supportsReasoning')
       }
+      if (patch.supportsVision !== undefined && patch.supportsVision !== (model.supportsVision === true)) {
+        changed.push('supportsVision')
+      }
       const next: ModelEntry = {
         ...model,
         ...(patch.displayName === undefined ? {} : { displayName: patch.displayName.trim() || model.id }),
@@ -2297,6 +2473,7 @@ export class GovernanceService {
         defaultMaxTokens,
         ...(patch.supportsTools === undefined ? {} : { supportsTools: patch.supportsTools }),
         ...(patch.supportsReasoning === undefined ? {} : { supportsReasoning: patch.supportsReasoning }),
+        ...(patch.supportsVision === undefined ? {} : { supportsVision: patch.supportsVision }),
         updatedAt: nowIso(this.clock),
       }
       state.models[index] = next
@@ -2510,6 +2687,7 @@ export class GovernanceService {
         maxOutputTokens: model.maxOutputTokens,
         defaultMaxTokens: model.defaultMaxTokens,
         supportsTools: model.supportsTools,
+        supportsVision: model.supportsVision === true,
         status: model.status,
         providerStatus: provider.status,
       })
@@ -2530,6 +2708,22 @@ export class GovernanceService {
     return { contextWindow: model.contextWindow, defaultMaxTokens: model.defaultMaxTokens }
   }
 
+  /**
+   * 模型是否接受图片输入。
+   *
+   * 未登记、已停用或没有声明能力的模型一律返回 false：图片要么真正送进支持
+   * 视觉的上游，要么在请求构建期投影成占位文本，不存在第三种结果。
+   */
+  modelSupportsVision(modelId: string): boolean {
+    const model = this.store.state.models.find((item) => item.id === modelId)
+    return model !== undefined && model.status !== 'disabled' && model.supportsVision === true
+  }
+
+  /** 部署里是否存在任何可用的视觉模型；端侧据此决定图片入口整体是否出现。 */
+  anyModelSupportsVision(): boolean {
+    return this.store.state.models.some((model) => model.status !== 'disabled' && model.supportsVision === true)
+  }
+
   private memberModelView(model: ModelEntry): MemberModelView {
     const provider = this.store.state.providers.find((item) => item.id === model.providerId)
     return {
@@ -2542,6 +2736,7 @@ export class GovernanceService {
       defaultMaxTokens: model.defaultMaxTokens,
       supportsTools: model.supportsTools,
       supportsReasoning: model.supportsReasoning,
+      supportsVision: model.supportsVision === true,
     }
   }
 
@@ -6451,6 +6646,8 @@ export class GovernanceService {
     trustLevel: TrustLevel
     placement: string
     paramsSummary: string
+    /** 解析后的工具参数；缺省时尝试从 `paramsSummary` 还原（旧调用方兼容）。 */
+    args?: JsonObject
   }): Promise<ToolCallDecision> {
     await this.store.refresh().catch(() => undefined)
     let document: SessionDocument
@@ -6461,6 +6658,35 @@ export class GovernanceService {
     }
     const evidence: Evidence = document.executionMode === 'local' ? 'weak' : 'strong'
     const paramsDigest = sha256(input.paramsSummary).slice(0, 16)
+    // 权限模式 PEP（设计 §5.3）：默认模式下读写只能落在会话工作区内；
+    // 该判定先于审批，避免"先挂起再证明越界"的无意义等待。
+    const permissionMode = permissionModeOf(document)
+    const fence = checkPermissionFence({
+      mode: permissionMode,
+      tool: input.tool,
+      args: input.args ?? parseArgsSummary(input.paramsSummary),
+      cwd: document.agent.cwd,
+    })
+    if (!fence.allowed) {
+      await this.auditEvent({
+        actor: systemActor(),
+        source: 'pep',
+        action: 'tool.permission.denied',
+        targetType: 'tool',
+        targetId: input.tool,
+        sessionId: input.sessionId,
+        result: 'denied',
+        evidence,
+        summary: `工具 ${input.tool} 被权限围栏拒绝：${fence.reason}`,
+        detail: {
+          callId: input.callId,
+          mode: permissionMode,
+          path: summarizeFencePath(fence.path, document.agent.cwd),
+          paramsDigest,
+        },
+      })
+      return { decision: 'deny', code: fence.code, reason: fence.reason }
+    }
     const route = await this.toolRoute({ sessionId: input.sessionId, tool: input.tool, mode: document.executionMode })
     if (!route.allowed) return { decision: 'deny', code: route.code, reason: route.reason }
 
@@ -8104,6 +8330,9 @@ const SKILL_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 /** 专家技术名：小写字母/数字/连字符，2–32 字符。 */
 const EXPERT_NAME = /^[a-z0-9][a-z0-9-]{1,31}$/
 
+/** 角色等级（权限模式的最小角色判定）：数值越大权限越高。 */
+const ROLE_RANK: Readonly<Record<AdminRole, number>> = { viewer: 0, member: 1, admin: 2, owner: 3 }
+
 function normalizeExpertName(raw: string): string {
   const slug = raw
     .trim()
@@ -8118,6 +8347,22 @@ function normalizeExpertName(raw: string): string {
 
 function deriveExpertName(displayName: string): string {
   return normalizeExpertName(displayName)
+}
+
+/**
+ * 旧调用方只给 `paramsSummary`：能解析成 JSON 对象时仍参与权限围栏，
+ * 截断或非 JSON 摘要按空参数处理（内核已改为直接透传参数对象）。
+ */
+function parseArgsSummary(summary: string): JsonObject {
+  const text = summary.trim()
+  if (!text.startsWith('{')) return {}
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return parsed as JsonObject
+  } catch {
+    return {}
+  }
 }
 
 function normalizeExpertVersion(raw: string): string {

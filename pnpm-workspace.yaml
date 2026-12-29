@@ -6,3 +6,5 @@ packages:
 allowBuilds:
   esbuild: true
   koffi: true
+  # sharp 的 prebuilt libvips：图片解码/归一化的原生依赖。
+  sharp: true
